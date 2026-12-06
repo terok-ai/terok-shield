@@ -334,6 +334,31 @@ def validate_target(target: str) -> None:
         raise ValueError(f"invalid target: {target!r}")
 
 
+def validate_project_allow(target: str) -> None:
+    """Accept what a project allow may name: a bare target, or one host with its port.
+
+    [`validate_target`][terok_shield.policy.validate_target]'s grammar, plus
+    the two forms that carry a port in the project-allow tier: ``host:port``
+    for one host — a name or an IP literal, which the shield pins to that
+    port — and the reserved ``localhost:PORT`` host-service grant.  A port on
+    a wildcard or a subnet is refused, as authoring refuses it
+    ([`unenforced_port`][terok_shield.policy.unenforced_port]).  Public for
+    the reason ``validate_target`` is: an orchestrator that keeps the
+    operator's allow list checks it by the shield's own rule, before a launch
+    does.
+
+    Raises:
+        ValueError: Saying which rule *target* breaks.
+    """
+    host, port = _split_port(target)
+    if host == LOCALHOST:
+        _validate_localhost("+", port)
+        return
+    validate_target(host)
+    if (reason := unenforced_port(PolicyEntry("+", host, port), pins=True)) is not None:
+        raise ValueError(f"{target}: {reason}")
+
+
 __all__ = [
     "EXPIRES_MARKER",
     "LOCALHOST",
@@ -352,5 +377,6 @@ __all__ = [
     "render_policy",
     "render_target",
     "unenforced_port",
+    "validate_project_allow",
     "validate_target",
 ]

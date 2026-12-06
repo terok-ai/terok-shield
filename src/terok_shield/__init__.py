@@ -39,7 +39,7 @@ from .config import (
     ShieldState,
 )
 from .paths import HOOK_ENTRYPOINT_NAME
-from .policy import port_of, validate_target
+from .policy import port_of, validate_project_allow, validate_target
 from .state import (
     RotationRisk,
     SecurityTierRefusal,
@@ -381,6 +381,51 @@ class Shield:
             override=override,
         )
         self.audit.log_event(container, "refresh", detail=f"profiles={','.join(profiles)}")
+
+    def reload(
+        self,
+        container: str,
+        profiles: list[str] | None = None,
+        *,
+        security_deny: Sequence[str] = (),
+        provider_allow: Sequence[str] = (),
+        project_allow: Sequence[str] = (),
+        override: Sequence[str] = (),
+    ) -> ShieldState:
+        """Apply the caller's current policy to *container* now, in the posture it holds.
+
+        Same tier arguments as [`pre_start`][terok_shield.Shield.pre_start].
+        The bundle is authored as [`refresh`][terok_shield.Shield.refresh]
+        authors it, with every name resolved again, and a running container
+        takes it at once: its ruleset is rebuilt from the bundle in the
+        posture it had, and its allow sets hold the seeds of the new policy
+        until the workload's next lookups.  So a reload gives a running
+        container the policy its next restart would give it — a live
+        break-glass override ends, the runtime overlay stays.  A stopped
+        container gets the bundle alone.
+
+        Returns:
+            The posture the container holds, which a reload never changes:
+            ``OFFLINE`` says the policy waits for the next start.
+
+        Raises:
+            RuntimeError: When the running ruleset cannot be read or is not
+                one the shield recognises — before anything changes.
+            ValueError: When an entry carries a port the ruleset would not
+                enforce.
+        """
+        if profiles is None:
+            profiles = list(self.config.default_profiles)
+        posture = self._mode.reload(
+            container,
+            profiles,
+            security_deny=security_deny,
+            provider_allow=provider_allow,
+            project_allow=project_allow,
+            override=override,
+        )
+        self.audit.log_event(container, "reload", detail=f"posture={posture.value}")
+        return posture
 
     def allow(self, container: str, target: str) -> AllowResult:
         """Allow a domain or IP for *container*: live when it runs, from its next start when not.
@@ -821,5 +866,6 @@ __all__ = [
     "recorded_dns_tier",
     "recorded_rotation_risk",
     "user_hooks_dir_configured",
+    "validate_project_allow",
     "validate_target",
 ]

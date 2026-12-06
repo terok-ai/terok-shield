@@ -25,6 +25,7 @@ from terok_shield.policy import (
     render_policy,
     render_target,
     unenforced_port,
+    validate_project_allow,
     validate_target,
 )
 from tests.testfs import FORBIDDEN_TRAVERSAL
@@ -294,6 +295,49 @@ def test_port_of_refuses_a_port_out_of_range() -> None:
     """A port that no line could carry is an error, not an absent port."""
     with pytest.raises(ValueError, match="invalid port"):
         port_of(f"{TEST_DOMAIN}:0")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(TEST_DOMAIN, id="name"),
+        pytest.param(WILDCARD, id="wildcard"),
+        pytest.param(TEST_NET1, id="subnet"),
+        pytest.param(IPV6_ULA, id="bare-ipv6"),
+        pytest.param(f"{TEST_DOMAIN}:{PINNED_PORT}", id="name-port"),
+        pytest.param(f"{LAN_HOST}:{PINNED_PORT}", id="ipv4-port"),
+        pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", id="ipv6-port"),
+        pytest.param(LOCALHOST_GRANT, id="localhost-grant"),
+    ],
+)
+def test_validate_project_allow_accepts_what_the_project_tier_holds(target: str) -> None:
+    """A bare target, one host with its port, and the ``localhost:PORT`` grant."""
+    validate_project_allow(target)
+
+
+@pytest.mark.parametrize(
+    ("bad", "why"),
+    [
+        pytest.param(f"{WILDCARD}:{PINNED_PORT}", "a wildcard names none", id="wildcard-port"),
+        pytest.param(f"{TEST_NET1}:{PINNED_PORT}", "not on a subnet", id="subnet-port"),
+        pytest.param(LOCALHOST, "needs an explicit port", id="bare-localhost"),
+        pytest.param(f"{TEST_DOMAIN}:0", "invalid port", id="port-out-of-range"),
+        pytest.param(f"+{TEST_DOMAIN}", "invalid target", id="action-prefix"),
+        pytest.param(f"{TEST_DOMAIN} %{REASON_MARKER}=x", "invalid target", id="marker"),
+        pytest.param("", "invalid target", id="empty"),
+    ],
+)
+def test_validate_project_allow_refuses_what_authoring_would(bad: str, why: str) -> None:
+    """A port the ruleset would not enforce is refused here, before a launch refuses it."""
+    with pytest.raises(ValueError, match=why):
+        validate_project_allow(bad)
+
+
+def test_validate_project_allow_is_the_packages_public_rule() -> None:
+    """Exported at the top level, beside ``validate_target``, for an orchestrator's allow list."""
+    import terok_shield
+
+    assert terok_shield.validate_project_allow is validate_project_allow
 
 
 # ── %expires ─────────────────────────────────────────────

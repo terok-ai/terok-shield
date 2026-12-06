@@ -336,6 +336,24 @@ class ShieldModeBackend(Protocol):
         """
         ...
 
+    def reload(
+        self,
+        container: str,
+        profiles: list[str],
+        *,
+        security_deny: Sequence[str] = (),
+        provider_allow: Sequence[str] = (),
+        project_allow: Sequence[str] = (),
+        override: Sequence[str] = (),
+    ) -> ShieldState:
+        """Apply the caller's current policy to a container now, in the posture it holds.
+
+        [`refresh`][terok_shield.config.ShieldModeBackend.refresh], and for a
+        running container a rebuild of its ruleset from the refreshed bundle.
+        Returns the posture, which stays as it was.
+        """
+        ...
+
     def resolve(self, *, force: bool = False) -> list[str]:
         """Re-resolve the authored policy into its static-resolution caches.
 

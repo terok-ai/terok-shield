@@ -4,6 +4,7 @@
 """Tests for the HookMode class."""
 
 import fcntl
+import itertools
 import json
 import logging
 import os
@@ -77,6 +78,7 @@ from ..testnet import (
     TEST_IP2,
     TEST_IP3,
     TEST_IP4,
+    TEST_IP99,
     TEST_NET1,
     TEST_NET1_HOST,
     VAULT_HOST,
@@ -5197,3 +5199,279 @@ def test_preview_pins_the_literals_and_leaves_the_names_out(
     assert _pinned_seed("t40_project_allow_v4", LAN_HOST, TEST_IP2) in ruleset
     assert LAN_DOMAIN not in ruleset
     harness.dns.resolve_names_and_cache.assert_not_called()
+
+
+# ── reload: a restart's policy on a container that keeps running ─────────
+
+_ALLOW_SETS_FLUSH = f"flush set {NFT_TABLE} t40_project_allow_v4\n"
+"""How the reset that follows a reload's rebuild starts: the learned addresses go."""
+
+_DNSMASQ_RELAUNCH = "dnsmasq relaunch"
+"""The step a reload's dnsmasq relaunch leaves in the order ``_reload`` records."""
+
+
+def _reload(
+    harness: HookModeHarness,
+    posture: ShieldState,
+    *,
+    window: int | None = None,
+    dnsmasq_runs: bool = True,
+    **tiers: tuple[str, ...],
+) -> tuple[ShieldState, list[str]]:
+    """Reload *harness*'s container while it holds *posture*; the result, and what ran in order.
+
+    A step is ``_DNSMASQ_RELAUNCH``, or the stdin of one nft transaction.
+    """
+    steps: list[str] = []
+
+    def _nft(_container: str, *_args: str, **kwargs: str) -> str:
+        if stdin := kwargs.get("stdin"):
+            steps.append(stdin)
+        return ""
+
+    def _relaunch(_container: str, _state_dir: Path) -> bool:
+        steps.append(_DNSMASQ_RELAUNCH)
+        return dnsmasq_runs
+
+    harness.runner.nft_via_nsenter.side_effect = _nft
+    harness.profiles.compose_profiles.return_value = []
+    reading = ShieldReading(state=posture, bypass_remaining=window)
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", return_value=posture),
+        mock.patch.object(HookMode, "inspect", return_value=reading),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_relaunch),
+    ):
+        return harness.mode.reload("test-ctr", [], **tiers), steps
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication", "disengaged"),
+    [
+        pytest.param(ShieldState.UP, "up ruleset", None, id="up"),
+        pytest.param(ShieldState.DOWN, "down ruleset", False, id="down"),
+        pytest.param(ShieldState.DISENGAGED, "down ruleset", True, id="disengaged"),
+    ],
+)
+def test_reload_rebuilds_a_running_container_in_the_posture_it_holds(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str,
+    disengaged: bool | None,
+) -> None:
+    """A reload never changes the posture: the table is rebuilt as what it was.
+
+    dnsmasq takes the new config first, so nothing it learns after the allow
+    sets are emptied comes from the old one.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, posture, project_allow=(TEST_DOMAIN,))
+
+    assert held is posture
+    (rebuild,) = [i for i, step in enumerate(steps) if publication in step]
+    assert steps.index(_DNSMASQ_RELAUNCH) < rebuild
+    assert steps[-1].startswith(_ALLOW_SETS_FLUSH)
+    assert not any(
+        other in step for step in steps for other in {"up ruleset", "down ruleset"} - {publication}
+    )
+    if disengaged is not None:
+        harness.ruleset.build_down.assert_called_once_with(disengaged=disengaged)
+
+
+def test_reload_authors_the_bundle_again_and_resolves_every_name_afresh(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The caller's tiers replace the bundle's, and no cache is trusted for being fresh.
+
+    A restart within the hour keeps a fresh cache; a reload is the operator
+    asking for the policy as it stands now, DNS included.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
+    bundle.write_tier("override", f"+{TEST_DOMAIN2}\n")
+
+    _reload(harness, ShieldState.UP, project_allow=(LAN_DOMAIN,), security_deny=(VAULT_HOST,))
+
+    effective = bundle.read_effective()
+    assert [e.target for e in effective.project_allow] == [LAN_DOMAIN]
+    assert [e.target for e in effective.security_deny] == [VAULT_HOST]
+    assert effective.override == []
+    resolutions = harness.dns.resolve_names_and_cache.call_args_list
+    assert resolutions
+    assert all(call.kwargs["force"] for call in resolutions)
+
+
+def test_reload_opens_a_lan_host_the_project_now_allows(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The case a reload exists for: an allow added to the project reaches the running task."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST})
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(LAN_DOMAIN,))
+
+    (publication,) = [step for step in steps if "up ruleset" in step]
+    assert _LAN_HOST_SEED in publication
+
+
+def test_reload_forgets_what_the_container_learned_under_the_old_policy(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """An address learned through an allow the policy dropped does not outlive the allow.
+
+    The rebuild carries the allow sets over, as every rebuild does; the reset
+    after it returns them to the seeds of the new policy.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    learned = [("t40_project_allow_v4", TEST_IP99, "")]
+
+    with mock.patch.object(HookMode, "_snapshot_allow_sets", return_value=learned):
+        _held, steps = _reload(harness, ShieldState.UP)
+
+    (carried,) = [i for i, step in enumerate(steps) if TEST_IP99 in step]
+    (emptied,) = [i for i, step in enumerate(steps) if step.startswith(_ALLOW_SETS_FLUSH)]
+    assert carried < emptied
+    assert emptied == len(steps) - 1
+
+
+def test_reload_leaves_a_quarantined_ruleset_as_it_is(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Quarantine reads no policy: the bundle and dnsmasq take the new one, the table stays."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, ShieldState.QUARANTINE, project_allow=(TEST_DOMAIN,))
+
+    assert held is ShieldState.QUARANTINE
+    assert steps == [_DNSMASQ_RELAUNCH]
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+def test_reload_of_a_stopped_container_authors_the_bundle_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing runs to rebuild: the bundle waits for the next start, as after a refresh."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, ShieldState.OFFLINE, project_allow=(TEST_DOMAIN,))
+
+    assert held is ShieldState.OFFLINE
+    assert steps == []
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+def test_reload_refuses_a_ruleset_it_does_not_recognise_before_anything_changes(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A posture that cannot be read cannot be kept, so neither the bundle nor the table moves."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
+
+    with pytest.raises(RuntimeError, match="nothing was changed"):
+        _reload(harness, ShieldState.ERROR, project_allow=(TEST_DOMAIN2,))
+
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+    assert _stdins(harness) == []
+    harness.dns.resolve_names_and_cache.assert_not_called()
+
+
+def test_reload_refuses_a_port_it_would_not_enforce_and_leaves_the_table_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The authoring refusal holds for a reload: no tier is written and nothing is rebuilt."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(ValueError, match="not on a subnet"):
+        _reload(harness, ShieldState.UP, project_allow=(f"{TEST_NET1}:{PINNED_PORT}",))
+
+    assert bundle.read_effective().project_allow == []
+    assert _stdins(harness) == []
+
+
+def test_reload_keeps_an_open_window_for_the_time_it_had_left(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The rebuild closes the timed window; the reload opens it again, never for longer."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    _held, steps = _reload(harness, ShieldState.UP, window=120)
+
+    armed = re.search(rf"bypass_window_v4 {{ {re.escape(ANY_IPV4)} timeout (\d+)s }}", steps[-1])
+    assert armed is not None
+    assert 1 <= int(armed.group(1)) <= 120
+    assert steps[-2].startswith(_ALLOW_SETS_FLUSH)
+
+
+@pytest.mark.parametrize("window", [None, 0], ids=["none-open", "last-second"])
+def test_reload_arms_no_window_that_was_not_open(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, window: int | None
+) -> None:
+    """No window before, none after — and one in its last second is left to close."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    _held, steps = _reload(harness, ShieldState.UP, window=window)
+
+    assert not any("bypass_window" in step for step in steps)
+
+
+def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Under a second left after the rebuild is no window: nft reads ``timeout 0s`` as never."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    clock = itertools.chain([100.0], itertools.repeat(100.5))
+
+    with mock.patch("terok_shield.hooks.mode.time.monotonic", side_effect=clock):
+        _held, steps = _reload(harness, ShieldState.UP, window=1)
+
+    assert not any("bypass_window" in step for step in steps)
+
+
+def test_reload_says_when_no_dnsmasq_runs_to_take_the_new_config(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A container whose dnsmasq is gone still gets its ruleset rebuilt, with a warning."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
+        held, steps = _reload(harness, ShieldState.UP, dnsmasq_runs=False)
+
+    assert held is ShieldState.UP
+    assert any("up ruleset" in step for step in steps)
+    assert "no dnsmasq runs for test-ctr" in caplog.text
+
+
+def test_reload_relaunches_no_dnsmasq_on_a_tier_that_runs_none(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The lookup tier resolves on the host: the rebuild is all a reload has to apply."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    harness.dns.resolve_and_cache.return_value = []
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(TEST_DOMAIN,))
+
+    assert _DNSMASQ_RELAUNCH not in steps
+    assert any("up ruleset" in step for step in steps)
+
+
+@pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP])
+def test_authoring_again_leaves_an_unchanged_resolv_conf_untouched(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> None:
+    """A running container has its ``resolv.conf`` bind-mounted: a reload must not blank it.
+
+    The file keeps its inode and is not rewritten when it already says the
+    same, so a lookup in the container never reads it half-written.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, tier)
+    harness.dns.resolve_and_cache.return_value = []
+    harness.mode.refresh("test-ctr", [], project_allow=(TEST_DOMAIN,))
+    before = bundle.resolv_conf.stat()
+
+    harness.mode.refresh("test-ctr", [], project_allow=(TEST_DOMAIN, TEST_DOMAIN2))
+
+    after = bundle.resolv_conf.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)

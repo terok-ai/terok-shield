@@ -154,9 +154,10 @@ keeps one shape: an entry adds set elements, never a rule.
 - **A deny still wins.** The deny set and the hard-deny floor sit above the
   pinned allow. A vault host, the cloud metadata addresses and the host's own
   loopback stay refused even when a project allow names them.
-- **A pin does not follow DNS.** It holds the addresses of the last launch or
-  restart; a tier that resolves names once refreshes them at `up` and `down`
-  too. A `host:port` entry for a name behind a rotating CDN can stop matching.
+- **A pin does not follow DNS.** It holds the addresses of the last launch,
+  restart or reload; a tier that resolves names once refreshes them at `up`
+  and `down` too. A `host:port` entry for a name behind a rotating CDN can
+  stop matching until the next reload.
 - **Every pin is on record.** Whoever answers for a name on the host can point
   it at the LAN. So each pin is logged and audited as `pinned`, with the
   addresses it got, every time the sets are seeded.

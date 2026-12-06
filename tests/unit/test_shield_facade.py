@@ -232,6 +232,33 @@ def test_refresh_dispatches_and_logs(
     harness.audit.log_event.assert_called_once_with("test-ctr", "refresh", detail="profiles=base")
 
 
+def test_reload_dispatches_logs_and_returns_the_posture_it_kept(
+    make_shield: ShieldHarnessFactory,
+    make_config: ConfigFactory,
+) -> None:
+    """reload() hands the tier data to the backend and puts the reload on record.
+
+    The audit line carries the posture the backend kept; no posture event
+    goes to the hub, since nothing about the posture changed.
+    """
+    harness = make_shield(config=make_config(default_profiles=("base",)))
+    harness.mode.reload.return_value = ShieldState.DOWN
+
+    held = harness.shield.reload("test-ctr", project_allow=(TEST_DOMAIN,), override=(TEST_DOMAIN2,))
+
+    assert held is ShieldState.DOWN
+    harness.mode.reload.assert_called_once_with(
+        "test-ctr",
+        ["base"],
+        security_deny=(),
+        provider_allow=(),
+        project_allow=(TEST_DOMAIN,),
+        override=(TEST_DOMAIN2,),
+    )
+    harness.audit.log_event.assert_called_once_with("test-ctr", "reload", detail="posture=down")
+    assert harness.hub_events.mock_calls == []
+
+
 @pytest.mark.parametrize(
     ("method", "target", "resolver_method", "backend_method", "expected"),
     [

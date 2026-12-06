@@ -333,6 +333,7 @@ shield = Shield(ShieldConfig(state_dir=Path("/path/to/state")))
 | Method | Purpose |
 |--------|---------|
 | `pre_start(container, profiles)` | Verify setup, resolve DNS, return extra podman args |
+| `reload(container, profiles)` | Author the bundle again from the caller's tiers, every name resolved afresh, and rebuild a running container's ruleset from it in the posture it holds; the allow sets return to the policy's seeds, an open bypass window keeps the time it had left. Returns the posture (`OFFLINE`: the policy waits for the next start); raises `RuntimeError` for a ruleset it does not recognise, before anything changes |
 | `allow(container, target)` | Allow a domain/IP — live on a running container, recorded for the next start on a stopped one; returns an `AllowResult`, raises `SecurityTierRefusal` for a security-tier target and `ValueError` for a target with a port |
 | `override(container, target, expires, *, reason)` | Break glass on a running container: a t10 element kernel-timed to the end of *expires*, its non-empty *reason* recorded on the tier and audited when the kernel takes it; never the hard-deny floor or the host's own loopback |
 | `revoke_override(container, target)` | End an override still in force before its expiry, a live grant or an authored one: the tier entry first, then the replayed `ruleset.nft` / `override.expiry`, then one t10 swap; returns an `OverrideRevocation` (addresses closed, addresses another override keeps open, whether the container was running); raises when none is in force |

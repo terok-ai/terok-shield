@@ -311,6 +311,7 @@ class HookMode:
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
+        force: bool = False,
     ) -> None:
         """Recompute an existing container's policy bundle before a plain restart.
 
@@ -324,7 +325,8 @@ class HookMode:
         bundle persisted — DNS tier, upstream DNS, network mode, loopback
         ports — rather than re-detecting: the container's mounts and
         annotations were built for those, a fresh detection could disagree
-        with them, and a restart stays free of ``podman info``.
+        with them, and a restart stays free of ``podman info``.  *force*
+        resolves every name again, even into a cache that is still fresh.
 
         Raises:
             RuntimeError: When the bundle carries no persisted DNS tier /
@@ -353,7 +355,84 @@ class HookMode:
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
+            force=force,
         )
+
+    def reload(
+        self,
+        container: str,
+        profiles: list[str],
+        *,
+        security_deny: Sequence[str] = (),
+        provider_allow: Sequence[str] = (),
+        project_allow: Sequence[str] = (),
+        override: Sequence[str] = (),
+    ) -> ShieldState:
+        """Apply the caller's current policy to a container now, in the posture it holds.
+
+        A restart's policy without the restart.  The bundle is authored the
+        way [`refresh`][terok_shield.hooks.mode.HookMode.refresh] authors it,
+        every tier from the caller's current data, and every name is resolved
+        again: the caller asks for the policy as it stands now.  So a reload
+        ends what a restart ends — a live break-glass override, a live revoke
+        — and keeps the runtime overlay.
+
+        A running container then takes that bundle at once.  dnsmasq starts
+        on the new config, the table is rebuilt in the posture it had, and
+        the allow sets return to the seeds of the new policy: an address
+        learned under an entry the policy no longer holds must not outlive
+        it, and the workload learns the others again at its next lookup.  A
+        timed window that was open keeps the time it had left.  Quarantine
+        reads no policy, so its ruleset stays as it is; a stopped container
+        gets the bundle alone, for its next start.
+
+        Returns:
+            The posture the container holds.  A reload never changes it.
+
+        Raises:
+            RuntimeError: When the running ruleset is not one the shield
+                recognises, or podman cannot say whether the container runs
+                — before anything changes — or when dnsmasq does not come
+                back on the new config.
+            ValueError: When an entry carries a port the ruleset would not
+                enforce, before any tier is written.
+        """
+        posture = self.confirmed_posture(container)
+        if posture is ShieldState.ERROR:
+            raise RuntimeError(
+                f"{container} runs, but its ruleset is not one the shield recognises: "
+                "nothing was changed"
+            )
+        window = self.inspect(container).bypass_remaining if posture is ShieldState.UP else None
+        window_closes = time.monotonic() + window if window else None
+        self.refresh(
+            container,
+            profiles,
+            security_deny=security_deny,
+            provider_allow=provider_allow,
+            project_allow=project_allow,
+            override=override,
+            force=True,
+        )
+        if posture is ShieldState.OFFLINE:
+            return posture
+        sd = self._config.state_dir.resolve()
+        if _runs_dnsmasq(sd) and not self._reload_dnsmasq(container, sd):
+            logger.warning(
+                "no dnsmasq runs for %s (no PID file), so nothing serves the new config "
+                "until its next start",
+                container,
+            )
+        if posture is ShieldState.QUARANTINE:
+            return posture
+        if posture is ShieldState.UP:
+            self.shield_up(container)
+        else:
+            self.shield_down(container, disengaged=posture is ShieldState.DISENGAGED)
+        self.shield_reset(container)
+        if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
+            self.arm_window(container, f"{left}s")
+        return posture
 
     def resolve(self, *, force: bool = False) -> list[str]:
         """Re-resolve the authored policy into its static-resolution caches.
@@ -391,6 +470,7 @@ class HookMode:
         provider_allow: Sequence[str],
         project_allow: Sequence[str],
         override: Sequence[str],
+        force: bool = False,
     ) -> None:
         """Write every tier, refresh the seed caches, regenerate the artifacts.
 
@@ -407,7 +487,7 @@ class HookMode:
         )
         self._write_generated_tiers(container, sd, security_deny, provider_allow, override)
         self._write_project_allow(sd, entries)
-        self._resolve_policy(sd, tier)
+        self._resolve_policy(sd, tier, force=force)
         self._write_ruleset(sd, tier, upstream_dns, *gateways)
         self._write_dns_artifacts(sd, tier, upstream_dns)
         self._note_pinned_allows(container, sd)
@@ -796,12 +876,12 @@ class HookMode:
                 populate=tier.live,
             )
             bundle.dnsmasq_conf.write_text(conf)
-            bundle.resolv_conf.write_text(f"nameserver {bind}\noptions ndots:0\n")
+            _write_in_place(bundle.resolv_conf, f"nameserver {bind}\noptions ndots:0\n")
             return
         bundle.dnsmasq_conf.unlink(missing_ok=True)
         bundle.dnsmasq_pid.unlink(missing_ok=True)
         bundle.dnsmasq_log.unlink(missing_ok=True)
-        bundle.resolv_conf.write_text(f"nameserver {upstream_dns}\noptions ndots:0\n")
+        _write_in_place(bundle.resolv_conf, f"nameserver {upstream_dns}\noptions ndots:0\n")
 
     def _build_network_args(self, mode: str, gateway_v4: str) -> list[str]:
         """Build rootless network arguments (pasta, or slirp4netns at its recorded *gateway_v4*)."""
@@ -2424,6 +2504,18 @@ def _revocation_detail(entry: PolicyEntry, *, live: bool) -> str | None:
     if not live:
         parts.append("at next start")
     return "; ".join(parts) or None
+
+
+def _write_in_place(path: Path, text: str) -> None:
+    """Write *text* into *path* itself, and only when the file does not hold it already.
+
+    For a file a running container has bind-mounted — its ``resolv.conf``,
+    which a reload authors again while the workload reads it.  An unchanged
+    file is never truncated under a reader, and a changed one keeps its
+    inode: a rename would leave the mount on the old file.
+    """
+    if not path.is_file() or path.read_text() != text:
+        path.write_text(text)
 
 
 def _runs_dnsmasq(state_dir: Path) -> bool:
