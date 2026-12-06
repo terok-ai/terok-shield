@@ -31,7 +31,17 @@ from terok_shield.nft.constants import PASTA_DNS
 from terok_shield.run import ShieldNeedsSetup
 
 from ..testfs import AUDIT_FILENAME, NFT_BINARY
-from ..testnet import TEST_DOMAIN, TEST_DOMAIN2, TEST_IP1, TEST_IP2, TEST_IP3, VAULT_HOST
+from ..testnet import (
+    IPV6_ULA,
+    LAN_HOST,
+    PINNED_PORT,
+    TEST_DOMAIN,
+    TEST_DOMAIN2,
+    TEST_IP1,
+    TEST_IP2,
+    TEST_IP3,
+    VAULT_HOST,
+)
 
 ConfigFactory = Callable[..., ShieldConfig]
 
@@ -304,6 +314,33 @@ def test_allow_and_deny_refuse_a_wildcard_on_a_static_tier(
         verdict("test-ctr", f"*.{TEST_DOMAIN}")
 
     harness.dns.resolve_domains.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["allow", "deny"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(f"{TEST_DOMAIN}:{PINNED_PORT}", id="name"),
+        pytest.param(f"{LAN_HOST}:{PINNED_PORT}", id="ipv4"),
+        pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", id="ipv6"),
+    ],
+)
+def test_allow_and_deny_refuse_a_target_with_a_port(
+    make_shield: ShieldHarnessFactory, method: str, target: str
+) -> None:
+    """A live verdict acts on a whole host, so a port is refused before anything changes.
+
+    Applied without it, ``allow host:22`` would open every port of the
+    host, and ``deny host:22`` would close them all.
+    """
+    harness = make_shield()
+
+    with pytest.raises(ValueError, match=f"a live {method} acts on a whole host"):
+        getattr(harness.shield, method)("test-ctr", target)
+
+    harness.dns.resolve_domains.assert_not_called()
+    assert harness.mode.mock_calls == []
+    harness.audit.log_event.assert_not_called()
 
 
 def test_allow_settles_tier_authority_before_granting_anything(

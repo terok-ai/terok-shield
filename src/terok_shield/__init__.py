@@ -39,7 +39,7 @@ from .config import (
     ShieldState,
 )
 from .paths import HOOK_ENTRYPOINT_NAME
-from .policy import validate_target
+from .policy import port_of, validate_target
 from .state import (
     RotationRisk,
     SecurityTierRefusal,
@@ -323,9 +323,20 @@ class Shield:
         The four tier arguments are the orchestrator-generated policy tiers,
         which shield writes into the bundle so callers pass data and never touch
         the layout: *security_deny* → t20 (vault hosts denied direct),
-        *provider_allow* → t30 (provider egress), *project_allow* → t40 (git
-        remote + custom, merged with the composed profiles), *override* → t10
-        (break-glass allow above the deny; a CIDR is accepted but logged as a warning).
+        *provider_allow* → t30 (provider egress and curated lists),
+        *project_allow* → t40 (the operator's own allows: git remote + custom,
+        merged with the composed profiles), *override* → t10 (break-glass
+        allow above the deny; a CIDR is accepted but logged as a warning).
+
+        Only t40 is pinned: an entry there that names a private address,
+        resolves to one, or carries a port is held to the exact addresses the
+        host resolves ([`pinned_allows`][terok_shield.state.pinned_allows]).
+        So a caller files under t40 only what the operator wrote for this
+        container, and every other allow under t30.
+
+        Raises:
+            ValueError: When an entry carries a port the ruleset would not
+                enforce: outside t40, or on a wildcard or a subnet.
         """
         if profiles is None:
             profiles = list(self.config.default_profiles)
@@ -397,6 +408,8 @@ class Shield:
         Raises:
             SecurityTierRefusal: When the security tier refuses the target.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
+            ValueError: When the target carries a port: a live allow opens a
+                whole host, and only a project allow is held to a port.
             RuntimeError: When neither the ruleset nor podman says whether the
                 container runs — with nothing changed — or a stopped
                 container's bundle was never prepared by a launch.  Also, on
@@ -405,6 +418,7 @@ class Shield:
         """
         from .run import ExecError
 
+        _refuse_port(target, "allow")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
@@ -526,9 +540,14 @@ class Shield:
         return self._mode.revoke_override(container, target)
 
     def deny(self, container: str, target: str) -> list[str]:
-        """Live-deny a domain or IP for a running container."""
+        """Live-deny a domain or IP for a running container.
+
+        Raises:
+            ValueError: When the target carries a port: a deny refuses a whole host.
+        """
         from .run import ExecError
 
+        _refuse_port(target, "deny")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
@@ -747,6 +766,24 @@ class Shield:
     def compose_profiles(self, names: list[str]) -> list[str]:
         """Load and merge multiple profiles."""
         return self.profiles.compose_profiles(names)
+
+
+def _refuse_port(target: str, verb: str) -> None:
+    """Refuse a live *verb* whose *target* carries a port, before anything changes.
+
+    The live verbs act on a whole host: their sets hold addresses, so a port
+    would be dropped and the grant — or the deny — would cover every port of
+    the host.  A port is held on a project allow only, which the policy
+    authoring pins.
+
+    Raises:
+        ValueError: Naming the target and where a port does hold.
+    """
+    if port_of(target) is not None:
+        raise ValueError(
+            f"{target} carries a port, and a live {verb} acts on a whole host: "
+            "a port is enforced on a project allow only"
+        )
 
 
 # The stable public contract.  Kept deliberately small: a symbol earns

@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 
 from terok_shield import Shield, ShieldConfig
-from terok_shield.nft.rules import RulesetBuilder, add_elements
+from terok_shield.nft.rules import RulesetBuilder, add_elements, add_pinned_elements_dual
 from tests.testnet import (
+    ALLOWED_TARGET_DNS_PORT,
     ALLOWED_TARGET_HTTP,
     ALLOWED_TARGET_HTTPS,
     ALLOWED_TARGET_HTTPS_PORT,
@@ -97,12 +98,13 @@ class TestFirewallAllowing:
 @nft_missing
 @pytest.mark.usefixtures("nft_in_netns")
 class TestRFC1918Allow:
-    """Verify an RFC1918 host can be carved out via the override tier.
+    """Verify the two ways an RFC1918 host is carved out of the private-range reject.
 
     The private-range (RFC1918) reject lives at t20, *above* the t40
-    project-allow tier — so allowlisting a private host in t40 is a no-op:
-    the t20 reject fires first.  Only the t10 override tier, which sits
-    above t20, can reach a private host.
+    project-allow set — so an element of that set never opens a private
+    host: the t20 reject fires first.  The t10 override tier sits above
+    t20, and the pinned allow sits between the deny set and the
+    private-range reject: both reach one.
     """
 
     def test_rfc1918_reachable_via_override(self, container: str, container_pid: str) -> None:
@@ -123,6 +125,63 @@ class TestRFC1918Allow:
         assert override_pos != -1, "t10_override_v4 set must be present"
         assert rfc_pos != -1, "RFC1918 reject rules must be present"
         assert override_pos < rfc_pos, "Override set must precede RFC1918 reject rules"
+
+    def test_rfc1918_host_is_pinned_above_the_private_reject(
+        self, container: str, container_pid: str
+    ) -> None:
+        """A pinned RFC1918 host follows the deny set and precedes the RFC1918 reject."""
+        from terok_shield.nft.constants import PRIVATE_RANGES
+
+        applied = nsenter_nft(container_pid, stdin=RulesetBuilder().build_up())
+        assert applied.returncode == 0, f"Ruleset apply failed: {applied.stderr}"
+        added = nsenter_nft(container_pid, stdin=add_pinned_elements_dual([(RFC1918_HOST, None)]))
+        assert added.returncode == 0, f"Add elements failed: {added.stderr}"
+
+        # Structural: deny set, then the pinned allow, then the RFC1918 reject
+        listed = nsenter_nft(container_pid, "list", "ruleset")
+        assert listed.returncode == 0, listed.stderr
+        output = listed.stdout
+        deny_pos = output.find("@t20_security_deny_v4")
+        pinned_pos = output.find("@pinned_allow_v4")
+        rfc_pos = output.find(PRIVATE_RANGES[0])
+        assert deny_pos != -1, "t20_security_deny_v4 set must be referenced"
+        assert pinned_pos != -1, "pinned_allow_v4 set must be referenced"
+        assert rfc_pos != -1, "RFC1918 reject rules must be present"
+        assert deny_pos < pinned_pos < rfc_pos, (
+            "Pinned allow must sit between the deny set and the RFC1918 reject rules"
+        )
+        assert RFC1918_HOST in output, "The pinned host must be an element of its set"
+
+
+# -- Pinned host:port behavior --------------------------------
+
+
+@pytest.mark.needs_podman
+@pytest.mark.needs_internet
+@podman_missing
+@nft_missing
+@pytest.mark.usefixtures("nft_in_netns")
+class TestPinnedPort:
+    """Verify a pinned ``host:port`` opens that port and leaves the rest of the host closed."""
+
+    def test_port_pin_opens_its_port_and_not_its_host(
+        self, container: str, container_pid: str
+    ) -> None:
+        """One port of a host is reachable; another port of the same host is refused."""
+        ip = ALLOWED_TARGET_IPS[0]
+        # Pre-firewall: both ports answer, so the refusal below is the shield's.
+        assert_connectable(container, ip, port=ALLOWED_TARGET_HTTPS_PORT)
+        assert_connectable(container, ip, port=ALLOWED_TARGET_DNS_PORT)
+
+        applied = nsenter_nft(container_pid, stdin=RulesetBuilder().build_up())
+        assert applied.returncode == 0, f"Ruleset apply failed: {applied.stderr}"
+        added = nsenter_nft(
+            container_pid, stdin=add_pinned_elements_dual([(ip, ALLOWED_TARGET_HTTPS_PORT)])
+        )
+        assert added.returncode == 0, f"Add elements failed: {added.stderr}"
+
+        assert_connectable(container, ip, port=ALLOWED_TARGET_HTTPS_PORT)
+        assert_not_connectable(container, ip, port=ALLOWED_TARGET_DNS_PORT)
 
 
 # -- Public API allow/deny ------------------------------------

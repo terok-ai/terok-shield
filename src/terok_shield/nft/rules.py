@@ -15,7 +15,9 @@ tier (a ``Pass``).  Tier order *is* the authority order::
     preamble          accept lo / established / DNS / infra ports
     t00 hard-deny     reject the host's loopback + @HARD_DENY_RANGES  (absolute)
     t10 override      accept @override           (break-glass, above the deny)
-    t20 security-deny reject @deny + @PRIVATE_RANGES  (vault hosts + RFC1918)
+    t20 security-deny reject @deny               (vault hosts + operator deny)
+    pinned allow      accept @pinned             (project LAN hosts, host:port pairs)
+    t20 private       reject @PRIVATE_RANGES     (RFC1918 + ULA)
     t30/40 allow      accept @allow              (provider + project)
     bypass window     accept @bypass_window      (kernel-timed allow-all)
     terminal          reject (log BLOCKED)
@@ -30,6 +32,12 @@ expiry is an element with a kernel timeout, like the bypass window's: the
 kernel ends the break-glass on time, with nothing in userspace keeping the
 clock.
 
+The pinned allow sits between the two halves of t20.  It holds what the
+project's own allow list names by exact address: a private address, and an
+address·port pair for an entry that carries a port.  A deny above it still
+wins, and the private ranges below it no longer refuse a LAN host the project
+allows.  Its sets hold no learned state — every element comes from the bundle.
+
 The DOWN postures accept by policy instead of refusing.  They keep the UP
 order down to the allow tiers (DISENGAGED drops every reject from it) and end
 in a catch-all that logs ``DOWN`` — so a ``DOWN`` line is precisely a
@@ -38,7 +46,9 @@ connection the UP chain would have refused::
     preamble          accept lo / established / DNS / infra ports
     t00 hard-deny     reject host loopback + ranges  (plain DOWN only)
     t10 override      accept @override               (logged ALLOWED)
-    t20 security-deny reject @deny + @PRIVATE_RANGES (plain DOWN only)
+    t20 security-deny reject @deny                   (plain DOWN only)
+    pinned allow      accept @pinned                 (logged ALLOWED)
+    t20 private       reject @PRIVATE_RANGES         (plain DOWN only)
     t30/40 allow      accept @allow                  (logged ALLOWED)
     catch-all         log DOWN, then the accept policy
 
@@ -50,7 +60,7 @@ validated before interpolation into nft commands.
 import ipaddress
 import re
 import textwrap
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from .constants import (
@@ -68,6 +78,8 @@ from .constants import (
     PRIVATE_LOG_PREFIX,
     PRIVATE_RANGES,
     SET_BYPASS_WINDOW,
+    SET_PINNED_ALLOW,
+    SET_PINNED_PORT_ALLOW,
     TIER_OVERRIDE,
     TIER_PROJECT_ALLOW,
     TIER_PROVIDER_ALLOW,
@@ -107,6 +119,9 @@ _TIER_SETS = (
 
 # Sets whose elements carry their own kernel timeout (the ``timeout`` flag, no default).
 _TIMED_SETS = frozenset({TIER_OVERRIDE, SET_BYPASS_WINDOW})
+
+# The transports a pinned ``host:port`` pair opens: a port is a port on both.
+_PORT_TRANSPORTS = ("tcp", "udp")
 
 _INPUT_CHAIN = """\
     chain input {
@@ -175,6 +190,7 @@ class RulesetBuilder:
             self._range_reject(HARD_DENY_RANGES, PRIVATE_LOG_PREFIX),  # t00 absolute
             self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX),  # t10 break-glass
             self._match(TIER_SECURITY_DENY, _REJECT, DENIED_LOG_PREFIX),  # t20 deny set
+            self._pinned_accept(),  # the project's exact addresses, above RFC1918
             self._range_reject(PRIVATE_RANGES, PRIVATE_LOG_PREFIX),  # t20 RFC1918
             self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),  # t30 provider
             self._match(TIER_PROJECT_ALLOW, "accept", ALLOWED_LOG_PREFIX),  # t40 project
@@ -192,13 +208,15 @@ class RulesetBuilder:
         kept *above* the deny — a break-glass host must stay reachable in
         every posture that enforces the deny.
 
-        The allow tiers (t10 override, t30 provider, t40 project) accept
-        logged ``ALLOWED`` before the catch-all, exactly as UP would, so the
-        catch-all's ``DOWN`` line is left for what the UP posture would have
-        refused: a new connection accepted *only because the shield is down*.
-        That is what makes a task running DOWN harvestable — the reader
-        records each ``DOWN`` line as a promotion candidate.  The timed
-        window has no place here: it only ever widens UP.
+        The allow tiers (t10 override, the pinned allow, t30 provider, t40
+        project) accept logged ``ALLOWED`` before the catch-all, exactly as UP
+        would, so the catch-all's ``DOWN`` line is left for what the UP
+        posture would have refused: a new connection accepted *only because
+        the shield is down*.  That is what makes a task running DOWN
+        harvestable — the reader records each ``DOWN`` line as a promotion
+        candidate.  The pinned allow keeps its place above the private
+        ranges, so a LAN host the project allows stays reachable in plain
+        DOWN.  The timed window has no place here: it only ever widens UP.
 
         Args:
             disengaged: If True (DISENGAGED), enforce nothing: no hard-deny
@@ -216,7 +234,12 @@ class RulesetBuilder:
         """
         sections = [self._preamble_lines()]
         if disengaged:
-            sections.append(self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX))
+            sections.extend(
+                (
+                    self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX),
+                    self._pinned_accept(),
+                )
+            )
         else:
             sections.extend(
                 (
@@ -224,6 +247,7 @@ class RulesetBuilder:
                     self._range_reject(HARD_DENY_RANGES, PRIVATE_LOG_PREFIX),
                     self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX),
                     self._match(TIER_SECURITY_DENY, _REJECT, DENIED_LOG_PREFIX),
+                    self._pinned_accept(),
                     self._range_reject(PRIVATE_RANGES, PRIVATE_LOG_PREFIX),
                 )
             )
@@ -276,6 +300,11 @@ class RulesetBuilder:
         t10.  It also checks that the timed window, if open, is timed: a window
         element with no timeout is a permanent allow-all below the deny tiers,
         so a ruleset carrying one is not the UP posture, whatever else it holds.
+
+        The pinned-allow sets and their accepts are left unchecked on purpose,
+        here and in [`verify_down`][terok_shield.nft.rules.RulesetBuilder.verify_down]:
+        they only ever open, and a table applied before they existed is still
+        the posture it was applied as.
         """
         errors: list[str] = []
         if f"table {NFT_TABLE}" not in nft_output:
@@ -395,13 +424,21 @@ class RulesetBuilder:
         )
 
     def _set_decls(self) -> str:
-        """Declare every tier set (dual-stack), with the right flags per tier."""
+        """Declare every tier set and the pinned-allow sets (dual-stack), with the right flags each.
+
+        A pinned port set holds address·port pairs: single addresses, so no
+        ``interval`` flag.
+        """
         lines: list[str] = []
-        for base in _TIER_SETS:
+        for base in (*_TIER_SETS, SET_PINNED_ALLOW):
             timeout = self._set_timeout if base == TIER_PROJECT_ALLOW else ""
             timed = base in _TIMED_SETS
             lines.append(f"    {self._decl(f'{base}_v4', 'ipv4_addr', timeout, timed=timed)}")
             lines.append(f"    {self._decl(f'{base}_v6', 'ipv6_addr', timeout, timed=timed)}")
+        lines += (
+            f"    set {SET_PINNED_PORT_ALLOW}_{fam} {{ type {family} . inet_service; }}"
+            for fam, family in (("v4", "ipv4_addr"), ("v6", "ipv6_addr"))
+        )
         return "\n".join(lines)
 
     @staticmethod
@@ -445,17 +482,41 @@ class RulesetBuilder:
         return "\n".join(lines)
 
     @staticmethod
-    def _match(base: str, verdict: str, prefix: str = "") -> str:
+    def _match(base: str, verdict: str, prefix: str = "", *, selector: str = "daddr") -> str:
         """Emit the dual-stack set-match rules for tier *base* (``@base_v4``/``_v6``).
 
         *verdict* is ``accept`` or the reject expression.  A *prefix* adds an
         NFLOG audit tag (only new connections reach these rules, since
-        ``established,related`` is accepted in the preamble).
+        ``established,related`` is accepted in the preamble).  *selector* is
+        what the rule looks up in the set: the destination address, or a
+        concatenation that starts with it.
         """
         log = f'log group {NFLOG_GROUP} prefix "{prefix}: " counter ' if prefix else ""
         return (
-            f"        ip daddr @{base}_v4 {log}{verdict}\n"
-            f"        ip6 daddr @{base}_v6 {log}{verdict}"
+            f"        ip {selector} @{base}_v4 {log}{verdict}\n"
+            f"        ip6 {selector} @{base}_v6 {log}{verdict}"
+        )
+
+    @classmethod
+    def _pinned_accept(cls) -> str:
+        """Emit the pinned-allow accepts: exact addresses, then address·port pairs.
+
+        A pair rule names its transport, because only a transport header
+        carries a port: one rule each for TCP and UDP.
+        """
+        return "\n".join(
+            (
+                cls._match(SET_PINNED_ALLOW, "accept", ALLOWED_LOG_PREFIX),
+                *(
+                    cls._match(
+                        SET_PINNED_PORT_ALLOW,
+                        "accept",
+                        ALLOWED_LOG_PREFIX,
+                        selector=f"daddr . {transport} dport",
+                    )
+                    for transport in _PORT_TRANSPORTS
+                ),
+            )
         )
 
     def _gateways(self) -> tuple[str, ...]:
@@ -596,6 +657,34 @@ def add_override_elements_dual(ips: list[str], *, timeouts: Mapping[str, int] | 
     is added without one: an override that never expires.
     """
     return _emit_dual(add_elements, TIER_OVERRIDE, ips, timeouts=timeouts)
+
+
+def add_pinned_elements_dual(pins: Iterable[tuple[str, int | None]]) -> str:
+    """Seed the pinned-allow sets from *pins*: ``(address, port)``, the port ``None`` for every port.
+
+    An address without a port — an IP or a CIDR — goes into the address sets.
+    Those are interval sets, and nft refuses a transaction in which two
+    elements overlap, so the addresses are collapsed first: a subnet stands
+    for every address and subnet inside it.  An address with a port goes into
+    the port sets as one address·port pair.
+
+    Raises:
+        ValueError: For text that is no IP or CIDR, a port outside 1..65535,
+            and a CIDR with a port — a pair holds one address.
+    """
+    pins = list(pins)
+    whole = _collapsed(address for address, port in pins if port is None)
+    pairs = dict.fromkeys(
+        (_safe_address(address), _safe_port(port)) for address, port in pins if port is not None
+    )
+    commands = [_emit_dual(add_elements, SET_PINNED_ALLOW, whole)]
+    for fam, wanted in (("v4", True), ("v6", False)):
+        elements = [f"{ip} . {port}" for ip, port in pairs if _is_v4(ip) is wanted]
+        if elements:
+            commands.append(
+                f"add element {NFT_TABLE} {SET_PINNED_PORT_ALLOW}_{fam} {{ {', '.join(elements)} }}\n"
+            )
+    return "".join(commands)
 
 
 def flush_override_sets() -> str:
@@ -856,6 +945,34 @@ def safe_ip(value: str) -> str:
         return str(ipaddress.ip_address(v))
     except ValueError as e:
         raise ValueError(f"Invalid IP/CIDR: {v!r}") from e
+
+
+def _safe_address(value: str) -> str:
+    """Validate *value* as one IPv4 or IPv6 address and return its canonical text.
+
+    Raises:
+        ValueError: For a CIDR, like any other text that is no single address.
+    """
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError as e:
+        raise ValueError(f"Invalid IP address: {value!r}") from e
+
+
+def _collapsed(ips: Iterable[str]) -> list[str]:
+    """*ips* as the fewest networks that cover them, IPv4 first: no two of them overlap.
+
+    A network of one address is written as the bare address.
+
+    Raises:
+        ValueError: For text that is no IP or CIDR.
+    """
+    nets = [ipaddress.ip_network(safe_ip(ip), strict=False) for ip in ips]
+    collapsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
+        *ipaddress.collapse_addresses(n for n in nets if isinstance(n, ipaddress.IPv4Network)),
+        *ipaddress.collapse_addresses(n for n in nets if isinstance(n, ipaddress.IPv6Network)),
+    ]
+    return [str(net.network_address if net.num_addresses == 1 else net) for net in collapsed]
 
 
 def _safe_ipv4(value: str) -> str:

@@ -35,6 +35,7 @@ from terok_shield.nft.rules import (
     add_elements,
     add_elements_dual,
     add_override_elements_dual,
+    add_pinned_elements_dual,
     arm_bypass_window,
     delete_deny_elements_dual,
     disarm_bypass_window,
@@ -53,10 +54,16 @@ from ..testnet import (
     IPV4_CIDR_HOST_BITS_CANONICAL,
     IPV6_CLOUDFLARE,
     IPV6_NET1,
+    IPV6_ULA,
     IPV6_VERBOSE,
     IPV6_VERBOSE_CANONICAL,
+    LAN_HOST,
     LINK_LOCAL_DNS,
     LOCALHOST_GRANT_PORT,
+    PINNED_PORT,
+    PINNED_PORT2,
+    RFC1918_CIDR_192,
+    RFC1918_HOST,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
@@ -194,9 +201,15 @@ def test_hook_ruleset_accepts_dns_to_the_configured_forwarder() -> None:
 
 
 def test_hook_ruleset_default_tcp_rules_are_dns_only() -> None:
-    """Without loopback ports, TCP port rules must be limited to DNS."""
+    """Without loopback ports, TCP port rules must be limited to DNS.
+
+    The pinned-allow pair rules match a port too, but against a set: they
+    open what the set holds, and a default ruleset seeds none.
+    """
     tcp_rules = [
-        line.strip() for line in RulesetBuilder().build_up().splitlines() if "tcp dport" in line
+        line.strip()
+        for line in RulesetBuilder().build_up().splitlines()
+        if line.strip().startswith("tcp dport")
     ]
     assert tcp_rules
     assert all(line.startswith("tcp dport 53 ") for line in tcp_rules)
@@ -1099,6 +1112,170 @@ def test_verify_down_rejects_an_up_ruleset() -> None:
 def test_verify_down_reports_errors_for_empty_input() -> None:
     """Empty nft output should fail down-posture verification."""
     assert _builder.verify_down("")
+
+
+# ── The pinned allow: exact addresses, above the private ranges ──
+
+_PINNED_RULES = (
+    "ip daddr @pinned_allow_v4",
+    "ip6 daddr @pinned_allow_v6",
+    "ip daddr . tcp dport @pinned_port_allow_v4",
+    "ip6 daddr . tcp dport @pinned_port_allow_v6",
+    "ip daddr . udp dport @pinned_port_allow_v4",
+    "ip6 daddr . udp dport @pinned_port_allow_v6",
+)
+
+_POSTURES = [
+    pytest.param(_builder.build_up(), id="up"),
+    pytest.param(_builder.build_down(), id="down"),
+    pytest.param(_builder.build_down(disengaged=True), id="disengaged"),
+]
+
+
+def _pinned_rule(ruleset: str, selector: str) -> str:
+    """The single rule line of *ruleset* that looks *selector* up in its pinned set."""
+    (rule,) = (ln.strip() for ln in ruleset.splitlines() if ln.strip().startswith(f"{selector} "))
+    return rule
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES[:2])
+def test_the_pinned_allow_sits_between_the_deny_and_the_private_ranges(ruleset: str) -> None:
+    """A deny still wins over a pinned allow, and the private ranges no longer refuse it.
+
+    That place is the whole mechanism: below the deny set, so a vault host
+    or the operator's own deny stays refused; above the private-range
+    reject, so a LAN host the project allows is reached.  Plain DOWN keeps
+    the private ranges, so it keeps the pinned allow above them too.
+    """
+    deny = ruleset.index("@t20_security_deny_v6")
+    private = ruleset.index(PRIVATE_RANGES[0])
+    for selector in _PINNED_RULES:
+        assert deny < ruleset.index(_pinned_rule(ruleset, selector)) < private, selector
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES)
+def test_the_pinned_allow_stays_below_the_floor_and_the_override(ruleset: str) -> None:
+    """Nothing pinned outranks t00 or t10: the floor is absolute in every posture that has one."""
+    first_pinned = min(ruleset.index(_pinned_rule(ruleset, selector)) for selector in _PINNED_RULES)
+    assert ruleset.index("@t10_override_v6") < first_pinned
+    if HARD_DENY_RANGES[0] in ruleset:
+        assert ruleset.index(HARD_DENY_RANGES[0]) < first_pinned
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES)
+def test_a_pinned_accept_is_audited_as_allowed_in_every_posture(ruleset: str) -> None:
+    """A pinned accept is terminal, so it carries the ``ALLOWED`` tag itself.
+
+    In the down postures it stands ahead of the catch-all: a LAN host the
+    project allows is no ``DOWN`` line, so a harvest never offers it again.
+    """
+    for selector in _PINNED_RULES:
+        rule = _pinned_rule(ruleset, selector)
+        assert f'prefix "{_ALLOWED_LOG_PREFIX}: "' in rule, selector
+        assert rule.endswith(" accept"), selector
+        if "ct state new log" in ruleset:
+            assert ruleset.index(rule) < ruleset.index("ct state new log"), selector
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES)
+def test_the_pinned_sets_are_declared_in_every_posture(ruleset: str) -> None:
+    """Address sets take subnets; a port set holds address·port pairs of single addresses."""
+    assert "set pinned_allow_v4 { type ipv4_addr; flags interval; }" in ruleset
+    assert "set pinned_allow_v6 { type ipv6_addr; flags interval; }" in ruleset
+    assert "set pinned_port_allow_v4 { type ipv4_addr . inet_service; }" in ruleset
+    assert "set pinned_port_allow_v6 { type ipv6_addr . inet_service; }" in ruleset
+
+
+def test_the_dnsmasq_timeout_stays_off_the_pinned_sets() -> None:
+    """A pinned element never expires: only the t40 set carries the learned-address timeout."""
+    ruleset = RulesetBuilder(set_timeout="30m").build_up()
+    assert "set pinned_allow_v4 { type ipv4_addr; flags interval; }" in ruleset
+    assert "set pinned_port_allow_v4 { type ipv4_addr . inet_service; }" in ruleset
+
+
+def test_add_pinned_elements_dual_routes_by_port_and_family() -> None:
+    """An address without a port opens whole; one with a port joins the pair set of its family."""
+    cmd = add_pinned_elements_dual(
+        [(LAN_HOST, None), (IPV6_ULA, None), (LAN_HOST, PINNED_PORT), (IPV6_ULA, PINNED_PORT)]
+    )
+    assert cmd == (
+        _add_element_command("pinned_allow_v4", LAN_HOST)
+        + _add_element_command("pinned_allow_v6", IPV6_ULA)
+        + _add_element_command("pinned_port_allow_v4", f"{LAN_HOST} . {PINNED_PORT}")
+        + _add_element_command("pinned_port_allow_v6", f"{IPV6_ULA} . {PINNED_PORT}")
+    )
+
+
+def test_one_host_takes_several_pinned_ports() -> None:
+    """Each port of a host is its own pair; a pair named twice is added once."""
+    cmd = add_pinned_elements_dual(
+        [(LAN_HOST, PINNED_PORT), (LAN_HOST, PINNED_PORT2), (LAN_HOST, PINNED_PORT)]
+    )
+    assert cmd == _add_element_command(
+        "pinned_port_allow_v4", f"{LAN_HOST} . {PINNED_PORT}", f"{LAN_HOST} . {PINNED_PORT2}"
+    )
+
+
+def test_a_port_pin_leaves_the_rest_of_the_host_closed() -> None:
+    """``host:port`` puts nothing into the address set: only the pair opens."""
+    assert "pinned_allow_v" not in add_pinned_elements_dual([(LAN_HOST, PINNED_PORT)])
+
+
+def test_pinned_addresses_are_collapsed_before_they_seed_an_interval_set() -> None:
+    """nft refuses a transaction with overlapping interval elements: a subnet stands for its hosts."""
+    cmd = add_pinned_elements_dual(
+        [(LAN_HOST, None), (RFC1918_CIDR_192, None), (RFC1918_HOST, None)]
+    )
+    assert cmd == _add_element_command("pinned_allow_v4", RFC1918_HOST, RFC1918_CIDR_192)
+
+
+def test_add_pinned_elements_dual_returns_empty_without_pins() -> None:
+    """No pin, no command: the rebuild paths append the result as it is."""
+    assert add_pinned_elements_dual([]) == ""
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [
+        pytest.param((RFC1918_CIDR_192, PINNED_PORT), id="subnet-with-port"),
+        pytest.param((LAN_HOST, 0), id="port-zero"),
+        pytest.param((LAN_HOST, 65536), id="port-past-range"),
+        pytest.param((LAN_HOST, True), id="bool-port"),
+        pytest.param((TEST_DOMAIN, PINNED_PORT), id="name-with-port"),
+        pytest.param((TEST_DOMAIN, None), id="name"),
+        pytest.param((f"{LAN_HOST}; drop", None), id="injection"),
+    ],
+)
+def test_add_pinned_elements_dual_refuses_what_it_cannot_hold(pin: tuple[str, int | None]) -> None:
+    """A pin is validated before it is interpolated, and a refused one adds nothing."""
+    with pytest.raises(ValueError):
+        add_pinned_elements_dual([pin])
+
+
+@pytest.mark.parametrize(
+    ("ruleset", "verify"),
+    [
+        pytest.param(_builder.build_up(), _builder.verify_up, id="up"),
+        pytest.param(_builder.build_down(), _builder.verify_down, id="down"),
+        pytest.param(
+            _builder.build_down(disengaged=True),
+            lambda output: _builder.verify_down(output, disengaged=True),
+            id="disengaged",
+        ),
+    ],
+)
+def test_a_table_applied_before_the_pinned_allow_existed_still_verifies(
+    ruleset: str, verify: Callable[[str], list[str]]
+) -> None:
+    """A running container keeps the table it was given: no pinned set, no pinned rule.
+
+    The pinned allow only ever opens, so a table without it enforces all
+    the posture promises — ``shield_state`` must keep naming it, not report
+    an error.
+    """
+    older = "\n".join(ln for ln in ruleset.splitlines() if "pinned_" not in ln)
+    assert "pinned" not in older
+    assert verify(older) == []
 
 
 # ── build_quarantine() ─────────────────────────────────────────

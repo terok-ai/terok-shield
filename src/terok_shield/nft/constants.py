@@ -15,9 +15,14 @@ NFT_TABLE_NAME = "terok_shield"
 # self-evident.  Tier 00 (hard-deny) is static CIDR ranges, not a set.
 TIER_OVERRIDE = "t10_override"  # tier 10 — break-glass allow, above the deny
 TIER_SECURITY_DENY = "t20_security_deny"  # tier 20 — vault hosts + operator deny
-TIER_PROVIDER_ALLOW = "t30_provider_allow"  # tier 30 — agent/provider egress (executor)
-TIER_PROJECT_ALLOW = "t40_project_allow"  # tier 40 — common sets + git remote + custom
+TIER_PROVIDER_ALLOW = "t30_provider_allow"  # tier 30 — provider egress + curated lists
+TIER_PROJECT_ALLOW = "t40_project_allow"  # tier 40 — the operator's own: git remote + custom
 SET_BYPASS_WINDOW = "bypass_window"  # timed allow-all (kernel-timeout elements)
+# The pinned allow: what the project's own allow list (t40) opens by exact
+# address.  Accepted below the deny set and above PRIVATE_RANGES, so it is how
+# a project reaches a LAN host, and how a ``host:port`` entry opens one port.
+SET_PINNED_ALLOW = "pinned_allow"  # addresses and subnets, every port
+SET_PINNED_PORT_ALLOW = "pinned_port_allow"  # address . port pairs, TCP and UDP
 
 # ── Network defaults ────────────────────────────────────
 # Used as parameter defaults in nft.py and re-exported by config.py.

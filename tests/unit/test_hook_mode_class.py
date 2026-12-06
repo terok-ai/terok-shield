@@ -38,6 +38,7 @@ from terok_shield.hooks.mode import OVERRIDE_NEEDS_RULESET, WINDOW_NEEDS_UP, Hoo
 from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
     DNSMASQ_BIND_KRUN,
+    NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
 )
@@ -58,9 +59,13 @@ from ..testnet import (
     IPV6_VERBOSE,
     IPV6_VERBOSE_CANONICAL,
     KRUN_DNSMASQ_BIND,
+    LAN_DOMAIN,
+    LAN_HOST,
     LOCALHOST_GRANT,
     LOCALHOST_GRANT_PORT,
+    PINNED_PORT,
     RFC1918_CIDR_10,
+    RFC1918_CIDR_192,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
@@ -2571,7 +2576,7 @@ def test_resolve_needs_a_launched_bundle(make_hook_mode: HookModeHarnessFactory)
 def test_resolve_refreshes_every_cache_and_rewrites_no_tier(
     make_hook_mode: HookModeHarnessFactory, force: bool
 ) -> None:
-    """On a static tier, resolve() re-resolves allow, override and deny; the authored tiers stay."""
+    """On a static tier, resolve() re-resolves allow, override, project and deny; the authored tiers stay."""
     harness = make_hook_mode()
     bundle = _authored_bundle(harness.config.state_dir.resolve(), DnsTier.GETENT)
     tiers = ("project_allow", "override", "security_deny")
@@ -2583,16 +2588,17 @@ def test_resolve_refreshes_every_cache_and_rewrites_no_tier(
     calls = harness.dns.resolve_and_cache.call_args_list
     assert [c.args[1] for c in calls] == [bundle.resolved_cache]
     assert {c.kwargs["force"] for c in calls} == {force}
-    # The override and deny names resolve one by one, into caches that keep
-    # them apart; both keep a name's addresses when it goes silent.
+    # The override, project and deny names resolve one by one, into caches
+    # that keep them apart; each keeps a name's addresses when it goes silent.
     named = harness.dns.resolve_names_and_cache.call_args_list
     assert [(c.args[0], c.args[1]) for c in named] == [
         ([TEST_DOMAIN2], bundle.override_resolved),
+        ([TEST_DOMAIN], bundle.project_resolved),
         ([CONTAINER_HOSTNAME], bundle.deny_resolved),
     ]
     assert {c.kwargs["force"] for c in named} == {force}
     assert {c.kwargs["source_mtime"] for c in named} == {bundle.policy_mtime()}
-    assert [c.kwargs.get("keep_unanswered", False) for c in named] == [True, True]
+    assert [c.kwargs.get("keep_unanswered", False) for c in named] == [True, True, True]
     assert {tier: bundle.tier_path(tier).read_text() for tier in tiers} == authored
 
 
@@ -2642,10 +2648,14 @@ def test_resolve_leaves_live_tier_allow_resolution_to_dnsmasq(
 
     assert not bundle.resolved_cache.exists()
     harness.dns.resolve_and_cache.assert_not_called()
-    # Overrides never ride dnsmasq, and dnsmasq never fills a deny: even the
-    # live tier resolves both itself.
+    # Overrides and pinned allows never ride dnsmasq, and dnsmasq never fills
+    # a deny: even the live tier resolves all three itself.
     named = harness.dns.resolve_names_and_cache.call_args_list
-    assert [c.args[1] for c in named] == [bundle.override_resolved, bundle.deny_resolved]
+    assert [c.args[1] for c in named] == [
+        bundle.override_resolved,
+        bundle.project_resolved,
+        bundle.deny_resolved,
+    ]
 
 
 # ── the timed allow-all window ───────────────────────────────────────────
@@ -4900,3 +4910,290 @@ def test_a_failed_refresh_never_blocks_the_posture_change(
         harness.mode.shield_up("test-ctr")
     harness.ruleset.verify_up.assert_called_once()
     assert any("disk full" in record.message for record in caplog.records)
+
+
+# ── the pinned allow: project allows held to exact addresses ─────────────
+
+
+def _authoring_harness(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> tuple[HookModeHarness, StateBundle]:
+    """A harness that re-authors a launched bundle on *tier*, with no profile entries of its own."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.profiles.compose_profiles.return_value = []
+    return harness, _launched(config.state_dir, tier)
+
+
+def _host_answers(harness: HookModeHarness, bundle: StateBundle, answers: dict[str, str]) -> None:
+    """Make the host answer each project name *answers* knows with the address it gives."""
+
+    def _resolve(names: list[str], cache_path: Path, **_kw: object) -> None:
+        if cache_path == bundle.project_resolved:
+            write_lines(cache_path, [f"{n} {answers[n]}" for n in names if n in answers])
+
+    harness.dns.resolve_names_and_cache.side_effect = _resolve
+
+
+def _pinned_seed(set_name: str, *elements: str) -> str:
+    """The nft command that seeds *set_name* with *elements*."""
+    return f"add element {NFT_TABLE} {set_name} {{ {', '.join(elements)} }}\n"
+
+
+_LAN_HOST_SEED = _pinned_seed("pinned_allow_v4", LAN_HOST)
+_PORT_SEED = _pinned_seed("pinned_port_allow_v4", f"{TEST_IP1} . {PINNED_PORT}")
+
+
+@pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP])
+def test_authoring_pins_a_lan_host_and_a_port_into_the_ruleset(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> None:
+    """A project allow that answers with a LAN address, or carries a port, is seeded as a pin.
+
+    The host resolves the names on every DNS tier.  On the live tier dnsmasq
+    would add the answer to the t40 set, below the private-range reject, and
+    it knows no port — so a pin cannot wait for the workload's own query.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, tier)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST, TEST_DOMAIN: TEST_IP1})
+
+    harness.mode.refresh("test", [], project_allow=[LAN_DOMAIN, f"{TEST_DOMAIN}:{PINNED_PORT}"])
+
+    ruleset = bundle.ruleset.read_text()
+    assert _LAN_HOST_SEED in ruleset
+    assert _PORT_SEED in ruleset
+
+
+@mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+def test_pre_start_pins_the_project_allow_at_launch(
+    _has_hooks: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+) -> None:
+    """The first launch pins too: the OCI hook applies ``ruleset.nft`` with the seeds in it."""
+    _set_euid(monkeypatch, 0)
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.runner.run.return_value = _MODERN_PODMAN_INFO
+    harness.profiles.compose_profiles.return_value = []
+    bundle = StateBundle(config.state_dir)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST})
+
+    harness.mode.pre_start("test", ["dev-standard"], project_allow=[LAN_DOMAIN])
+
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+
+
+def test_a_port_entry_opens_its_port_and_not_its_host(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """``host:port`` reaches no address set, no static resolution and no dnsmasq line.
+
+    Each of those would open every port of the host, which is more than the
+    entry asks for.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {TEST_DOMAIN: TEST_IP1})
+
+    harness.mode.refresh("test", [], project_allow=[f"{TEST_DOMAIN}:{PINNED_PORT}"])
+
+    ruleset = bundle.ruleset.read_text()
+    assert _PORT_SEED in ruleset
+    assert "t40_project_allow_v4 {" not in ruleset.split("\n}\n", 1)[1]
+    assert TEST_DOMAIN not in bundle.dnsmasq_conf.read_text()
+
+
+def test_only_the_project_tiers_own_names_are_resolved_for_a_pin(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A provider name is never pinned, so no name outside the project tier can open the LAN."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST, TEST_DOMAIN2: LAN_HOST})
+
+    harness.mode.refresh("test", [], provider_allow=[TEST_DOMAIN2], project_allow=[LAN_DOMAIN])
+
+    (call,) = [
+        c
+        for c in harness.dns.resolve_names_and_cache.call_args_list
+        if c.args[1] == bundle.project_resolved
+    ]
+    assert call.args[0] == [LAN_DOMAIN]
+    assert call.kwargs["keep_unanswered"] is True
+    assert read_name_resolution(bundle.project_resolved) == {LAN_DOMAIN: [LAN_HOST]}
+
+
+def test_authoring_drops_the_project_cache_when_no_name_is_left(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A name taken off the project allow stops pinning: its cached address must not stay open."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")  # left by the launch
+
+    harness.mode.refresh("test", [], project_allow=[TEST_IP1])
+
+    assert not bundle.project_resolved.exists()
+    assert "pinned_allow_v4 {" not in bundle.ruleset.read_text().split("\n}\n", 1)[1]
+
+
+def test_authoring_logs_and_audits_each_pin(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A pin lands in the log and the audit trail with the addresses its entry got.
+
+    A name can be pointed at the LAN by whoever answers for it, so what it
+    opened is on record each time the policy is written.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST, TEST_DOMAIN: TEST_IP1})
+    port_entry = f"{TEST_DOMAIN}:{PINNED_PORT}"
+
+    with caplog.at_level(logging.INFO):
+        harness.mode.refresh("test", [], project_allow=[LAN_DOMAIN, port_entry, TEST_DOMAIN2])
+
+    pins = [c for c in harness.audit.log_event.call_args_list if c.args[1:2] == ("pinned",)]
+    assert pins == [
+        mock.call("test", "pinned", dest=LAN_DOMAIN, detail=LAN_HOST),
+        mock.call("test", "pinned", dest=port_entry, detail=TEST_IP1),
+    ]
+    assert any(LAN_DOMAIN in r.message and LAN_HOST in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("tiers", "refused"),
+    [
+        pytest.param(
+            {"project_allow": [f"*.{TEST_DOMAIN}:{PINNED_PORT}"]},
+            f"*.{TEST_DOMAIN}:{PINNED_PORT}: a port is enforced on one host, and a wildcard",
+            id="project-wildcard",
+        ),
+        pytest.param(
+            {"project_allow": [f"{RFC1918_CIDR_192}:{PINNED_PORT}"]},
+            f"{RFC1918_CIDR_192}:{PINNED_PORT}: a port is enforced on one host, not on a subnet",
+            id="project-subnet",
+        ),
+        pytest.param(
+            {"provider_allow": [f"{TEST_DOMAIN}:{PINNED_PORT}"]},
+            f"{TEST_DOMAIN}:{PINNED_PORT}: a port is enforced on a project allow only",
+            id="provider-allow",
+        ),
+        pytest.param(
+            {"security_deny": [f"{TEST_DOMAIN}:{PINNED_PORT}"]},
+            f"{TEST_DOMAIN}:{PINNED_PORT}: a port is enforced on a project allow only",
+            id="security-deny",
+        ),
+        pytest.param(
+            {"override": [f"{LAN_HOST}:{PINNED_PORT}"]},
+            f"{LAN_HOST}:{PINNED_PORT}: a port is enforced on a project allow only",
+            id="override",
+        ),
+    ],
+)
+def test_authoring_refuses_a_port_the_ruleset_would_not_enforce(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    tiers: dict[str, list[str]],
+    refused: str,
+) -> None:
+    """A port that cannot hold fails the authoring, and the bundle stays as the launch left it.
+
+    Applied without its port, the entry would open — or deny — the whole
+    host.  So nothing of the refused policy is written: not a tier, not the
+    ruleset the next start would replay.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.mode.refresh("test", [], project_allow=[TEST_DOMAIN])
+    before = {path: path.read_text() for path in (bundle.ruleset, *bundle.policy_dir.iterdir())}
+
+    with pytest.raises(ValueError, match=re.escape(refused)):
+        harness.mode.refresh("test", [], **tiers)
+
+    assert {path: path.read_text() for path in before} == before
+    assert sorted(bundle.policy_dir.iterdir()) == sorted(set(before) - {bundle.ruleset})
+
+
+def test_a_profile_entry_is_held_to_the_same_port_rule(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Profiles compose into the project tier, so a profile's wildcard takes no port either."""
+    harness, _ = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.profiles.compose_profiles.return_value = [f"*.{TEST_DOMAIN}:{PINNED_PORT}"]
+
+    with pytest.raises(ValueError, match="a wildcard names none"):
+        harness.mode.refresh("test", ["custom"])
+    with pytest.raises(ValueError, match="a wildcard names none"):
+        harness.mode.preview(profiles=["custom"])
+
+
+def test_a_localhost_grant_keeps_its_port_in_every_tier(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """``localhost:PORT`` is a preamble port, not a pin: no tier refuses it."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    harness.mode.refresh(
+        "test", [], provider_allow=[LOCALHOST_GRANT], project_allow=[LOCALHOST_GRANT]
+    )
+
+    assert set(bundle.read_effective().localhost_ports()) == {LOCALHOST_GRANT_PORT}
+    assert bundle.read_pinned_allows() == []
+
+
+@pytest.mark.parametrize(
+    ("transition", "kwargs"),
+    [
+        pytest.param("up", {}, id="up"),
+        pytest.param("down", {}, id="down"),
+        pytest.param("down", {"disengaged": True}, id="disengaged"),
+    ],
+)
+def test_a_posture_change_seeds_the_pins_with_the_table_and_notes_them(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    transition: str,
+    kwargs: dict[str, bool],
+) -> None:
+    """The pinned sets hold no learned state: every rebuild seeds them from the bundle.
+
+    They arrive in the transaction that publishes the table, so a LAN host
+    the project allows is never refused between the two — and each posture
+    change puts on record what the table now opens.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_IP1}:{PINNED_PORT}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+
+    getattr(harness.mode, f"shield_{transition}")("test-ctr", **kwargs)
+
+    (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]
+    assert _LAN_HOST_SEED in publication
+    assert _PORT_SEED in publication
+    harness.audit.log_event.assert_any_call("test-ctr", "pinned", dest=LAN_DOMAIN, detail=LAN_HOST)
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
+def test_preview_pins_the_literals_and_leaves_the_names_out(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, down: bool
+) -> None:
+    """A preview resolves nothing, so it pins what needs no answer: the literals.
+
+    A literal with a port joins the pair set and stays out of the t40 seed,
+    which would open the rest of its host.
+    """
+    harness = make_hook_mode(config=make_config(), ruleset=RulesetBuilder())
+    harness.profiles.compose_profiles.return_value = [
+        LAN_HOST,
+        f"{TEST_IP1}:{PINNED_PORT}",
+        f"{LAN_DOMAIN}:{PINNED_PORT}",
+        TEST_IP2,
+    ]
+
+    ruleset = harness.mode.preview(down=down, profiles=["custom"])
+
+    assert _LAN_HOST_SEED in ruleset
+    assert _PORT_SEED in ruleset
+    assert _pinned_seed("t40_project_allow_v4", LAN_HOST, TEST_IP2) in ruleset
+    assert LAN_DOMAIN not in ruleset
+    harness.dns.resolve_names_and_cache.assert_not_called()

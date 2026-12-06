@@ -187,6 +187,12 @@ Changes take effect immediately. The allow is persisted to the `policy/live`
 overlay (as a `+` line) and survives `down`/`up` posture cycles. If you denied
 the target earlier, the allow flips that verdict automatically.
 
+A live `allow` opens a whole host. A target with a port (`host:22`) is refused:
+a port is enforced on a project allow only, which the launch pins — see
+[the pinned allow](../security.md#the-pinned-allow). A live `allow` does not
+open a private address either: its set sits below the private-range rejects.
+List such a host in a profile, or grant an [override](#override).
+
 **The security tier is not yours to flip.** A target the t20 security tier
 denies — a vault-relayed provider host the orchestrator keeps the agent from
 reaching directly — is refused, and so is any name under one of its domains
@@ -234,7 +240,7 @@ terok-shield deny <container> <target>
 | Argument | Description |
 |----------|-------------|
 | `container` | Container name or ID |
-| `target` | Domain name or IP address to deny |
+| `target` | Domain name or IP address to deny — a whole host: a target with a port is refused |
 
 ```bash
 terok-shield deny my-container example.com
@@ -275,9 +281,11 @@ the audit log records it as `down` — a task can run down and still be
 
 A t10 override opens one private host or one private range in every
 enforcing posture. Shield logs a CIDR override as a warning. The
-private-range reject sits above the allow tiers, so an allowlist entry does
-not open a private address. The hard-deny floor sits above t10, so no
-override reaches a link-local or IMDS address.
+private-range reject sits above the allow tiers, so a live `allow` does not
+open a private address. A project allow does, through the
+[pinned allow](../security.md#the-pinned-allow), in plain DOWN as in UP. The
+hard-deny floor sits above t10, so no override reaches a link-local or IMDS
+address.
 
 On `lookup` and `getent`, a plain `down` prints to stderr the denied names
 whose deny now holds only the addresses they resolved to: down accepts by

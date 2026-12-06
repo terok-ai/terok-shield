@@ -32,6 +32,7 @@ Each line is a JSON object:
 | `override_revoked` | Break-glass revoked before its expiry, written once no running ruleset holds it (`dest` is the target; `detail` repeats the grant's `expires=` and `reason`, plus `at next start` when the container was stopped). Not written when nft could not drop the override from the running ruleset — the revoke then fails with an error |
 | `override_expired` | An authored t10 override had already run out, so it was not applied (`detail` carries `expires=`) |
 | `override_range` | A t10 override opens a whole CIDR above the security tier (`detail` is the range) |
+| `pinned` | A project allow is held to exact addresses: a LAN host, or the one port of a `host:port` entry (`dest` is the entry as written; `detail` lists the addresses it got). Written at launch and restart, on `shield up` and on `shield down`; see [the pinned allow](../security.md#the-pinned-allow) |
 | `note` | Names the container's DNS tier pins to the addresses they resolved to, one line per kind — allowlisted, break-glass, denied — worded for the posture. Written at launch and restart, on `shield up` (every kind) and on a plain `shield down` (denied names only); see [Pinned names](modes.md#pinned-names-and-the-rotation-warning) |
 | `error` | Something failed |
 

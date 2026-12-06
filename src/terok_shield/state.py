@@ -19,6 +19,7 @@ Bundle layout::
     │   └── live                       #   runtime overlay (folded into its tiers)
     ├── resolved.ips                   # derived: resolved allow IPs (t40 set seed)
     ├── override_resolved.ips          # derived: t10 override names → their resolved IPs
+    ├── project_resolved.ips           # derived: t40 project names → their resolved IPs (pinned-allow seed)
     ├── deny_resolved.ips              # derived: t20 security-tier names → their resolved IPs (deny seed)
     ├── live_deny_resolved.ips         # derived: policy/live denied names → their resolved IPs (deny seed)
     ├── ruleset.nft                    # pre-generated nft ruleset (gateways baked in)
@@ -54,7 +55,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import DnsTier, ShieldState
-from .nft.constants import CONTAINER_HOST_ALIAS, CONTAINER_HOST_ALIASES, HARD_DENY_RANGES
+from .nft.constants import (
+    CONTAINER_HOST_ALIAS,
+    CONTAINER_HOST_ALIASES,
+    HARD_DENY_RANGES,
+    PRIVATE_RANGES,
+)
 from .podman_info.network import host_loopback_addresses
 from .policy import (
     EXPIRES_MARKER,
@@ -70,6 +76,7 @@ from .policy import (
     marker_value,
     parse_policy,
     render_policy,
+    render_target,
 )
 from .resources._oci_state import (
     DNSMASQ_BIN_FILE_NAME,
@@ -190,6 +197,23 @@ def _never_overridden(address: str, host: Iterable[str]) -> str | None:
         if net.version == floor.version and net.subnet_of(floor):  # type: ignore[arg-type]
             return f"inside the hard-deny floor {floor}"
     return None
+
+
+_PRIVATE_NETS = tuple(ipaddress.ip_network(net) for net in PRIVATE_RANGES)
+
+
+def _private(address: str) -> bool:
+    """Whether *address* — an IP or a CIDR — lies wholly inside a private range.
+
+    A wider range that merely takes private space in is not private: its
+    public part is an ordinary allow, and the private-range reject keeps
+    refusing the rest.
+    """
+    net = ipaddress.ip_network(address, strict=False)
+    return any(
+        net.version == private.version and net.subnet_of(private)  # type: ignore[arg-type]
+        for private in _PRIVATE_NETS
+    )
 
 
 def _valid_at(entry: PolicyEntry, now: float) -> bool:
@@ -384,8 +408,8 @@ POLICY_DIR = "policy"
 TIER_FILES: dict[str, str] = {
     "override": "10-override",  # t10 — authored break-glass
     "security_deny": "20-security-deny",  # t20 — vault hosts + operator deny
-    "provider_allow": "30-provider-allow",  # t30 — executor roster projection
-    "project_allow": "40-project-allow",  # t40 — common sets + git remote + custom
+    "provider_allow": "30-provider-allow",  # t30 — provider egress + curated lists
+    "project_allow": "40-project-allow",  # t40 — the operator's own: git remote + custom
 }
 LIVE_FILE = "live"  # runtime allow/deny, folded into its owning tiers
 
@@ -426,10 +450,15 @@ class EffectivePolicy:
         into ``resolved.ips`` and re-admitted through the t40 set.  (Tier-10
         break-glass overrides are a *separate* nft set, above the deny tier —
         they are not composed here.)
+
+        These are the whole-host allows.  An entry that carries a port is
+        none: the allow sets and dnsmasq hold addresses, so it would open
+        every port of its host.  The pinned allow holds it to its port instead
+        ([`pinned_allows`][terok_shield.state.pinned_allows]).
         """
         denied = {e.target for e in self._denies()}
         pool = [*self.provider_allow, *self.project_allow, *self.live]
-        return [e for e in pool if e.action == "+" and e.target not in denied]
+        return [e for e in pool if e.action == "+" and e.port is None and e.target not in denied]
 
     def _denies(self) -> list[PolicyEntry]:
         """Every refusing (``-``) entry: security-deny + live's ``-``."""
@@ -489,6 +518,20 @@ class EffectivePolicy:
     def allow_targets(self) -> list[str]:
         """Admitted domains + literal IPs to resolve (``localhost`` excluded) — the resolver input."""
         return _dedup([e.target for e in self._allows() if e.target != LOCALHOST])
+
+    def pinned_names(self) -> list[str]:
+        """The project tier's names the shield resolves on the host when it writes the policy.
+
+        A project allow is pinned when it carries a port or names a private
+        address, and only its resolution says whether a name does the second
+        — so every name of the tier is resolved, on every DNS tier, into
+        [`project_resolved`][terok_shield.state.StateBundle.project_resolved].
+        A ``*.`` entry names no address to resolve.  The other allow tiers
+        are never pinned: a name the operator did not write for this project
+        must not open a private address, whatever its DNS answers.
+        """
+        names = domain_targets([e for e in self.project_allow if e.action == "+"])
+        return _dedup([name for name in names if not name.startswith("*.")])
 
     def active_override(self, now: float | None = None) -> list[PolicyEntry]:
         """The t10 ``+`` entries still valid at *now* (epoch seconds; default: the current time).
@@ -584,6 +627,54 @@ class OverrideSeed:
 
     address: str
     deadline: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedAllow:
+    """One project allow the shield holds to exact addresses, as the pinned-allow sets seed it.
+
+    Attributes:
+        entry: The allow as authored: ``target`` or ``target:port``.
+        addresses: The addresses it opens, in nft's canonical text — its own
+            for an IP or a CIDR, the ones its name resolved to on the host.
+        port: The one port it opens on them, TCP and UDP; ``None`` opens
+            every port.
+    """
+
+    entry: str
+    addresses: tuple[str, ...]
+    port: int | None = None
+
+
+def pinned_allows(
+    entries: Iterable[PolicyEntry], resolution: Mapping[str, Sequence[str]]
+) -> list[PinnedAllow]:
+    """What the pinned-allow sets hold for the project tier's *entries*.
+
+    A project allow is pinned in two cases.  One that carries a port is held
+    to that port, on its own address or on every address *resolution* gives
+    for its name.  One without a port is pinned to its private addresses
+    only: the pinned allow sits above the private-range reject, so it is what
+    opens a LAN host; the public addresses stay with the ordinary allow sets.
+
+    A pinned allow never follows DNS: *resolution* is what the host answered
+    when the policy was last written.  ``+localhost:PORT`` grants and ``-``
+    entries are not project allows, and a name absent from *resolution* —
+    a ``*.`` entry, or one that answered nothing — pins nothing.
+    """
+    pins: list[PinnedAllow] = []
+    for entry in entries:
+        if entry.action != "+" or entry.target == LOCALHOST:
+            continue
+        named = [entry.target] if is_ip(entry.target) else resolution.get(entry.target, ())
+        addresses = [
+            address
+            for address in filter(None, map(_canonical_ip, named))
+            if entry.port is not None or _private(address)
+        ]
+        if addresses:
+            pins.append(PinnedAllow(render_target(entry), tuple(_dedup(addresses)), entry.port))
+    return pins
 
 
 # ── Rotation risk: names a DNS tier pins to launch-time addresses ──
@@ -1066,6 +1157,20 @@ class StateBundle:
         return self.state_dir / "override_resolved.ips"
 
     @property
+    def project_resolved(self) -> Path:
+        """Derived per-container cache of the t40 project names' addresses (the pinned-allow seed).
+
+        What the host answered for each name of the project tier when the
+        policy was last written — resolved statically on every DNS tier, as
+        the override names are, because a pinned allow is held to exact
+        addresses.  Keyed by name, one line each
+        ([`read_name_resolution`][terok_shield.state.read_name_resolution]):
+        an entry that carries a port pairs its own name's addresses with it.
+        A name that answers nothing at a refresh keeps the addresses it had.
+        """
+        return self.state_dir / "project_resolved.ips"
+
+    @property
     def override_expiry(self) -> Path:
         """Derived: the expiring t10 addresses and their deadlines, for the OCI hook to time.
 
@@ -1429,6 +1534,19 @@ class StateBundle:
         denied = set(eff.deny_ips())
         seed = [ip for ip in _read_cached_ips(self.resolved_cache) if ip not in denied]
         return _dedup(seed + eff.effective_ips())
+
+    def read_pinned_allows(self) -> list[PinnedAllow]:
+        """The pinned-allow set seed: each project allow held to exact addresses, with those addresses.
+
+        The project tier as authored, with the addresses the
+        [`project_resolved`][terok_shield.state.StateBundle.project_resolved]
+        cache holds for its names ([`pinned_allows`][terok_shield.state.pinned_allows]).
+        Denies are not subtracted: the deny set sits above the pinned allow
+        in the ruleset, so a denied address stays refused.  Every rebuild
+        re-seeds the sets from here — they hold no learned state.
+        """
+        project = self.read_tier(self.tier_path("project_allow"))
+        return pinned_allows(project, read_name_resolution(self.project_resolved) or {})
 
     def read_override_ips(self, now: float | None = None) -> list[str]:
         """The tier-10 override set seed's addresses at *now* — see [`read_override_seeds`][terok_shield.state.StateBundle.read_override_seeds]."""

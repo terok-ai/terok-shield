@@ -78,6 +78,10 @@ BROAD_CIDR_8 = "203.0.0.0/8"  # Broad CIDR (prefix <= 16) for classification tes
 RFC1918_HOST = "10.0.0.1"  # Single host in 10.0.0.0/8
 RFC1918_CIDR_10: str = "10.0.0.0/8"  # Broad RFC1918 CIDR (prefix <= 16)
 RFC1918_CIDR_192: str = "192.168.1.0/24"  # Narrow RFC1918 CIDR (prefix > 16)
+LAN_HOST = "192.168.1.50"  # A LAN host inside RFC1918_CIDR_192 — what a pinned allow opens
+LAN_DOMAIN = "buildbox.lan.example"  # A name the host's resolver answers with LAN_HOST
+PINNED_PORT = 2222  # The port a ``host:port`` project allow is held to
+PINNED_PORT2 = 8443  # A second port, for one host with several port entries
 LINK_LOCAL_DNS = "169.254.0.1"  # Link-local DNS forwarder (pasta-style)
 KRUN_DNSMASQ_BIND = "169.254.1.3"  # Link-local dnsmasq bind under the krun runtime
 

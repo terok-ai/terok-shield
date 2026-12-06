@@ -22,11 +22,13 @@ from terok_shield.state import (
     BUNDLE_VERSION,
     STATE_DIR_MODE,
     OverrideSeed,
+    PinnedAllow,
     RotationRisk,
     SecurityTier,
     SecurityTierRefusal,
     StateBundle,
     override_entry,
+    pinned_allows,
     read_name_resolution,
     recorded_container_id,
     recorded_dns_tier,
@@ -37,6 +39,7 @@ from terok_shield.state import (
 
 from ..testfs import FAKE_STATE_DIR, READER_PID_FILENAME
 from ..testnet import (
+    ANY_IPV4,
     AWS_IMDS_V4,
     AWS_IMDS_V6,
     CONTAINER_HOSTNAME,
@@ -44,12 +47,19 @@ from ..testnet import (
     DOCKER_HOSTNAME,
     IPV6_CLOUDFLARE,
     IPV6_NET1,
+    IPV6_ULA,
     IPV6_VERBOSE,
     IPV6_VERBOSE_CANONICAL,
+    LAN_DOMAIN,
+    LAN_HOST,
     LOCALHOST_GRANT,
     LOCALHOST_GRANT_PORT,
     LOCALHOST_SUBDOMAIN,
+    PINNED_PORT,
+    PINNED_PORT2,
     RFC1918_CIDR_10,
+    RFC1918_CIDR_192,
+    RFC1918_HOST,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
     TEST_DOMAIN,
@@ -90,6 +100,9 @@ def test_bundle_version_is_positive_int() -> None:
         pytest.param("container_id", FAKE_STATE_DIR / "container.id", id="container-id"),
         pytest.param("reader_pid", FAKE_STATE_DIR / READER_PID_FILENAME, id="reader-pid"),
         pytest.param("override_lock", FAKE_STATE_DIR / "override.lock", id="override-lock"),
+        pytest.param(
+            "project_resolved", FAKE_STATE_DIR / "project_resolved.ips", id="project-resolved"
+        ),
     ],
 )
 def test_path_property(attr: str, expected: Path) -> None:
@@ -530,6 +543,130 @@ def test_ensure_dirs_creates_policy_dir_owner_only(tmp_path: Path) -> None:
     bundle.ensure_dirs()
     assert bundle.policy_dir.is_dir()
     assert stat.S_IMODE(bundle.policy_dir.stat().st_mode) == STATE_DIR_MODE
+
+
+# ── the pinned allow: project allows held to exact addresses ──────────────
+
+
+def _project_entries(*lines: str) -> list[PolicyEntry]:
+    """The project tier as authoring writes it: one ``+`` entry per line."""
+    return parse_policy("".join(f"+{line}\n" for line in lines))
+
+
+def test_an_entry_with_a_port_is_no_whole_host_allow(tmp_path: Path) -> None:
+    """``host:port`` stays out of every view that feeds an address set or dnsmasq.
+
+    Those hold addresses, so the entry would open every port of its host.
+    The ``+localhost:PORT`` grant is a preamble port, as before.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{TEST_IP1}:{PINNED_PORT}\n+{TEST_DOMAIN}\n+{LOCALHOST_GRANT}\n"
+    )
+
+    eff = bundle.read_effective()
+
+    assert eff.allow_targets() == [TEST_DOMAIN]
+    assert eff.allow_domains() == [TEST_DOMAIN]
+    assert eff.dnsmasq_domains() == [TEST_DOMAIN]
+    assert eff.effective_ips() == []
+    assert eff.localhost_ports() == (LOCALHOST_GRANT_PORT,)
+
+
+def test_pinned_names_are_the_project_tiers_own_names(tmp_path: Path) -> None:
+    """Every name of the project tier is resolved on the host — and no name of another tier.
+
+    A name the operator did not write for this project must never open a
+    private address, so the provider tier and the runtime overlay stay out.
+    A wildcard names no address, and an IP needs no resolving.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_DOMAIN}:{PINNED_PORT2}\n+{TEST_DOMAIN}\n"
+        f"+*.{TEST_DOMAIN2}\n+{LAN_HOST}\n+{LOCALHOST_GRANT}\n"
+    )
+    bundle.tier_path("provider_allow").write_text(f"+{DEV_PYPI_DOMAIN}\n")
+    bundle.policy_live.write_text(f"+{TEST_DOMAIN2}\n")
+
+    assert bundle.read_effective().pinned_names() == [LAN_DOMAIN, TEST_DOMAIN]
+
+
+def test_a_private_address_is_pinned_whole_and_a_public_one_is_not() -> None:
+    """The pinned allow is what opens a LAN host; a public literal stays with the t40 set."""
+    pins = pinned_allows(_project_entries(LAN_HOST, IPV6_ULA, TEST_IP1, IPV6_CLOUDFLARE), {})
+    assert pins == [
+        PinnedAllow(LAN_HOST, (LAN_HOST,)),
+        PinnedAllow(IPV6_ULA, (IPV6_ULA,)),
+    ]
+
+
+def test_a_private_subnet_is_pinned_and_a_wider_range_is_not() -> None:
+    """A range is private only when all of it is: the rest of a wider one stays an ordinary allow."""
+    pins = pinned_allows(_project_entries(RFC1918_CIDR_192, RFC1918_CIDR_10, ANY_IPV4), {})
+    assert [pin.entry for pin in pins] == [RFC1918_CIDR_192, RFC1918_CIDR_10]
+
+
+def test_a_name_is_pinned_to_its_private_addresses_only() -> None:
+    """A name that answers with a LAN address opens it; its public addresses are not pinned."""
+    resolution = {LAN_DOMAIN: [LAN_HOST, TEST_IP1], TEST_DOMAIN: [TEST_IP2]}
+    pins = pinned_allows(_project_entries(LAN_DOMAIN, TEST_DOMAIN), resolution)
+    assert pins == [PinnedAllow(LAN_DOMAIN, (LAN_HOST,))]
+
+
+def test_an_entry_with_a_port_is_pinned_to_every_address_it_names() -> None:
+    """The port applies wherever the host is: private or public, name or literal, either family."""
+    resolution = {TEST_DOMAIN: [TEST_IP1, IPV6_VERBOSE, TEST_IP1]}
+    entries = _project_entries(
+        f"{TEST_DOMAIN}:{PINNED_PORT}", f"{LAN_HOST}:{PINNED_PORT2}", f"[{IPV6_ULA}]:{PINNED_PORT}"
+    )
+    assert pinned_allows(entries, resolution) == [
+        PinnedAllow(
+            f"{TEST_DOMAIN}:{PINNED_PORT}", (TEST_IP1, IPV6_VERBOSE_CANONICAL), PINNED_PORT
+        ),
+        PinnedAllow(f"{LAN_HOST}:{PINNED_PORT2}", (LAN_HOST,), PINNED_PORT2),
+        PinnedAllow(f"[{IPV6_ULA}]:{PINNED_PORT}", (IPV6_ULA,), PINNED_PORT),
+    ]
+
+
+def test_what_names_no_address_pins_nothing() -> None:
+    """A wildcard, a name that answered nothing, a deny and a localhost grant pin nothing."""
+    entries = [
+        *_project_entries(f"*.{TEST_DOMAIN}", f"{TEST_DOMAIN2}:{PINNED_PORT}", LOCALHOST_GRANT),
+        *parse_policy(f"-{LAN_HOST}\n"),
+    ]
+    assert pinned_allows(entries, {LAN_DOMAIN: [LAN_HOST]}) == []
+
+
+def test_read_pinned_allows_seeds_from_the_project_tier_and_its_cache(tmp_path: Path) -> None:
+    """Only the project tier pins: the provider tier and the runtime overlay never do.
+
+    A deny is not subtracted either — the deny set sits above the pinned
+    allow in the ruleset, so the address stays refused there.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}\n")
+    bundle.tier_path("provider_allow").write_text(f"+{RFC1918_HOST}\n+{TEST_DOMAIN}\n")
+    bundle.policy_live.write_text(f"+{IPV6_ULA}\n-{LAN_HOST}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN} {RFC1918_HOST}\n")
+
+    assert bundle.read_pinned_allows() == [
+        PinnedAllow(f"{LAN_DOMAIN}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT),
+        PinnedAllow(LAN_HOST, (LAN_HOST,)),
+    ]
+
+
+def test_read_pinned_allows_without_a_cache_pins_the_literals(tmp_path: Path) -> None:
+    """Before any resolution — or with a cache nobody wrote — a literal still pins itself."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}\n+{LAN_HOST}:{PINNED_PORT}\n")
+
+    assert bundle.read_pinned_allows() == [
+        PinnedAllow(f"{LAN_HOST}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT)
+    ]
 
 
 # ── tier authority: the t20 security tier as a matcher ───────────────────

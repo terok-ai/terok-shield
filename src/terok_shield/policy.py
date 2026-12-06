@@ -196,6 +196,40 @@ def entry_deadline(entry: PolicyEntry) -> datetime | None:
         ) from exc
 
 
+def unenforced_port(entry: PolicyEntry, *, pins: bool) -> str | None:
+    """Why the shield cannot hold *entry* to its port — ``None`` when it can, or the entry has none.
+
+    A port is enforced in two places.  The reserved ``localhost`` target
+    carries one in every tier.  Any other target carries one only in a tier
+    that pins (*pins*) — the project allow — and only when it names a single
+    host: an IP literal or a plain name.  Everywhere else the port would be
+    dropped and the entry would act on the whole host, so a caller refuses
+    the entry with this reason.
+    """
+    if entry.port is None or entry.target == LOCALHOST:
+        return None
+    if not pins:
+        return "a port is enforced on a project allow only; this entry acts on a whole host"
+    if entry.target.startswith("*."):
+        return "a port is enforced on one host, and a wildcard names none"
+    if "/" in entry.target:
+        return "a port is enforced on one host, not on a subnet"
+    return None
+
+
+def port_of(target: str) -> int | None:
+    """The port a ``target[:port]`` text carries, or ``None`` when it carries none.
+
+    The split the policy grammar itself makes, for a caller that must refuse
+    a port before it parses anything else: a live ``allow`` or ``deny``
+    takes a bare target.
+
+    Raises:
+        ValueError: For an unterminated ``[`` or a port outside 1..65535.
+    """
+    return _split_port(target.strip())[1]
+
+
 def is_ip(target: str) -> bool:
     """True when *target* is an IP literal or CIDR (a domain or ``localhost`` is False)."""
     try:
@@ -314,7 +348,9 @@ __all__ = [
     "localhost_ports",
     "marker_value",
     "parse_policy",
+    "port_of",
     "render_policy",
     "render_target",
+    "unenforced_port",
     "validate_target",
 ]

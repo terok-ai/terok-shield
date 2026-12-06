@@ -72,6 +72,7 @@ from ..nft.rules import (
     add_deny_elements_dual,
     add_elements_dual,
     add_override_elements_dual,
+    add_pinned_elements_dual,
     arm_bypass_window,
     delete_deny_elements_dual,
     disarm_bypass_window,
@@ -93,6 +94,8 @@ from ..policy import (
     ip_targets,
     localhost_ports,
     parse_policy,
+    render_target,
+    unenforced_port,
     validate_target,
 )
 from ..resources._oci_state import render_override_expiry
@@ -100,9 +103,11 @@ from ..run import ExecError, ShieldNeedsSetup
 from ..state import (
     EffectivePolicy,
     OverrideSeed,
+    PinnedAllow,
     SecurityTier,
     StateBundle,
     override_entry,
+    pinned_allows,
     read_name_resolution,
     write_name_resolution,
 )
@@ -397,13 +402,32 @@ class HookMode:
         this tier pins to resolved addresses are logged and audited on both.
         """
         entries = self._profiles.compose_profiles(profiles) + list(project_allow)
+        _refuse_unenforced_ports(
+            project=entries, others=(*security_deny, *provider_allow, *override)
+        )
         self._write_generated_tiers(container, sd, security_deny, provider_allow, override)
         self._write_project_allow(sd, entries)
         self._resolve_policy(sd, tier)
         self._write_ruleset(sd, tier, upstream_dns, *gateways)
         self._write_dns_artifacts(sd, tier, upstream_dns)
+        self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
         self._note_rotation_risk(container, sd, posture=None)
+
+    def _note_pinned_allows(self, container: str, sd: Path) -> None:
+        """Log and audit, as ``pinned``, each project allow the policy now holds to exact addresses.
+
+        A pinned allow opens what the ordinary allow sets never do — a
+        private address, a single port — and it opens whatever its name
+        last answered on the host.  So each one lands in the log and the
+        audit trail with the addresses it got, on every path that seeds the
+        pinned sets: launch and restart, and each ``shield up``/``down``.  A
+        name pointed at the LAN never opens it unnoticed.
+        """
+        for pin in StateBundle(sd).read_pinned_allows():
+            addresses = ", ".join(pin.addresses)
+            logger.info("project allow %s is pinned to %s", pin.entry, addresses)
+            self._audit.log_event(container, "pinned", dest=pin.entry, detail=addresses)
 
     def _note_rotation_risk(self, container: str, sd: Path, *, posture: ShieldState | None) -> None:
         """Log and audit, as ``note``, each name the DNS tier pins that matters in *posture*.
@@ -543,6 +567,7 @@ class HookMode:
         """
         allow_ips = self._resolve_allow(sd, tier, force=force)
         self._resolve_override(sd, force=force)
+        self._resolve_project(sd, force=force)
         self._resolve_security_deny(sd, force=force)
         return allow_ips
 
@@ -606,6 +631,33 @@ class HookMode:
             force=force,
             source_mtime=bundle.policy_mtime(),
             keep_unanswered=True,
+        )
+
+    def _resolve_project(self, sd: Path, *, force: bool) -> None:
+        """Statically resolve the t40 project names into the name-keyed project cache.
+
+        The pinned allow seeds from this cache
+        ([`read_pinned_allows`][terok_shield.state.StateBundle.read_pinned_allows]),
+        so the names are resolved on every DNS tier, the live one included:
+        dnsmasq adds an answer to the t40 set, below the private-range
+        reject, and knows no port.  The launch pays one lookup per name for
+        it — the project tier is the operator's own list, and the curated
+        tiers stay unresolved there.  A name that answers nothing keeps the
+        addresses it had — a lookup that times out at a restart must not
+        close a LAN host the project allows.
+        """
+        bundle = StateBundle(sd)
+        names = bundle.read_effective().pinned_names()
+        if not names:
+            bundle.project_resolved.unlink(missing_ok=True)
+            return
+        self._dns.resolve_names_and_cache(
+            names,
+            bundle.project_resolved,
+            force=force,
+            source_mtime=bundle.policy_mtime(),
+            keep_unanswered=True,
+            kind="project",
         )
 
     def _resolve_security_deny(self, sd: Path, *, force: bool) -> None:
@@ -694,6 +746,7 @@ class HookMode:
         denied_ips = list(bundle.read_denied_ips())
         ruleset = ruleset_builder.build_up()
         ruleset += ruleset_builder.add_elements_dual(ips)
+        ruleset += _pinned_elements(bundle.read_pinned_allows())
         if permanent:
             ruleset += add_override_elements_dual(permanent)
         if denied_ips:
@@ -1450,9 +1503,9 @@ class HookMode:
         Plain DOWN accepts by default but keeps the deny set and both range
         floors; DISENGAGED enforces nothing, so its deny sets are left empty —
         the next ``shield up`` repopulates them from the composed policy.
-        Both postures re-seed the t10 override set: it tags break-glass
-        traffic ``ALLOWED`` ahead of the ``DOWN`` catch-all in DISENGAGED
-        too, so that traffic is never recorded as accepted only because the
+        Both postures re-seed the t10 override set and the pinned allow:
+        they tag that traffic ``ALLOWED`` ahead of the ``DOWN`` catch-all in
+        DISENGAGED too, so it is never recorded as accepted only because the
         shield is down.
 
         On a tier that pins names, caches older than an hour are re-resolved
@@ -1477,6 +1530,7 @@ class HookMode:
         with bundle.override_change():
             seeds = "" if disengaged else add_deny_elements_dual(sorted(bundle.read_denied_ips()))
             seeds += _override_elements(bundle.read_override_seeds(), time.time())
+            seeds += _pinned_elements(bundle.read_pinned_allows())
             if seeds:
                 stdin += f"\n{seeds}"
             self._runner.nft_via_nsenter(container, stdin=stdin)
@@ -1487,6 +1541,7 @@ class HookMode:
 
         # The nft plane is already complete. Synchronize its DNS companion
         # without reopening the transaction or duplicating interval elements.
+        self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
         self._sync_dns_plane(container, sd)
 
@@ -1539,7 +1594,8 @@ class HookMode:
         On a tier that pins names, caches older than an hour are re-resolved
         before anything changes (``_refresh_pinned_names``): a container raised after hours down would otherwise come up seeded
         with its launch-time addresses.  The names the tier still pins are
-        noted once the posture holds.
+        noted once the posture holds.  The pinned allow holds no learned
+        state, so it is seeded again from the bundle, with the table.
         """
         sd = self._config.state_dir.resolve()
         self._refresh_pinned_names(sd)
@@ -1553,7 +1609,8 @@ class HookMode:
             stdin = f"delete table {NFT_TABLE}\n{rs}"
         snapshot = [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
         with StateBundle(sd).override_change():
-            self._runner.nft_via_nsenter(container, stdin=stdin)
+            pinned = _pinned_elements(StateBundle(sd).read_pinned_allows())
+            self._runner.nft_via_nsenter(container, stdin=stdin + pinned)
 
             # Re-add effective IPs (allowed minus denied)
             unique_ips = StateBundle(sd).read_effective_ips()
@@ -1572,6 +1629,7 @@ class HookMode:
             self._restore_allow_sets(container, snapshot, skip=[*unique_ips, *denied_ips])
 
         # Gateway addresses are baked into the ruleset — no repopulation needed.
+        self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
         self._sync_dns_plane(container, sd)
 
@@ -1956,21 +2014,30 @@ class HookMode:
 
         With *profiles*, the ruleset the hook applies on the live tier at
         ``createRuntime``: their ``+localhost:PORT`` grants join the
-        preamble and their literal IPs seed the t40 project-allow set.
-        Domains are left out on purpose — the live tier never resolves
-        them at apply time (dnsmasq learns them per query), so nothing is
+        preamble, their literal IPs seed the t40 project-allow set, and the
+        literals the project tier pins — a private address, an address with
+        a port — seed the pinned-allow sets.  Domains are left out on purpose:
+        the live tier never resolves them at apply time (dnsmasq learns them
+        per query) and a pinned name needs the host's answer, so nothing is
         approximated.  Touches no setup, podman, DNS or state dir, which
         makes it the generator for applying a ruleset by hand.
+
+        Raises:
+            ValueError: When a profile carries a port the ruleset would not
+                enforce — the launch refuses that policy too.
         """
-        entries = parse_policy(
-            "".join(f"+{e}\n" for e in self._profiles.compose_profiles(list(profiles)))
-        )
+        composed = self._profiles.compose_profiles(list(profiles))
+        _refuse_unenforced_ports(project=composed, others=())
+        entries = parse_policy("".join(f"+{e}\n" for e in composed))
         builder = self._ruleset
         if grants := localhost_ports(entries):
             ports = (*self._config.loopback_ports, *grants)
             builder = RulesetBuilder(loopback_ports=tuple(dict.fromkeys(ports)))
         ruleset = builder.build_down(disengaged=disengaged) if down else builder.build_up()
-        return ruleset + add_elements_dual(ip_targets(entries))
+        whole_hosts = ip_targets([entry for entry in entries if entry.port is None])
+        return (
+            ruleset + add_elements_dual(whole_hosts) + _pinned_elements(pinned_allows(entries, {}))
+        )
 
 
 # ── Module-level helpers ────────────────────────────────
@@ -2036,6 +2103,32 @@ def _covered(ip: str, skip: Iterable[str]) -> bool:
         if isinstance(net, type(addr)) and addr.overlaps(net):
             return True
     return False
+
+
+def _refuse_unenforced_ports(*, project: Iterable[str], others: Iterable[str]) -> None:
+    """Refuse a policy that carries a port the ruleset would not enforce, before any of it is written.
+
+    A port is held on a project allow that names one host
+    ([`unenforced_port`][terok_shield.policy.unenforced_port]).  Anywhere
+    else it would be dropped and its entry would open — or deny — the whole
+    host, which is not what its author wrote.  So such a policy is refused
+    outright, never applied without the port.  *project* holds the t40
+    entries, *others* the entries of every other authored tier.
+
+    Raises:
+        ValueError: Naming the first such entry and why its port cannot hold.
+    """
+    for lines, pins in ((project, True), (others, False)):
+        for entry in parse_policy("".join(f"+{line}\n" for line in lines)):
+            if (reason := unenforced_port(entry, pins=pins)) is not None:
+                raise ValueError(f"{render_target(entry)}: {reason}")
+
+
+def _pinned_elements(pins: Iterable[PinnedAllow]) -> str:
+    """nft commands seeding the pinned-allow sets with what each of *pins* is held to."""
+    return add_pinned_elements_dual(
+        (address, pin.port) for pin in pins for address in pin.addresses
+    )
 
 
 def _override_elements(seeds: Sequence[OverrideSeed], now: float) -> str:

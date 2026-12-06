@@ -37,6 +37,9 @@ bare line is rejected at launch.
 +203.0.113.10
 +10.0.0.5/32
 
+# One port of one host
++build.example.com:22
+
 # Refuse a host even if another profile admits it
 -telemetry.example.com
 ```
@@ -52,10 +55,14 @@ reachable while the rest of the host and the internet remain blocked.
 +localhost:9931
 ```
 
-!!! note "Private-range addresses in profiles"
-    Private network addresses like `10.0.0.5/32` (RFC 1918) or ULA addresses
-    (RFC 4193) are valid in profiles. Allowlisting them generates a notice
-    in the audit log.
+!!! note "Private-range addresses and ports in profiles"
+    An entry that names a private address like `10.0.0.5/32` (RFC 1918, or a
+    ULA address, RFC 4193), resolves to one, or carries a port is **pinned**.
+    The shield resolves it on the host at launch and accepts exactly the
+    addresses it found — on the one port, TCP and UDP, when the entry has
+    one. Each pin is recorded in the audit log as `pinned`. A port on a
+    wildcard or on a subnet stops the launch. See
+    [the pinned allow](../security.md#the-pinned-allow).
 
 ## Custom profiles
 

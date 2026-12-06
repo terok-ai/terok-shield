@@ -64,8 +64,9 @@ log prefix, and the range rejects — present for DOWN, with the gateway
 reject, absent for DISENGAGED (which must also carry no deny-set reject). The allow-tier accepts the DOWN
 postures log `ALLOWED` ahead of their catch-all are deliberately not
 verified: they shape the audit trail, not what is enforced, and a down table
-applied before they existed must still read as its posture;
-`verify_quarantine()` checks the blackout ruleset. `shield up` / `down` /
+applied before they existed must still read as its posture. The pinned-allow
+sets and accepts are not verified in any posture, for the same reason: they
+only ever open; `verify_quarantine()` checks the blackout ruleset. `shield up` / `down` /
 `quarantine` run the matching verifier after applying and raise on any error.
 
 ## Trust boundaries
@@ -106,16 +107,17 @@ The workload cannot modify nftables rules because `CAP_NET_ADMIN` and
 **Hook mode** (per-container netns, output chain):
 
 ```text
-preamble (lo, established, DNS, infra ports, +localhost grants) → t00 hard-deny (link-local + IMDS + the host's own loopback) → t10 override (kernel-timed to its expiry) → t20 security-deny (@t20_security_deny + RFC1918/RFC4193) → t30 provider allow → t40 project allow → bypass window (UP only) → terminal reject (log BLOCKED)
+preamble (lo, established, DNS, infra ports, +localhost grants) → t00 hard-deny (link-local + IMDS + the host's own loopback) → t10 override (kernel-timed to its expiry) → t20 security-deny (@t20_security_deny) → pinned allow (@pinned_allow + @pinned_port_allow) → t20 private ranges (RFC1918/RFC4193) → t30 provider allow → t40 project allow → bypass window (UP only) → terminal reject (log BLOCKED)
 ```
 
 **Rule ordering rationale:** tier order *is* the authority order — an
 `accept`/`reject` is a terminal verdict, so the first tier that matches wins.
 The security-deny tier (`@t20_security_deny_v4`/`_v6`, plus the RFC 1918 /
 RFC 4193 private-range rejects) sits *above* the provider- and project-allow
-tiers, so an explicit deny wins over an allow, and a private-range host can be
-reached **only** via the break-glass override tier (`@t10_override_v4`/`_v6`) —
-not by adding it to an allow set. The hard-deny floor (`t00`, link-local +
+tiers, so an explicit deny wins over an allow, and an allow set never opens a
+private-range host. Two things do: the break-glass override tier
+(`@t10_override_v4`/`_v6`), and the [pinned allow](#the-pinned-allow), which
+sits between the deny set and the private-range rejects. The hard-deny floor (`t00`, link-local +
 169.254.0.0/16 IMDS) sits above even the override and is absolute. So does
 the host's own loopback: pasta's map lies inside the link-local floor, and
 under slirp4netns `t00` refuses the gateway too, past the ports the preamble
@@ -132,6 +134,37 @@ overlay. The terminal rule is a `reject` (not a bare drop).
 The timed bypass window sits *below* every deny: it accepts what the
 allowlist would refuse, never a vault host, a private range or the hard-deny
 floor, and only the UP chain reads it.
+
+### The pinned allow
+
+A project allow (t40) is **pinned** when it names a private address, resolves
+to one, or carries a port. The shield resolves its name on the host when it
+writes the policy, at launch and at restart, and accepts exactly the addresses
+it found. An entry without a port opens every port of them. An entry
+`host:port` opens that port alone, TCP and UDP. Two sets per address family
+hold the pins: `pinned_allow_*` (addresses and subnets) and
+`pinned_port_allow_*` (address·port pairs). They are accepted below the deny
+set and above the private-range rejects, in UP and in plain DOWN. The ruleset
+keeps one shape: an entry adds set elements, never a rule.
+
+- **Only the project tier pins.** A name in the provider tier (t30) or in the
+  `policy/live` overlay never opens a private address, whatever its DNS
+  answers. A caller files the operator's own lists under t40 and curated
+  lists under t30. Profiles compose into t40.
+- **A deny still wins.** The deny set and the hard-deny floor sit above the
+  pinned allow. A vault host, the cloud metadata addresses and the host's own
+  loopback stay refused even when a project allow names them.
+- **A pin does not follow DNS.** It holds the addresses of the last launch or
+  restart; a tier that resolves names once refreshes them at `up` and `down`
+  too. A `host:port` entry for a name behind a rotating CDN can stop matching.
+- **Every pin is on record.** Whoever answers for a name on the host can point
+  it at the LAN. So each pin is logged and audited as `pinned`, with the
+  addresses it got, every time the sets are seeded.
+- **A port that cannot be enforced is an error.** A port holds on a project
+  allow that names one host. On a wildcard, a subnet, a deny, an override, a
+  provider allow and on the live `allow` and `deny` verbs the entry is
+  refused, never applied to the whole host. `localhost:PORT` is the
+  host-service grant and keeps its port in every tier.
 
 ### Break-glass expiry is kernel-enforced
 
@@ -243,7 +276,9 @@ On the live tier the project-allow sets also carry a `timeout` flag so
 dnsmasq-learned entries auto-expire. Parallel `t20_security_deny_v4` /
 `t20_security_deny_v6` sets hold explicitly denied destinations. The
 `t10_override` and `bypass_window` sets always carry the `timeout` flag with
-no default: each element brings its own timeout, or none at all.
+no default: each element brings its own timeout, or none at all. The
+`pinned_allow` sets carry no timeout, and the `pinned_port_allow` sets hold
+address·port pairs (`type ipv4_addr . inet_service`, and the IPv6 twin).
 
 DNS resolution queries both A and AAAA records, and resolved addresses are
 automatically routed to the correct set. Rejects are cross-family:
