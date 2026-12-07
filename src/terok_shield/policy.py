@@ -334,8 +334,8 @@ def validate_target(target: str) -> None:
         raise ValueError(f"invalid target: {target!r}")
 
 
-def validate_project_allow(target: str) -> None:
-    """Accept what a project allow may name: a bare target, or one host with its port.
+def validate_project_allow(target: str) -> tuple[str, int | None]:
+    """Accept what a project allow may name, and return it as its host and its port.
 
     [`validate_target`][terok_shield.policy.validate_target]'s grammar, plus
     the two forms that carry a port in the project-allow tier: ``host:port``
@@ -345,7 +345,11 @@ def validate_project_allow(target: str) -> None:
     ([`unenforced_port`][terok_shield.policy.unenforced_port]).  Public for
     the reason ``validate_target`` is: an orchestrator that keeps the
     operator's allow list checks it by the shield's own rule, before a launch
-    does.
+    does, and reads an entry's port by the split the grammar makes.
+
+    Returns:
+        The host as the tier files it — an IPv6 literal without its brackets
+        — and the port the entry holds it to, ``None`` for the whole host.
 
     Raises:
         ValueError: Saying which rule *target* breaks.
@@ -353,10 +357,11 @@ def validate_project_allow(target: str) -> None:
     host, port = _split_port(target)
     if host == LOCALHOST:
         _validate_localhost("+", port)
-        return
+        return host, port
     validate_target(host)
     if (reason := unenforced_port(PolicyEntry("+", host, port), pins=True)) is not None:
         raise ValueError(f"{target}: {reason}")
+    return host, port
 
 
 __all__ = [

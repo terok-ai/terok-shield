@@ -298,21 +298,24 @@ def test_port_of_refuses_a_port_out_of_range() -> None:
 
 
 @pytest.mark.parametrize(
-    "target",
+    ("target", "host", "port"),
     [
-        pytest.param(TEST_DOMAIN, id="name"),
-        pytest.param(WILDCARD, id="wildcard"),
-        pytest.param(TEST_NET1, id="subnet"),
-        pytest.param(IPV6_ULA, id="bare-ipv6"),
-        pytest.param(f"{TEST_DOMAIN}:{PINNED_PORT}", id="name-port"),
-        pytest.param(f"{LAN_HOST}:{PINNED_PORT}", id="ipv4-port"),
-        pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", id="ipv6-port"),
-        pytest.param(LOCALHOST_GRANT, id="localhost-grant"),
+        pytest.param(TEST_DOMAIN, TEST_DOMAIN, None, id="name"),
+        pytest.param(WILDCARD, WILDCARD, None, id="wildcard"),
+        pytest.param(TEST_NET1, TEST_NET1, None, id="subnet"),
+        pytest.param(IPV6_ULA, IPV6_ULA, None, id="bare-ipv6"),
+        pytest.param(f"{TEST_DOMAIN}:{PINNED_PORT}", TEST_DOMAIN, PINNED_PORT, id="name-port"),
+        pytest.param(f"{LAN_HOST}:{PINNED_PORT}", LAN_HOST, PINNED_PORT, id="ipv4-port"),
+        pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", IPV6_ULA, PINNED_PORT, id="ipv6-port"),
+        pytest.param(LOCALHOST_GRANT, LOCALHOST, LOCALHOST_GRANT_PORT, id="localhost-grant"),
     ],
 )
-def test_validate_project_allow_accepts_what_the_project_tier_holds(target: str) -> None:
-    """A bare target, one host with its port, and the ``localhost:PORT`` grant."""
-    validate_project_allow(target)
+def test_validate_project_allow_returns_the_host_and_port_the_tier_holds(
+    target: str, host: str, port: int | None
+) -> None:
+    """A bare target, one host with its port, and the ``localhost:PORT`` grant — each as
+    the host the tier files and the port it holds that host to."""
+    assert validate_project_allow(target) == (host, port)
 
 
 @pytest.mark.parametrize(
