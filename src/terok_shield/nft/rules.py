@@ -674,8 +674,10 @@ def add_pinned_elements_dual(pins: Iterable[tuple[str, int | None]]) -> str:
     """
     pins = list(pins)
     whole = _collapsed(address for address, port in pins if port is None)
-    pairs = dict.fromkeys(
-        (_safe_address(address), _safe_port(port)) for address, port in pins if port is not None
+    pairs = list(
+        dict.fromkeys(
+            (_safe_address(address), _safe_port(port)) for address, port in pins if port is not None
+        )
     )
     commands = [_emit_dual(add_elements, SET_PINNED_ALLOW, whole)]
     for fam, wanted in (("v4", True), ("v6", False)):
