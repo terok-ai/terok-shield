@@ -63,6 +63,7 @@ from ..nft.constants import (
     NFT_TABLE_NAME,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
+    SET_BYPASS_WINDOW,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY_V6,
     TIER_PROJECT_ALLOW,
@@ -133,6 +134,15 @@ OVERRIDE_NEEDS_RULESET = (
     "and there is none to take it. An authored shield.override applies from the next start."
 )
 """Refusal for a live override on a container with no override set to add to."""
+
+_KEEP_QUARANTINE = f"flush set {NFT_TABLE} {SET_BYPASS_WINDOW}_v4\n"
+"""Opens a rebuild that must leave a quarantine in place.
+
+nft applies a transaction whole or not at all.  Every policy ruleset declares
+the window set and a quarantine declares no set, so on a quarantined table
+this line fails and the rebuild behind it is not applied.  On a policy table
+it empties a set the same transaction deletes with its table.
+"""
 
 _PODMAN_NO_SUCH_CONTAINER = 1
 """``podman container exists``'s exit status for a container podman has no record of."""
@@ -378,7 +388,7 @@ class HookMode:
         — and keeps the runtime overlay.
 
         A running container then takes that bundle at once.  dnsmasq starts
-        on the new config, the table is rebuilt in the posture it had, and
+        on the new config, the table is rebuilt in the posture it holds, and
         the allow sets return to the seeds of the new policy: an address
         learned under an entry the policy no longer holds must not outlive
         it, and the workload learns the others again at its next lookup.  A
@@ -386,25 +396,24 @@ class HookMode:
         reads no policy, so its ruleset stays as it is; a stopped container
         gets the bundle alone, for its next start.
 
+        The names take seconds to resolve, and the posture can change in
+        that time.  So the posture to keep is read once the bundle is
+        written.  A quarantine holds even when it lands after that reading:
+        the rebuild fails as a whole on a quarantined table
+        (``_KEEP_QUARANTINE``), and the reload returns ``QUARANTINE``.
+
         Returns:
             The posture the container holds.  A reload never changes it.
 
         Raises:
             RuntimeError: When the running ruleset is not one the shield
-                recognises, or podman cannot say whether the container runs
-                — before anything changes — or when dnsmasq does not come
-                back on the new config.
+                recognises — the message says whether the bundle was written
+                by then — when podman cannot say whether the container runs,
+                or when dnsmasq does not come back on the new config.
             ValueError: When an entry carries a port the ruleset would not
                 enforce, before any tier is written.
         """
-        posture = self.confirmed_posture(container)
-        if posture is ShieldState.ERROR:
-            raise RuntimeError(
-                f"{container} runs, but its ruleset is not one the shield recognises: "
-                "nothing was changed"
-            )
-        window = self.inspect(container).bypass_remaining if posture is ShieldState.UP else None
-        window_closes = time.monotonic() + window if window else None
+        self._posture_to_keep(container, changed="nothing was changed")
         self.refresh(
             container,
             profiles,
@@ -413,6 +422,9 @@ class HookMode:
             project_allow=project_allow,
             override=override,
             force=True,
+        )
+        posture = self._posture_to_keep(
+            container, changed="the bundle holds the new policy, the ruleset stays as it is"
         )
         if posture is ShieldState.OFFLINE:
             return posture
@@ -425,13 +437,37 @@ class HookMode:
             )
         if posture is ShieldState.QUARANTINE:
             return posture
-        if posture is ShieldState.UP:
-            self.shield_up(container)
-        else:
-            self.shield_down(container, disengaged=posture is ShieldState.DISENGAGED)
-        self.shield_reset(container)
-        if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
-            self.arm_window(container, f"{left}s")
+        window = self.inspect(container).bypass_remaining if posture is ShieldState.UP else None
+        window_closes = time.monotonic() + window if window else None
+        try:
+            if posture is ShieldState.UP:
+                self.shield_up(container, keep_quarantine=True)
+            else:
+                self.shield_down(
+                    container, disengaged=posture is ShieldState.DISENGAGED, keep_quarantine=True
+                )
+            self.shield_reset(container)
+            if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
+                self.arm_window(container, f"{left}s")
+        except (ExecError, RuntimeError):
+            # The rebuild fails on a quarantine that landed meanwhile, and so does every
+            # step after it.  That quarantine is then the posture the container holds.
+            if self.shield_state(container) is not ShieldState.QUARANTINE:
+                raise
+            return ShieldState.QUARANTINE
+        return posture
+
+    def _posture_to_keep(self, container: str, *, changed: str) -> ShieldState:
+        """The posture a reload rebuilds in; a ruleset the shield does not recognise is refused.
+
+        Such a ruleset cannot be rebuilt as what it was.  *changed* ends the
+        refusal: what the reload had changed when it read the posture.
+        """
+        posture = self.confirmed_posture(container)
+        if posture is ShieldState.ERROR:
+            raise RuntimeError(
+                f"{container} runs, but its ruleset is not one the shield recognises: {changed}"
+            )
         return posture
 
     def resolve(self, *, force: bool = False) -> list[str]:
@@ -1577,7 +1613,9 @@ class HookMode:
 
     # ── State transitions ───────────────────────────────
 
-    def shield_down(self, container: str, *, disengaged: bool = False) -> None:
+    def shield_down(
+        self, container: str, *, disengaged: bool = False, keep_quarantine: bool = False
+    ) -> None:
         """Switch a running container to the DOWN posture (DISENGAGED when *disengaged*).
 
         Plain DOWN accepts by default but keeps the deny set and both range
@@ -1592,6 +1630,10 @@ class HookMode:
         first (``_refresh_pinned_names``), so the deny set the down posture keeps enforcing holds the vault
         hosts' current addresses; and plain DOWN notes the denied names a
         rotation would carry past it.
+
+        With *keep_quarantine* the rebuild replaces a policy ruleset only.  A
+        quarantine that landed after the caller read the posture stays, and
+        the transaction fails (``_KEEP_QUARANTINE``).
         """
         sd = self._config.state_dir.resolve()
         self._refresh_pinned_names(sd)
@@ -1602,6 +1644,8 @@ class HookMode:
             stdin = rs
         else:
             stdin = f"delete table {NFT_TABLE}\n{rs}"
+        if keep_quarantine:
+            stdin = _KEEP_QUARANTINE + stdin
         snapshot = [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
         # Publish the accepting table and its mandatory deny entries together.
         # A later seed would leave a window in which a denied connection could
@@ -1662,7 +1706,7 @@ class HookMode:
         if errors:
             raise RuntimeError(f"Quarantine ruleset verification failed: {'; '.join(errors)}")
 
-    def shield_up(self, container: str) -> None:
+    def shield_up(self, container: str, *, keep_quarantine: bool = False) -> None:
         """Restore normal deny-all mode for a running container.
 
         The rebuild is ``delete table`` + re-apply, which would forget every
@@ -1679,6 +1723,10 @@ class HookMode:
         with the deny set, which sits above it: a table that held the pins
         first would accept an address both name until the denies arrived,
         and the connection would outlive them.
+
+        With *keep_quarantine* the rebuild replaces a policy ruleset only.  A
+        quarantine that landed after the caller read the posture stays, and
+        the transaction fails (``_KEEP_QUARANTINE``).
         """
         sd = self._config.state_dir.resolve()
         self._refresh_pinned_names(sd)
@@ -1690,6 +1738,8 @@ class HookMode:
             stdin = rs
         else:
             stdin = f"delete table {NFT_TABLE}\n{rs}"
+        if keep_quarantine:
+            stdin = _KEEP_QUARANTINE + stdin
         snapshot = [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
         with StateBundle(sd).override_change():
             denied_ips = sorted(StateBundle(sd).read_denied_ips())

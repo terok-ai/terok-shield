@@ -8,10 +8,12 @@ would give it, in the posture it holds.
 """
 
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 from terok_shield import Shield, ShieldConfig, ShieldState
+from terok_shield.hooks.mode import HookMode
 from tests.testnet import ALLOWED_TARGET_DNS_PORT, ALLOWED_TARGET_HTTPS_PORT, ALLOWED_TARGET_IPS
 
 from ..conftest import ShieldedContainer, nft_missing, podman_missing
@@ -62,3 +64,29 @@ class TestReload:
 
         assert held is ShieldState.DOWN
         assert shield.state(shielded_container) is ShieldState.DOWN
+
+    def test_a_quarantine_that_lands_during_a_reload_holds(
+        self, shielded_container: ShieldedContainer, shield_env: Path
+    ) -> None:
+        """A quarantine takes no lock, so it can land after the reload read the posture.
+
+        Here it lands right before the rebuild.  nft must refuse the rebuild
+        as a whole on the quarantined table, and the reload must return the
+        quarantine it left in place.
+        """
+        shield = _shield_of(shielded_container, shield_env)
+        ip = ALLOWED_TARGET_IPS[0]
+        rebuild = HookMode.shield_up
+
+        def _quarantined_first(mode: HookMode, container: str, **kwargs: bool) -> None:
+            mode.shield_quarantine(container)
+            rebuild(mode, container, **kwargs)
+
+        with mock.patch.object(HookMode, "shield_up", _quarantined_first):
+            held = shield.reload(
+                shielded_container, project_allow=(f"{ip}:{ALLOWED_TARGET_HTTPS_PORT}",)
+            )
+
+        assert held is ShieldState.QUARANTINE
+        assert shield.state(shielded_container) is ShieldState.QUARANTINE
+        assert_not_connectable(shielded_container, ip, port=ALLOWED_TARGET_HTTPS_PORT)

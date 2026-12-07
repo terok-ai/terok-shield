@@ -5260,6 +5260,12 @@ _ALLOW_SETS_FLUSH = f"flush set {NFT_TABLE} t40_project_allow_v4\n"
 _DNSMASQ_RELAUNCH = "dnsmasq relaunch"
 """The step a reload's dnsmasq relaunch leaves in the order ``_reload`` records."""
 
+_WINDOW_ARMED = f"add element {NFT_TABLE} bypass_window_v4"
+"""What a transaction that opens the timed window carries."""
+
+_QUARANTINE_GUARD = f"flush set {NFT_TABLE} bypass_window_v4\n"
+"""How a reload's rebuild opens: nft fails the line, and the rebuild with it, on a quarantined table."""
+
 
 def _reload(
     harness: HookModeHarness,
@@ -5267,11 +5273,14 @@ def _reload(
     *,
     window: int | None = None,
     dnsmasq_runs: bool = True,
+    resolved: ShieldState | None = None,
     **tiers: tuple[str, ...],
 ) -> tuple[ShieldState, list[str]]:
     """Reload *harness*'s container while it holds *posture*; the result, and what ran in order.
 
     A step is ``_DNSMASQ_RELAUNCH``, or the stdin of one nft transaction.
+    *resolved* is the posture the container holds once the names are
+    resolved, for a posture that changed in that time.
     """
     steps: list[str] = []
 
@@ -5286,9 +5295,10 @@ def _reload(
 
     harness.runner.nft_via_nsenter.side_effect = _nft
     harness.profiles.compose_profiles.return_value = []
-    reading = ShieldReading(state=posture, bypass_remaining=window)
+    held = resolved or posture
+    reading = ShieldReading(state=held, bypass_remaining=window)
     with (
-        mock.patch.object(HookMode, "confirmed_posture", return_value=posture),
+        mock.patch.object(HookMode, "confirmed_posture", side_effect=[posture, held]),
         mock.patch.object(HookMode, "inspect", return_value=reading),
         mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_relaunch),
     ):
@@ -5412,6 +5422,184 @@ def test_reload_of_a_stopped_container_authors_the_bundle_alone(
     assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
 
 
+@pytest.mark.parametrize(
+    ("posture", "resolved", "publication"),
+    [
+        pytest.param(ShieldState.DOWN, ShieldState.UP, "up ruleset", id="raised"),
+        pytest.param(ShieldState.UP, ShieldState.DOWN, "down ruleset", id="lowered"),
+        pytest.param(ShieldState.UP, ShieldState.QUARANTINE, None, id="quarantined"),
+    ],
+)
+def test_reload_keeps_the_posture_the_container_holds_once_the_names_are_resolved(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    resolved: ShieldState,
+    publication: str | None,
+) -> None:
+    """The names take seconds to resolve: a posture changed in that time is the one kept.
+
+    The posture the reload started under must not come back.  That would
+    lower a shield the operator raised, or lift a quarantine.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, posture, resolved=resolved)
+
+    assert held is resolved
+    rebuilds = [step for step in steps if "up ruleset" in step or "down ruleset" in step]
+    assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+
+
+def test_reload_of_a_container_that_stopped_meanwhile_leaves_it_the_bundle(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing runs any more when the names are resolved: no dnsmasq to relaunch, no table."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(
+        harness, ShieldState.UP, resolved=ShieldState.OFFLINE, project_allow=(TEST_DOMAIN,)
+    )
+
+    assert held is ShieldState.OFFLINE
+    assert steps == []
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+def test_reload_says_when_the_ruleset_became_unreadable_after_the_bundle_was_written(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The refusal no longer claims that nothing changed: the bundle holds the new policy."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(RuntimeError, match="the bundle holds the new policy"):
+        _reload(harness, ShieldState.UP, resolved=ShieldState.ERROR, project_allow=(TEST_DOMAIN,))
+
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+    assert _stdins(harness) == []
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication"),
+    [
+        pytest.param(ShieldState.UP, "up ruleset", id="up"),
+        pytest.param(ShieldState.DOWN, "down ruleset", id="down"),
+        pytest.param(ShieldState.DISENGAGED, "down ruleset", id="disengaged"),
+    ],
+)
+def test_reload_rebuilds_in_a_transaction_that_fails_on_a_quarantine(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str,
+) -> None:
+    """A quarantine can land after the posture was read, and it takes no lock.
+
+    So the rebuild is made to fail on it: nft applies a transaction whole or
+    not at all, and the first line names a set a quarantined table lacks.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    _held, steps = _reload(harness, posture)
+
+    (rebuild,) = [step for step in steps if publication in step]
+    assert rebuild.startswith(_QUARANTINE_GUARD)
+
+
+@pytest.mark.parametrize(
+    ("transition", "kwargs"),
+    [
+        pytest.param("up", {}, id="up"),
+        pytest.param("down", {}, id="down"),
+        pytest.param("down", {"disengaged": True}, id="disengaged"),
+    ],
+)
+def test_an_operators_posture_change_replaces_a_quarantine(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    transition: str,
+    kwargs: dict[str, bool],
+) -> None:
+    """``shield up`` and ``down`` are how a quarantine is lifted: their rebuild carries no guard."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.QUARANTINE):
+        getattr(harness.mode, f"shield_{transition}")("test-ctr", **kwargs)
+
+    (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]
+    assert publication.startswith(f"delete table {NFT_TABLE}\n")
+
+
+def _reload_with_a_failing_step(
+    harness: HookModeHarness, step: str, error: Exception, *, quarantined: bool
+) -> ShieldState:
+    """Reload an UP container with an open window while ``HookMode.<step>`` raises *error*.
+
+    With *quarantined* the table reads QUARANTINE from the failure on, as it
+    does when a quarantine is what made the step fail.
+    """
+    failed = False
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        nonlocal failed
+        failed = True
+        raise error
+
+    def _read(_container: str) -> ShieldReading:
+        if failed and quarantined:
+            return ShieldReading(state=ShieldState.QUARANTINE, bypass_remaining=None)
+        return ShieldReading(state=ShieldState.UP, bypass_remaining=120)
+
+    harness.profiles.compose_profiles.return_value = []
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "inspect", side_effect=_read),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        mock.patch.object(HookMode, step, side_effect=_fail),
+    ):
+        return harness.mode.reload("test-ctr", [])
+
+
+_NO_SUCH_SET = ExecError(["nft", "-f", "-"], 1, "Error: No such file or directory")
+"""What nft answers a transaction that names a set, on a table that declares none."""
+
+
+@pytest.mark.parametrize(
+    ("step", "error"),
+    [
+        pytest.param("shield_up", _NO_SUCH_SET, id="rebuild"),
+        pytest.param("shield_reset", _NO_SUCH_SET, id="reset"),
+        pytest.param("arm_window", RuntimeError("the window opens only in UP"), id="window"),
+    ],
+)
+def test_reload_returns_a_quarantine_that_landed_while_it_worked(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    step: str,
+    error: Exception,
+) -> None:
+    """From the rebuild on, every step fails on a quarantined table, and the quarantine holds.
+
+    It is then the posture the container holds, and the reload returns it,
+    as it does for a quarantine it found.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held = _reload_with_a_failing_step(harness, step, error, quarantined=True)
+
+    assert held is ShieldState.QUARANTINE
+
+
+def test_reload_reports_a_rebuild_that_failed_on_no_quarantine(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Only a quarantine explains a failed rebuild away: any other failure reaches the caller."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(ExecError):
+        _reload_with_a_failing_step(harness, "shield_up", _NO_SUCH_SET, quarantined=False)
+
+
 def test_reload_refuses_a_ruleset_it_does_not_recognise_before_anything_changes(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:
@@ -5463,7 +5651,7 @@ def test_reload_arms_no_window_that_was_not_open(
 
     _held, steps = _reload(harness, ShieldState.UP, window=window)
 
-    assert not any("bypass_window" in step for step in steps)
+    assert not any(_WINDOW_ARMED in step for step in steps)
 
 
 def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
@@ -5476,7 +5664,7 @@ def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
     with mock.patch("terok_shield.hooks.mode.time.monotonic", side_effect=clock):
         _held, steps = _reload(harness, ShieldState.UP, window=1)
 
-    assert not any("bypass_window" in step for step in steps)
+    assert not any(_WINDOW_ARMED in step for step in steps)
 
 
 def test_reload_says_when_no_dnsmasq_runs_to_take_the_new_config(
