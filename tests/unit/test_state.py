@@ -17,7 +17,7 @@ import pytest
 
 from terok_shield.config import DnsTier, ShieldState
 from terok_shield.nft.constants import PASTA_HOST_LOOPBACK_MAP
-from terok_shield.policy import PolicyEntry, expiry_deadline, parse_policy
+from terok_shield.policy import LOCALHOST, PolicyEntry, expiry_deadline, parse_policy
 from terok_shield.state import (
     BUNDLE_VERSION,
     STATE_DIR_MODE,
@@ -686,12 +686,16 @@ def test_an_entry_with_a_port_is_pinned_to_every_address_it_names() -> None:
 
 
 def test_what_names_no_address_pins_nothing() -> None:
-    """A wildcard, a name that answered nothing, a deny and a localhost grant pin nothing."""
+    """A wildcard, a name that answered nothing, a deny and a localhost grant pin nothing.
+
+    The localhost grant is the host-service grant, not a project allow: it
+    pins nothing even where the resolution holds an answer for its name.
+    """
     entries = [
         *_project_entries(f"*.{TEST_DOMAIN}", f"{TEST_DOMAIN2}:{PINNED_PORT}", LOCALHOST_GRANT),
         *parse_policy(f"-{LAN_HOST}\n"),
     ]
-    assert pinned_allows(entries, {LAN_DOMAIN: [LAN_HOST]}) == []
+    assert pinned_allows(entries, {LAN_DOMAIN: [LAN_HOST], LOCALHOST: [LAN_HOST]}) == []
 
 
 def test_read_pinned_allows_seeds_from_the_project_tier_and_its_cache(tmp_path: Path) -> None:
