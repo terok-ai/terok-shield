@@ -139,10 +139,12 @@ floor, and only the UP chain reads it.
 
 A project allow (t40) is **pinned** when it names a private address, resolves
 to one, or carries a port. The shield resolves its name on the host when it
-writes the policy, at launch and at restart, and accepts exactly the addresses
-it found. An entry without a port opens every port of them. An entry
-`host:port` opens that port alone, TCP and UDP. Two sets per address family
-hold the pins: `pinned_allow_*` (addresses and subnets) and
+writes the policy, at launch and at restart. An entry `host:port` opens that
+port alone, TCP and UDP, on exactly the addresses it found. An entry without
+a port is pinned for its private addresses alone: every port of the private
+addresses it found is open, and its public addresses stay with the ordinary
+allow sets, which a tier that resolves live keeps filling from DNS. Two sets
+per address family hold the pins: `pinned_allow_*` (addresses and subnets) and
 `pinned_port_allow_*` (address·port pairs). They are accepted below the deny
 set and above the private-range rejects, in UP and in plain DOWN. The ruleset
 keeps one shape: an entry adds set elements, never a rule.

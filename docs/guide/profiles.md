@@ -58,9 +58,12 @@ reachable while the rest of the host and the internet remain blocked.
 !!! note "Private-range addresses and ports in profiles"
     An entry that names a private address like `10.0.0.5/32` (RFC 1918, or a
     ULA address, RFC 4193), resolves to one, or carries a port is **pinned**.
-    The shield resolves it on the host at launch and accepts exactly the
-    addresses it found — on the one port, TCP and UDP, when the entry has
-    one. Each pin is recorded in the audit log as `pinned`. A port on a
+    The shield resolves it on the host at launch. An entry with a port
+    opens that port alone, TCP and UDP, on exactly the addresses it found.
+    An entry without a port is pinned for its private addresses only: every
+    port of the private addresses it found is open, and its public addresses
+    stay an ordinary allow, which the `dnsmasq-live` tier keeps filling from
+    DNS. Each pin is recorded in the audit log as `pinned`. A port on a
     wildcard or on a subnet stops the launch. See
     [the pinned allow](../security.md#the-pinned-allow).
 
