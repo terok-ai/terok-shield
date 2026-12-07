@@ -340,6 +340,36 @@ def test_override_domains_lists_only_domains(tmp_path: Path) -> None:
     assert bundle.read_effective().override_domains() == [TEST_DOMAIN]
 
 
+def test_port_allow_domains_lists_the_names_the_project_holds_to_a_port(tmp_path: Path) -> None:
+    """A project name with a port counts, unless a deny refuses that very name.
+
+    A whole-host allow is learned from DNS, an address needs no lookup, and
+    ``localhost:PORT`` is the host-service grant.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{VAULT_SUBDOMAIN}:{PINNED_PORT}\n"
+        f"+{TEST_DOMAIN}\n"
+        f"+{TEST_IP1}:{PINNED_PORT}\n"
+        f"+{LOCALHOST_GRANT}\n"
+        f"+{TEST_DOMAIN2}:{PINNED_PORT}\n"
+    )
+    bundle.tier_path("security_deny").write_text(f"-{VAULT_HOST}\n-{TEST_DOMAIN2}\n")
+    assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN]
+
+
+def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
+    """The shield seeds the addresses of both kinds itself: dnsmasq resolves them, learns nothing."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("override").write_text(f"+{TEST_DOMAIN}\n")
+    bundle.tier_path("project_allow").write_text(f"+{TEST_DOMAIN2}:{PINNED_PORT}\n")
+    effective = bundle.read_effective()
+    assert effective.resolve_only_domains() == [TEST_DOMAIN, TEST_DOMAIN2]
+    assert effective.dnsmasq_domains() == []
+
+
 # ── ballast sync contract ────────────────────────────────────────────────────
 
 

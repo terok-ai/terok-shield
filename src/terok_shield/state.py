@@ -580,15 +580,39 @@ class EffectivePolicy:
         return [d for d in self.allow_domains() if d.startswith("*.")]
 
     def override_domains(self, now: float | None = None) -> list[str]:
-        """Break-glass override domains — the DNS-plane punch-through set.
+        """Break-glass override domains — punched through the DNS sinkholes.
 
         A t10 override host is usually *also* denied by t20 (that is the
         point of an override), so the dnsmasq sinkhole generator must treat
         these names as allowed — otherwise the override host would NXDOMAIN
         and the statically seeded t10 set would never see a connection.
-        Only the overrides still valid at *now* punch through.
+        Only the overrides still valid at *now* punch through
+        ([`resolve_only_domains`][terok_shield.state.EffectivePolicy.resolve_only_domains]).
         """
         return _dedup(domain_targets(self.active_override(now)))
+
+    def port_allow_domains(self) -> list[str]:
+        """Project-allow names held to a port, less the names a deny refuses.
+
+        The pinned allow holds their addresses
+        ([`pinned_allows`][terok_shield.state.pinned_allows]), so dnsmasq
+        must not learn from them: an address set opens every port.  It still
+        has to resolve them for the workload.
+        """
+        denied = {e.target for e in self._denies()}
+        held = (e for e in self.project_allow if e.action == "+" and e.port is not None)
+        return _dedup(domain_targets([e for e in held if e.target not in denied]))
+
+    def resolve_only_domains(self, now: float | None = None) -> list[str]:
+        """Names dnsmasq resolves and never learns from: overrides and port allows.
+
+        The shield seeds their addresses itself, an override's into the t10
+        set and a port allow's into the pinned sets.  The sinkhole generator
+        treats them as allowed, so a name under a denied parent domain keeps
+        resolving
+        ([`deny_config_lines`][terok_shield.dns.dnsmasq.deny_config_lines]).
+        """
+        return _dedup([*self.override_domains(now), *self.port_allow_domains()])
 
     def rotation_risk(self, tier: DnsTier, now: float | None = None) -> RotationRisk | None:
         """The names *tier* pins to resolved addresses, by kind; ``None`` when there are none.

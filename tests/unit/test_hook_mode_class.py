@@ -4010,7 +4010,11 @@ def _expired_override_punched_through(bundle: StateBundle) -> float:
     bundle.write_tier("security_deny", f"-{VAULT_HOST}\n")
     bundle.write_tier("override", f"+{VAULT_HOST} %expires={_SOON}\n")
     dnsmasq.rewrite_config(
-        bundle.state_dir, PASTA_DNS, [], deny_domains=[VAULT_HOST], override_domains=[VAULT_HOST]
+        bundle.state_dir,
+        PASTA_DNS,
+        [],
+        deny_domains=[VAULT_HOST],
+        resolve_only_domains=[VAULT_HOST],
     )
     assert f"local=/{VAULT_HOST}/" not in bundle.dnsmasq_conf.read_text()  # punched through
     return float(_deadline(_SOON) + 60)
@@ -4123,7 +4127,11 @@ def _vault_host_punched_through(bundle: StateBundle) -> None:
     bundle.upsert_override(VAULT_HOST, _SOON.isoformat(), reason=_REASON)
     bundle.override_resolved.write_text(f"{VAULT_HOST} {TEST_IP3}\n")
     dnsmasq.rewrite_config(
-        bundle.state_dir, PASTA_DNS, [], deny_domains=[VAULT_HOST], override_domains=[VAULT_HOST]
+        bundle.state_dir,
+        PASTA_DNS,
+        [],
+        deny_domains=[VAULT_HOST],
+        resolve_only_domains=[VAULT_HOST],
     )
     assert f"local=/{VAULT_HOST}/" not in bundle.dnsmasq_conf.read_text()  # punched through
 
@@ -5004,6 +5012,27 @@ def test_a_port_entry_opens_its_port_and_not_its_host(
     assert _PORT_SEED in ruleset
     assert "t40_project_allow_v4 {" not in ruleset.split("\n}\n", 1)[1]
     assert TEST_DOMAIN not in bundle.dnsmasq_conf.read_text()
+
+
+def test_a_port_entry_under_a_denied_domain_keeps_resolving(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """dnsmasq sinkholes a denied domain with every name under it, the port entry excepted.
+
+    The pinned allow holds the entry's address.  A name that answers
+    NXDOMAIN would never reach it.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {VAULT_SUBDOMAIN: TEST_IP1})
+
+    harness.mode.refresh(
+        "test", [], security_deny=[VAULT_HOST], project_allow=[f"{VAULT_SUBDOMAIN}:{PINNED_PORT}"]
+    )
+
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"server=/{VAULT_SUBDOMAIN}/{PASTA_DNS}" in conf
+    assert f"nftset=/{VAULT_SUBDOMAIN}/" not in conf
 
 
 def test_only_the_project_tiers_own_names_are_resolved_for_a_pin(

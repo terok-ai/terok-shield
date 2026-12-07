@@ -872,7 +872,7 @@ class HookMode:
                 listen_address=bind,
                 log_path=bundle.dnsmasq_log,
                 deny_domains=dnsmasq.read_denied_domains(sd),
-                override_domains=dnsmasq.read_override_domains(sd),
+                resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
                 populate=tier.live,
             )
             bundle.dnsmasq_conf.write_text(conf)
@@ -983,7 +983,7 @@ class HookMode:
             upstream,
             domains,
             deny_domains=dnsmasq.read_denied_domains(state_dir),
-            override_domains=dnsmasq.read_override_domains(state_dir),
+            resolve_only_domains=dnsmasq.read_resolve_only_domains(state_dir),
             container=container,
             runner=self._runner,
         )
@@ -1133,7 +1133,7 @@ class HookMode:
                 upstream_dns,
                 dnsmasq.read_merged_domains(sd),
                 deny_domains=dnsmasq.read_denied_domains(sd),
-                override_domains=dnsmasq.read_override_domains(sd),
+                resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
             )
 
     def _rewrite_replayed_artifacts(self, sd: Path, *, dnsmasq_conf: bool) -> None:
@@ -1161,7 +1161,7 @@ class HookMode:
                 upstream_dns,
                 dnsmasq.read_merged_domains(sd),
                 deny_domains=dnsmasq.read_denied_domains(sd),
-                override_domains=dnsmasq.read_override_domains(sd),
+                resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
             )
 
     # ── Break-glass (t10) ───────────────────────────────
@@ -1803,7 +1803,7 @@ class HookMode:
             upstream,
             dnsmasq.read_merged_domains(sd),
             deny_domains=dnsmasq.read_denied_domains(sd),
-            override_domains=dnsmasq.read_override_domains(sd),
+            resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
         ):
             return
         try:
