@@ -149,7 +149,8 @@ keeps one shape: an entry adds set elements, never a rule.
 
 - **Only the project tier pins.** A name in the provider tier (t30) or in the
   `policy/live` overlay never opens a private address, whatever its DNS
-  answers. A caller files the operator's own lists under t40 and curated
+  answers, and a live `allow` refuses a target that is private when it is
+  given. A caller files the operator's own lists under t40 and curated
   lists under t30. Profiles compose into t40.
 - **A deny still wins.** The deny set and the hard-deny floor sit above the
   pinned allow. A vault host, the cloud metadata addresses and the host's own

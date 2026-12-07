@@ -18,6 +18,7 @@ from terok_shield import (
     DnsTier,
     ExecError,
     OverrideRevocation,
+    PrivateRangeRefusal,
     SecurityTierRefusal,
     Shield,
     ShieldConfig,
@@ -32,9 +33,11 @@ from terok_shield.run import ShieldNeedsSetup
 
 from ..testfs import AUDIT_FILENAME, NFT_BINARY
 from ..testnet import (
+    ANY_IPV4,
     IPV6_ULA,
     LAN_HOST,
     PINNED_PORT,
+    RFC1918_CIDR_192,
     TEST_DOMAIN,
     TEST_DOMAIN2,
     TEST_IP1,
@@ -406,6 +409,72 @@ def test_allow_refused_by_the_security_tier_grants_nothing_and_is_audited(
     )
 
 
+@pytest.mark.parametrize("posture", [ShieldState.UP, ShieldState.OFFLINE])
+@pytest.mark.parametrize(
+    ("target", "resolved", "private"),
+    [
+        pytest.param(LAN_HOST, [], LAN_HOST, id="address"),
+        pytest.param(RFC1918_CIDR_192, [], RFC1918_CIDR_192, id="range"),
+        pytest.param(IPV6_ULA, [], IPV6_ULA, id="ipv6-ula"),
+        pytest.param(TEST_DOMAIN, [LAN_HOST], LAN_HOST, id="name"),
+        pytest.param(TEST_DOMAIN, [TEST_IP1, LAN_HOST], LAN_HOST, id="name-with-a-public-address"),
+    ],
+)
+def test_allow_refuses_a_private_target_and_grants_nothing(
+    make_shield: ShieldHarnessFactory,
+    posture: ShieldState,
+    target: str,
+    resolved: list[str],
+    private: str,
+) -> None:
+    """The private-range reject sits above the allow sets, so the allow would open nothing.
+
+    Running or stopped, the refusal comes before anything is granted or
+    recorded — the public address of a name included — and it is audited
+    with the private address.
+    """
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = resolved
+    harness.mode.confirmed_posture.return_value = posture
+
+    with pytest.raises(PrivateRangeRefusal) as ctx:
+        harness.shield.allow("test-ctr", target)
+
+    assert (ctx.value.target, ctx.value.address) == (target, private)
+    harness.mode.allow_ip.assert_not_called()
+    harness.mode.allow_offline.assert_not_called()
+    harness.mode.allow_domain.assert_not_called()
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr", "allow_refused", dest=private, detail=str(ctx.value)
+    )
+
+
+def test_allow_asks_the_security_tier_before_the_private_range(
+    make_shield: ShieldHarnessFactory,
+) -> None:
+    """A vault host on the LAN is refused as a vault host: a project allow would not open it."""
+    harness = make_shield()
+    refusal = SecurityTierRefusal(LAN_HOST, entry=LAN_HOST, address=LAN_HOST)
+    harness.mode.check_security_tier.side_effect = refusal
+
+    with pytest.raises(SecurityTierRefusal) as ctx:
+        harness.shield.allow("test-ctr", LAN_HOST)
+
+    assert ctx.value is refusal
+
+
+def test_allow_takes_a_range_that_is_wider_than_the_private_space_it_holds(
+    make_shield: ShieldHarnessFactory,
+) -> None:
+    """Its public part is an ordinary allow; the reject keeps refusing the private part."""
+    harness = make_shield()
+
+    result = harness.shield.allow("test-ctr", ANY_IPV4)
+
+    assert result == AllowResult(ANY_IPV4, (ANY_IPV4,))
+    harness.mode.allow_ip.assert_called_once_with("test-ctr", ANY_IPV4)
+
+
 def test_allow_on_a_stopped_container_records_it_for_the_next_start(
     make_shield: ShieldHarnessFactory,
 ) -> None:
@@ -455,6 +524,31 @@ def test_allow_refuses_a_vault_address_end_to_end_without_lifting_the_deny(
 
     runner.nft_via_nsenter.assert_not_called()
     assert TEST_IP1 in bundle.read_denied_ips()
+    assert not bundle.policy_live.exists()
+
+
+def test_allow_refuses_a_private_address_end_to_end_and_leaves_no_trace(
+    tmp_path: Path,
+) -> None:
+    """Through the real backend: nothing reaches nft, and the overlay records no inert grant."""
+    runner = mock.MagicMock()
+    shield = Shield(
+        ShieldConfig(state_dir=tmp_path),
+        runner=runner,
+        audit=mock.MagicMock(),
+        dns=mock.MagicMock(),
+        profiles=mock.MagicMock(),
+        ruleset=mock.MagicMock(),
+        hub_events=mock.MagicMock(),
+    )
+    bundle = state.StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    bundle.dns_tier.write_text(f"{DnsTier.DNSMASQ_LIVE.value}\n")
+
+    with pytest.raises(PrivateRangeRefusal, match=LAN_HOST):
+        shield.allow("test-ctr", LAN_HOST)
+
+    runner.nft_via_nsenter.assert_not_called()
     assert not bundle.policy_live.exists()
 
 

@@ -35,6 +35,7 @@ EXPECTED_ALL = [
     "HarvestReport",
     "HooksInstaller",
     "OverrideRevocation",
+    "PrivateRangeRefusal",
     "RotationRisk",
     "SecurityTierRefusal",
     "Shield",

@@ -189,9 +189,10 @@ the target earlier, the allow flips that verdict automatically.
 
 A live `allow` opens a whole host. A target with a port (`host:22`) is refused:
 a port is enforced on a project allow only, which the launch pins — see
-[the pinned allow](../security.md#the-pinned-allow). A live `allow` does not
-open a private address either: its set sits below the private-range rejects.
-List such a host in a profile, or grant an [override](#override).
+[the pinned allow](../security.md#the-pinned-allow). A target that is a private
+address, or resolves to one, is refused too: the allow sets sit below the
+private-range rejects, so the allow would open nothing. List such a host in a
+profile, or grant an [override](#override).
 
 **The security tier is not yours to flip.** A target the t20 security tier
 denies — a vault-relayed provider host the orchestrator keeps the agent from
@@ -281,8 +282,8 @@ the audit log records it as `down` — a task can run down and still be
 
 A t10 override opens one private host or one private range in every
 enforcing posture. Shield logs a CIDR override as a warning. The
-private-range reject sits above the allow tiers, so a live `allow` does not
-open a private address. A project allow does, through the
+private-range reject sits above the allow tiers, so a live `allow` refuses a
+private address. A project allow opens one, through the
 [pinned allow](../security.md#the-pinned-allow), in plain DOWN as in UP. The
 hard-deny floor sits above t10, so no override reaches a link-local or IMDS
 address.

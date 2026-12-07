@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from terok_util import ArgDef, CommandDef
 
 from ..config import OverrideRevocation, ShieldState
-from ..state import SecurityTierRefusal
+from ..state import PrivateRangeRefusal, SecurityTierRefusal
 from ._common import (
     CONTAINER_ARG,
     CONTAINER_ID_ARG,
@@ -39,12 +39,19 @@ def _handle_allow(shield: Shield, container: str, *, target: str) -> None:
     A target the security tier refuses fails the verb with the reason, the
     shared address when that is it, and the one way through: a clearance
     popup shows exactly this stderr line, so it must say what to do next.
+    A target in a private range fails the same way, with the two ways that
+    open it.
     """
     try:
         result = shield.allow(container, target)
     except SecurityTierRefusal as refusal:
         raise RuntimeError(
             f"{refusal}: use a shield.override (reason + expires) to reach it directly"
+        ) from refusal
+    except PrivateRangeRefusal as refusal:
+        raise RuntimeError(
+            f"{refusal}: write it into shield.allow and reload the policy, or use a "
+            "shield.override (reason + expires)"
         ) from refusal
     if not result.live:
         print(
@@ -296,7 +303,9 @@ ALLOW = CommandDef(
     extras=NEEDS_CTR,
     epilog=(
         "A host the security tier denies (a vault-relayed provider host, or anything "
-        "sharing its address) is refused: break-glass only, through an override."
+        "sharing its address) is refused: break-glass only, through an override.  "
+        "An address in a private range is refused too: a project allow "
+        "(shield.allow) or an override opens it."
     ),
     args=(CONTAINER_ARG, ArgDef(name="target", help="Domain name or IP address to allow")),
 )

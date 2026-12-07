@@ -931,6 +931,56 @@ class SecurityTier:
         return None if narrowest is None else _nft_spelling(narrowest)
 
 
+# ── Tier authority: the private ranges ──────────────────
+
+
+class PrivateRangeRefusal(RuntimeError):
+    """A live allow the private-range reject would void: the address would join a set below it.
+
+    A live allow feeds the allow sets, and the private-range reject sits
+    above them.  An address in a private range would join its set and stay
+    refused, so the allow would pass for a grant and open nothing.  Two
+    things open such an address: a project allow, which the policy authoring
+    pins above the reject, and a break-glass override.  Raised before
+    anything changes.
+
+    Attributes:
+        target: The domain, IP or CIDR the caller asked to allow.
+        address: The private address or range the target is, or resolved to.
+    """
+
+    def __init__(self, target: str, *, address: str) -> None:
+        """Record what was refused and the private address behind it."""
+        self.target = target
+        self.address = address
+        super().__init__(f"{self.cause} — only a project allow or a break-glass override opens it")
+
+    @property
+    def cause(self) -> str:
+        """One clause saying why a live allow opens nothing for the target."""
+        if _canonical_ip(self.target) == self.address:
+            return f"{self.target} is in a private network range"
+        return f"{self.target} resolves to {self.address}, in a private network range"
+
+
+def check_private_range(target: str, addresses: Iterable[str]) -> None:
+    """Refuse a live allow of *target* when any of *addresses* lies in a private range.
+
+    *addresses* are the target's own: itself for an IP or a CIDR, what it
+    resolved to for a name.  The test is the one that pins a project allow
+    (``pinned_allows``), so what a live allow refuses is what a project
+    allow opens.  One private address refuses the whole target, as the
+    security tier does: a grant of the public addresses alone would report
+    a host as allowed while part of it stays refused.
+
+    Raises:
+        PrivateRangeRefusal: Naming the first private address.
+    """
+    for address in filter(None, map(_canonical_ip, addresses)):
+        if _private(address):
+            raise PrivateRangeRefusal(target, address=address)
+
+
 STATE_DIR_MODE = 0o700
 """Permission mode for ``state_dir`` and its subdirectories.
 

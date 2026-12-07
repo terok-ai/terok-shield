@@ -22,7 +22,7 @@ Each line is a JSON object:
 |--------|---------|
 | `setup` | Firewall setup step (ruleset applied, IPs loaded, verification) |
 | `allowed` | Domain/IP added to allow set at runtime (`detail` says `at next start` when the container was stopped and the allow was recorded for its next start) |
-| `allow_refused` | Allow refused because the security tier denies the target (`dest` is the shared address when that was the cause; break-glass only) |
+| `allow_refused` | Allow refused: the security tier denies the target (`dest` is the shared address when that was the cause; break-glass only), or the target is in a private range (`dest` is the private address; a project allow or an override opens it) |
 | `denied` | Domain/IP removed from allow set at runtime |
 | `shield_down` | Container switched to the DOWN posture |
 | `shield_up` | Container restored to deny-all mode |

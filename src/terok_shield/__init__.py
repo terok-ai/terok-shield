@@ -41,9 +41,11 @@ from .config import (
 from .paths import HOOK_ENTRYPOINT_NAME
 from .policy import port_of, validate_project_allow, validate_target
 from .state import (
+    PrivateRangeRefusal,
     RotationRisk,
     SecurityTierRefusal,
     StateBundle,
+    check_private_range,
     recorded_container_id,
     recorded_dns_tier,
     recorded_rotation_risk,
@@ -436,7 +438,11 @@ class Shield:
         [`SecurityTierRefusal`][terok_shield.state.SecurityTierRefusal] and
         nothing is granted, not even the addresses that were not shared: a
         security-tier host is reachable through a break-glass override only.
-        The refusal lands in the audit trail as ``allow_refused``.
+        A target that is an address in a private range, or resolves to one,
+        raises [`PrivateRangeRefusal`][terok_shield.state.PrivateRangeRefusal]
+        the same way: the private-range reject sits above the allow sets, so
+        the allow would open nothing.  Either refusal lands in the audit trail
+        as ``allow_refused``.
 
         A running container takes the grant live, address by address — an nft
         failure is logged and skipped — and a domain also joins its dnsmasq
@@ -452,6 +458,8 @@ class Shield:
 
         Raises:
             SecurityTierRefusal: When the security tier refuses the target.
+            PrivateRangeRefusal: When the target is, or resolves to, an
+                address in a private range.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
             ValueError: When the target carries a port: a live allow opens a
                 whole host, and only a project allow is held to a port.
@@ -469,7 +477,8 @@ class Shield:
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
         try:
             self._mode.check_security_tier(target, ips)
-        except SecurityTierRefusal as refusal:
+            check_private_range(target, ips)
+        except (SecurityTierRefusal, PrivateRangeRefusal) as refusal:
             self.audit.log_event(
                 container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
             )
@@ -853,6 +862,7 @@ __all__ = [
     "HarvestReport",
     "HooksInstaller",
     "OverrideRevocation",
+    "PrivateRangeRefusal",
     "RotationRisk",
     "SecurityTierRefusal",
     "Shield",

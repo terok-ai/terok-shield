@@ -23,10 +23,12 @@ from terok_shield.state import (
     STATE_DIR_MODE,
     OverrideSeed,
     PinnedAllow,
+    PrivateRangeRefusal,
     RotationRisk,
     SecurityTier,
     SecurityTierRefusal,
     StateBundle,
+    check_private_range,
     override_entry,
     pinned_allows,
     read_name_resolution,
@@ -824,6 +826,85 @@ def test_security_tier_skips_an_unparsable_cached_address() -> None:
 def test_security_tier_refusal_is_a_runtime_error() -> None:
     """Callers that treat runtime failures alike (both CLIs) report it without special-casing."""
     assert isinstance(SecurityTierRefusal(VAULT_HOST, entry=VAULT_HOST), RuntimeError)
+
+
+# ── the private ranges, for a live allow ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("target", "addresses", "private"),
+    [
+        pytest.param(LAN_HOST, [LAN_HOST], LAN_HOST, id="address"),
+        pytest.param(f"{LAN_HOST}/32", [f"{LAN_HOST}/32"], LAN_HOST, id="one-host-range"),
+        pytest.param(RFC1918_CIDR_192, [RFC1918_CIDR_192], RFC1918_CIDR_192, id="range"),
+        pytest.param(IPV6_ULA, [IPV6_ULA], IPV6_ULA, id="ipv6-ula"),
+        pytest.param(LAN_DOMAIN, [TEST_IP1, LAN_HOST], LAN_HOST, id="name-partly-private"),
+    ],
+)
+def test_check_private_range_refuses_a_target_with_a_private_address(
+    target: str, addresses: list[str], private: str
+) -> None:
+    """One private address refuses the whole target, named in its canonical spelling."""
+    with pytest.raises(PrivateRangeRefusal) as ctx:
+        check_private_range(target, addresses)
+
+    assert (ctx.value.target, ctx.value.address) == (target, private)
+
+
+@pytest.mark.parametrize(
+    ("target", "addresses"),
+    [
+        pytest.param(TEST_IP1, [TEST_IP1], id="public-address"),
+        pytest.param(IPV6_CLOUDFLARE, [IPV6_CLOUDFLARE], id="public-ipv6"),
+        pytest.param(ANY_IPV4, [ANY_IPV4], id="range-wider-than-private-space"),
+        pytest.param(TEST_DOMAIN, [TEST_IP1, TEST_IP2], id="name-all-public"),
+        pytest.param(TEST_DOMAIN, [], id="name-that-resolved-to-nothing"),
+        pytest.param(TEST_DOMAIN, ["garbage", TEST_IP1], id="unparsable-answer-skipped"),
+    ],
+)
+def test_check_private_range_passes_what_a_live_allow_can_open(
+    target: str, addresses: list[str]
+) -> None:
+    """Public addresses, and a range that is not wholly private, are ordinary allows."""
+    check_private_range(target, addresses)
+
+
+def test_check_private_range_refuses_what_a_project_allow_pins() -> None:
+    """The two tests agree: what the live verb refuses is what the project tier opens."""
+    targets = (LAN_HOST, RFC1918_CIDR_192, RFC1918_CIDR_10, IPV6_ULA, TEST_IP1, ANY_IPV4)
+    pinned = {pin.entry for pin in pinned_allows(_project_entries(*targets), {})}
+
+    refused = set()
+    for target in targets:
+        try:
+            check_private_range(target, [target])
+        except PrivateRangeRefusal:
+            refused.add(target)
+
+    assert refused == pinned == {LAN_HOST, RFC1918_CIDR_192, RFC1918_CIDR_10, IPV6_ULA}
+
+
+@pytest.mark.parametrize(
+    ("target", "cause"),
+    [
+        pytest.param(LAN_HOST, f"{LAN_HOST} is in a private network range", id="address"),
+        pytest.param(
+            f"{LAN_HOST}/32", f"{LAN_HOST}/32 is in a private network range", id="one-host-range"
+        ),
+        pytest.param(
+            LAN_DOMAIN,
+            f"{LAN_DOMAIN} resolves to {LAN_HOST}, in a private network range",
+            id="name",
+        ),
+    ],
+)
+def test_private_range_refusal_says_why_and_what_opens_the_target(target: str, cause: str) -> None:
+    """The cause names the private address behind a name; the message adds the two ways through."""
+    refusal = PrivateRangeRefusal(target, address=LAN_HOST)
+
+    assert refusal.cause == cause
+    assert str(refusal) == f"{cause} — only a project allow or a break-glass override opens it"
+    assert isinstance(refusal, RuntimeError)
 
 
 # ── provenance of the t20 seed ────────────────────────────────────────────
