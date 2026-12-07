@@ -1675,7 +1675,10 @@ class HookMode:
         before anything changes (``_refresh_pinned_names``): a container raised after hours down would otherwise come up seeded
         with its launch-time addresses.  The names the tier still pins are
         noted once the posture holds.  The pinned allow holds no learned
-        state, so it is seeded again from the bundle, with the table.
+        state, so it is seeded again from the bundle, with the table — and
+        with the deny set, which sits above it: a table that held the pins
+        first would accept an address both name until the denies arrived,
+        and the connection would outlive them.
         """
         sd = self._config.state_dir.resolve()
         self._refresh_pinned_names(sd)
@@ -1689,8 +1692,10 @@ class HookMode:
             stdin = f"delete table {NFT_TABLE}\n{rs}"
         snapshot = [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
         with StateBundle(sd).override_change():
-            pinned = _pinned_elements(StateBundle(sd).read_pinned_allows())
-            self._runner.nft_via_nsenter(container, stdin=stdin + pinned)
+            denied_ips = sorted(StateBundle(sd).read_denied_ips())
+            seeds = add_deny_elements_dual(denied_ips)
+            seeds += _pinned_elements(StateBundle(sd).read_pinned_allows())
+            self._runner.nft_via_nsenter(container, stdin=stdin + seeds)
 
             # Re-add effective IPs (allowed minus denied)
             unique_ips = StateBundle(sd).read_effective_ips()
@@ -1699,8 +1704,8 @@ class HookMode:
                 if elements_cmd:
                     self._runner.nft_via_nsenter(container, stdin=elements_cmd)
 
-            # Repopulate the deny sets and the t10 override set from the bundle
-            denied_ips = self._reseed_deny_and_override(container, sd)
+            # Repopulate the t10 override set from the bundle
+            self._reseed_override(container, sd)
 
             # Restore the snapshot, minus everything the rebuild already re-added
             # (a duplicate/overlapping element would abort the nft transaction)
@@ -1742,22 +1747,6 @@ class HookMode:
         )
         stdin += ruleset.add_elements_dual(StateBundle(sd).read_effective_ips())
         self._runner.nft_via_nsenter(container, stdin=stdin)
-
-    def _reseed_deny_and_override(self, container: str, sd: Path) -> list[str]:
-        """Repopulate the t20 deny and t10 override sets after a table rebuild.
-
-        Both sets seed purely from the bundle (literals + static-resolution
-        caches), so unlike the dnsmasq-learned t40 they need no snapshot —
-        every ``shield down``/``up`` rebuild re-derives them.  The override
-        is re-seeded in *both* postures: it sits above the deny, and the
-        deny is enforced even when the shield is down.  Returns the denied
-        IPs so ``shield_up`` can exclude them from the snapshot restore.
-        """
-        denied_ips = list(StateBundle(sd).read_denied_ips())
-        if denied_ips and (deny_cmd := add_deny_elements_dual(denied_ips)):
-            self._runner.nft_via_nsenter(container, stdin=deny_cmd)
-        self._reseed_override(container, sd)
-        return denied_ips
 
     def _reseed_override(self, container: str, sd: Path) -> None:
         """Repopulate the kernel's t10 override set from the bundle after a table rebuild.
@@ -1831,8 +1820,8 @@ class HookMode:
 
         Captures seeds and dnsmasq-learned elements right before a table
         rebuild.  A missing table or set yields no rows — there was nothing
-        to keep.  (Tiers 10/20 are re-seeded from the bundle by
-        ``_reseed_deny_and_override`` instead — they have no *learned*
+        to keep.  (Tiers 10/20 are re-seeded from the bundle by the
+        rebuild instead — they have no *learned*
         state to preserve.  Tier 30 has no runtime population yet; extend
         this snapshot when it gains one.)
         """

@@ -156,10 +156,12 @@ keeps one shape: an entry adds set elements, never a rule.
   lists under t30. Profiles compose into t40.
 - **A deny still wins.** The deny set and the hard-deny floor sit above the
   pinned allow. A vault host, the cloud metadata addresses and the host's own
-  loopback stay refused even when a project allow names them. A deny of a
-  parent domain does not take a `host:port` name below it out of DNS: dnsmasq
-  lets the more specific name through, as it does for a whole-host allow, and
-  the packet filter decides by address.
+  loopback stay refused even when a project allow names them. Every rebuild
+  publishes the deny set in the transaction that publishes the pins, so no
+  pin is live without the denies. A deny of a parent domain does not take a
+  `host:port` name below it out of DNS: dnsmasq lets the more specific name
+  through, as it does for a whole-host allow, and the packet filter decides
+  by address.
 - **A pin does not follow DNS.** It holds the addresses of the last launch,
   restart or reload; a tier that resolves names once refreshes them at `up`
   and `down` too. A `host:port` entry for a name behind a rotating CDN can

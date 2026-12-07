@@ -5204,6 +5204,28 @@ def test_a_posture_change_seeds_the_pins_with_the_table_and_notes_them(
     harness.audit.log_event.assert_any_call("test-ctr", "pinned", dest=LAN_DOMAIN, detail=LAN_HOST)
 
 
+@pytest.mark.parametrize("transition", ["up", "down"])
+def test_a_posture_change_publishes_the_deny_set_with_the_pins(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, transition: str
+) -> None:
+    """The deny sits above the pinned allow, so both arrive with the table.
+
+    A table that held the pins first would accept an address both name until
+    the denies arrived, and the connection would outlive them.  The deny is
+    seeded once: a second add of the same element aborts its transaction.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_IP1}:{PINNED_PORT}\n")
+    bundle.write_tier("security_deny", f"-{TEST_IP1}\n")
+
+    getattr(harness.mode, f"shield_{transition}")("test-ctr")
+
+    (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]
+    assert _PORT_SEED in publication
+    assert _pinned_seed("t20_security_deny_v4", TEST_IP1) in publication
+    assert sum("t20_security_deny_v4" in stdin for stdin in _stdins(harness)) == 1
+
+
 @pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
 def test_preview_pins_the_literals_and_leaves_the_names_out(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, down: bool
