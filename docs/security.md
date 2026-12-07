@@ -166,10 +166,12 @@ keeps one shape: an entry adds set elements, never a rule.
   restart or reload; a tier that resolves names once refreshes them at `up`
   and `down` too. A `host:port` entry for a name behind a rotating CDN can
   stop matching until the next reload.
-- **A pin holds one name.** It opens the addresses of the name the entry
-  gives, and of no name below it. On the live tier a whole-host entry admits
-  its subdomains at public addresses, as every allow does; a subdomain at a
-  private address stays refused until an entry names it.
+- **A pin opens addresses.** The shield resolves the name the entry gives,
+  and no name below it. The packet filter matches the address, with the port
+  of a `host:port` entry, so it accepts a connection to a pinned address
+  whatever name led there. On the live tier a whole-host entry admits its
+  subdomains at public addresses, as every allow does; a subdomain at a
+  private address that no pin holds stays refused until an entry names it.
 - **Every pin is on record.** Whoever answers for a name on the host can point
   it at the LAN. So each pin is logged and audited as `pinned`, with the
   addresses it got, every time the sets are seeded.
