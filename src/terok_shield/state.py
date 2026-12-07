@@ -598,10 +598,14 @@ class EffectivePolicy:
         ([`pinned_allows`][terok_shield.state.pinned_allows]), so dnsmasq
         must not learn from them: an address set opens every port.  It still
         has to resolve them for the workload.
+
+        The denied names are compared without regard to case, as DNS
+        compares names.  A name listed here takes the sinkhole off that very
+        name, so a deny in another spelling must still drop it.
         """
-        denied = {e.target for e in self._denies()}
+        denied = {e.target.lower() for e in self._denies()}
         held = (e for e in self.project_allow if e.action == "+" and e.port is not None)
-        return _dedup(domain_targets([e for e in held if e.target not in denied]))
+        return _dedup(domain_targets([e for e in held if e.target.lower() not in denied]))
 
     def resolve_only_domains(self, now: float | None = None) -> list[str]:
         """Names dnsmasq resolves and never learns from: overrides and port allows.

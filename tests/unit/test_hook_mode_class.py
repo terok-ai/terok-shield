@@ -5035,6 +5035,29 @@ def test_a_port_entry_under_a_denied_domain_keeps_resolving(
     assert f"nftset=/{VAULT_SUBDOMAIN}/" not in conf
 
 
+def test_a_port_entry_for_a_denied_name_spelled_another_way_stays_sinkholed(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny in capitals refuses the same name: its port entry must not take the sinkhole off.
+
+    Without the sinkhole the name resolves, and an address it moves to is in
+    no deny set.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {VAULT_HOST: TEST_IP1})
+
+    harness.mode.refresh(
+        "test",
+        [],
+        security_deny=[VAULT_HOST.upper()],
+        project_allow=[f"{VAULT_HOST}:{PINNED_PORT}"],
+    )
+
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"server=/{VAULT_HOST}/" not in conf
+
+
 def test_only_the_project_tiers_own_names_are_resolved_for_a_pin(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:

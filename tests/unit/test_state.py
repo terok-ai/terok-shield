@@ -359,6 +359,29 @@ def test_port_allow_domains_lists_the_names_the_project_holds_to_a_port(tmp_path
     assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN]
 
 
+@pytest.mark.parametrize(
+    ("denied", "allowed"),
+    [
+        pytest.param(VAULT_HOST.upper(), VAULT_HOST, id="deny-in-capitals"),
+        pytest.param(VAULT_HOST, VAULT_HOST.upper(), id="allow-in-capitals"),
+    ],
+)
+def test_port_allow_domains_drops_a_denied_name_however_it_is_spelled(
+    tmp_path: Path, denied: str, allowed: str
+) -> None:
+    """DNS compares names without regard to case, and so does the deny of a port entry's name.
+
+    The name below the denied one is another name: it stays, as it is spelled.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{allowed}:{PINNED_PORT}\n+{VAULT_SUBDOMAIN.upper()}:{PINNED_PORT}\n"
+    )
+    bundle.tier_path("security_deny").write_text(f"-{denied}\n")
+    assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN.upper()]
+
+
 def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
     """The shield seeds the addresses of both kinds itself: dnsmasq resolves them, learns nothing."""
     bundle = StateBundle(tmp_path)
