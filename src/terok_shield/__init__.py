@@ -400,8 +400,9 @@ class Shield:
         The bundle is authored as [`refresh`][terok_shield.Shield.refresh]
         authors it, with every name resolved again, and a running container
         takes it at once: its ruleset is rebuilt from the bundle in the
-        posture it had, and its allow sets hold the seeds of the new policy
-        until the workload's next lookups.  So a reload gives a running
+        posture it holds once the names are resolved, and its allow sets hold
+        the seeds of the new policy until the workload's next lookups.  A
+        quarantine that lands meanwhile stays.  So a reload gives a running
         container the policy its next restart would give it — a live
         break-glass override ends, the runtime overlay stays.  A stopped
         container gets the bundle alone.
@@ -412,7 +413,8 @@ class Shield:
 
         Raises:
             RuntimeError: When the running ruleset cannot be read or is not
-                one the shield recognises — before anything changes.
+                one the shield recognises — the message says whether the
+                bundle was written by then.
             ValueError: When an entry carries a port the ruleset would not
                 enforce.
         """
