@@ -99,9 +99,10 @@ def test_load_profile_refuses_a_deny_line(tmp_path: Path) -> None:
     A line dropped without a word would read as a deny that holds.
     """
     write_lines(tmp_path / "llm.txt", [f"+{TEST_IP1}", f"-{TEST_DOMAIN}"])
+    loader = ProfileLoader(user_dir=tmp_path)
 
     with pytest.raises(ValueError, match=f"profile 'llm' .* denies {TEST_DOMAIN}: a profile only"):
-        ProfileLoader(user_dir=tmp_path).load_profile("llm")
+        loader.load_profile("llm")
 
 
 def test_compose_profiles_merges_and_deduplicates() -> None:
