@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Event, get_ident
+from typing import Any
 from unittest import mock
 from urllib.parse import unquote
 
@@ -6261,6 +6262,7 @@ def _reload(
     *,
     window: int | None = None,
     dnsmasq_runs: bool = True,
+    dnsmasq_fault: Exception | None = None,
     resolved: ShieldState | None = None,
     locked: ShieldState | None = None,
     **tiers: tuple[str, ...],
@@ -6268,7 +6270,8 @@ def _reload(
     """Reload *harness*'s container while it holds *posture*; the result, and what ran in order.
 
     A step is ``_DNSMASQ_RELAUNCH``, or the stdin of one nft transaction.
-    *resolved* is the posture the container holds once the names are
+    *dnsmasq_fault* is what the relaunch raises, for a dnsmasq that does not
+    come back.  *resolved* is the posture the container holds once the names are
     resolved, for a posture that changed in that time.  *locked* is the
     posture it holds when the reload takes the lock for its rebuild, for one
     that changed while dnsmasq restarted.
@@ -6282,6 +6285,8 @@ def _reload(
 
     def _relaunch(_container: str, _state_dir: Path) -> bool:
         steps.append(_DNSMASQ_RELAUNCH)
+        if dnsmasq_fault is not None:
+            raise dnsmasq_fault
         return dnsmasq_runs
 
     harness.runner.nft_via_nsenter.side_effect = _nft
@@ -6608,7 +6613,7 @@ def test_reload_says_when_the_ruleset_became_unreadable_after_the_bundle_was_wri
     """The refusal no longer claims that nothing changed: the bundle holds the new policy."""
     harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
-    with pytest.raises(RuntimeError, match="the bundle holds the new policy"):
+    with pytest.raises(RuntimeError, match=f"the ruleset stays as it is; {_RESTART_APPLIES}"):
         _reload(harness, ShieldState.UP, resolved=ShieldState.ERROR, project_allow=(TEST_DOMAIN,))
 
     assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
@@ -6667,7 +6672,12 @@ def test_an_operators_posture_change_replaces_a_quarantine(
 
 
 def _reload_with_a_failing_step(
-    harness: HookModeHarness, step: str, error: Exception, *, quarantined: bool
+    harness: HookModeHarness,
+    step: str,
+    error: Exception,
+    *,
+    quarantined: bool,
+    dnsmasq_runs: bool = True,
 ) -> ShieldState:
     """Reload an UP container with an open window while ``HookMode.<step>`` raises *error*.
 
@@ -6690,7 +6700,7 @@ def _reload_with_a_failing_step(
     with (
         mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.UP),
         mock.patch.object(HookMode, "inspect", side_effect=_read),
-        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=dnsmasq_runs),
         mock.patch.object(HookMode, step, side_effect=_fail),
     ):
         return harness.mode.reload("test-ctr", [])
@@ -6698,6 +6708,9 @@ def _reload_with_a_failing_step(
 
 _NO_SUCH_SET = ExecError(["nft", "-f", "-"], 1, "Error: No such file or directory")
 """What nft answers a transaction that names a set, on a table that declares none."""
+
+_RESTART_APPLIES = "the bundle holds the new policy, and a restart of the container applies it"
+"""How every failure of a reload after its authoring ends: what it leaves, and the way out."""
 
 
 @pytest.mark.parametrize(
@@ -6728,11 +6741,33 @@ def test_reload_returns_a_quarantine_that_landed_while_it_worked(
 def test_reload_reports_a_rebuild_that_failed_on_no_quarantine(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:
-    """Only a quarantine explains a failed rebuild away: any other failure reaches the caller."""
+    """Only a quarantine explains a failed rebuild away: any other failure reaches the caller.
+
+    It says the way out.  It does not say that the old ruleset stands: a
+    step can fail after the new table is in place.
+    """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
-    with pytest.raises(ExecError):
+    with pytest.raises(RuntimeError, match=_RESTART_APPLIES) as raised:
         _reload_with_a_failing_step(harness, "shield_up", _NO_SUCH_SET, quarantined=False)
+
+    assert raised.value.__cause__ is _NO_SUCH_SET
+    assert "stays as it is" not in str(raised.value)
+
+
+def test_reload_reports_a_failed_rebuild_and_a_dnsmasq_that_is_gone_together(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Neither failure hides the other: the caller hears both in one message."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(
+        RuntimeError,
+        match=f"the rebuild of test-ctr's ruleset failed.*{_RESTART_APPLIES}; and no dnsmasq runs",
+    ):
+        _reload_with_a_failing_step(
+            harness, "shield_up", _NO_SUCH_SET, quarantined=False, dnsmasq_runs=False
+        )
 
 
 def test_reload_refuses_a_ruleset_it_does_not_recognise_before_anything_changes(
@@ -6810,22 +6845,40 @@ def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
         pytest.param(ShieldState.QUARANTINE, None, id="quarantine"),
     ],
 )
-def test_reload_fails_when_no_dnsmasq_runs_to_take_the_new_config(
+@pytest.mark.parametrize(
+    ("dnsmasq", "said"),
+    [
+        pytest.param({"dnsmasq_runs": False}, "no dnsmasq runs for test-ctr", id="none-runs"),
+        pytest.param({"dnsmasq_fault": RuntimeError("dnsmasq dead")}, "dnsmasq dead", id="dead"),
+        pytest.param(
+            {"dnsmasq_fault": ExecError(["dnsmasq"], 2, "bad option")}, "bad option", id="no-start"
+        ),
+        pytest.param(
+            {"dnsmasq_fault": OSError("No space left on device")}, "No space left", id="no-config"
+        ),
+    ],
+)
+def test_reload_rebuilds_and_then_fails_when_dnsmasq_does_not_take_the_new_config(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
     posture: ShieldState,
     publication: str | None,
+    dnsmasq: dict[str, Any],
+    said: str,
 ) -> None:
-    """A container whose dnsmasq is gone gets its ruleset rebuilt, and then the reload fails.
+    """A dnsmasq that is gone, or does not come back, does not stop the rebuild.
 
     The firewall follows the policy either way.  But a reload that returned
     would report as live a policy that no resolver serves, and a retry after
-    a failed restart finds no PID file: it must not pass for a recovery.
+    a failed restart finds no PID file: it must not pass for a recovery.  So
+    the reload fails after the rebuild, and says the way out.
     """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
-    with pytest.raises(RuntimeError, match="no dnsmasq runs for test-ctr"):
-        _reload(harness, posture, dnsmasq_runs=False)
+    with pytest.raises(
+        RuntimeError, match=f"{said}.*; the reload did the rest: {_RESTART_APPLIES}"
+    ):
+        _reload(harness, posture, **dnsmasq)
 
     rebuilds = [s for s in _stdins(harness) if "up ruleset" in s or "down ruleset" in s]
     assert [publication in step for step in rebuilds] == [True] * (publication is not None)

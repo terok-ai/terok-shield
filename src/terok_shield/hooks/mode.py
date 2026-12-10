@@ -151,7 +151,16 @@ it empties a set the same transaction deletes with its table.
 _PODMAN_NO_SUCH_CONTAINER = 1
 """``podman container exists``'s exit status for a container podman has no record of."""
 
-_BUNDLE_ALONE_CHANGED = "the bundle holds the new policy, the ruleset stays as it is"
+_NO_DNSMASQ = (
+    "no dnsmasq runs for {container} (no PID file), so nothing serves the new config until "
+    "its next start"
+)
+"""What a running container on a dnsmasq tier is told when its dnsmasq is gone."""
+
+_RESTART_APPLIES = "the bundle holds the new policy, and a restart of the container applies it"
+"""What a reload leaves when a step fails after its authoring, and the way out."""
+
+_BUNDLE_ALONE_CHANGED = f"the ruleset stays as it is; {_RESTART_APPLIES}"
 """What a reload had changed when it read a posture after its authoring."""
 
 if TYPE_CHECKING:
@@ -451,10 +460,13 @@ class HookMode:
         reads no policy, so its ruleset stays as it is; a stopped container
         gets the bundle alone, for its next start.
 
-        A container whose tier runs dnsmasq, and which runs none, has no
-        resolver to take the new config.  Its ruleset is rebuilt all the
-        same, so the firewall follows the policy, and the reload fails after
+        A dnsmasq that does not take the new config, because none runs or
+        because it does not restart, does not stop the rebuild.  The
+        ruleset follows the policy all the same, and the reload fails after
         that: it never reports a policy as live that no resolver serves.
+        A reload undoes nothing.  When the rebuild or dnsmasq fails, the
+        bundle holds the new policy, and the message says that a restart
+        of the container applies it.
 
         The names take seconds to resolve, and the posture can change in
         that time.  So the posture to keep is read after them, under the
@@ -479,8 +491,8 @@ class HookMode:
             RuntimeError: When the running ruleset is not one the shield
                 recognises — the message says whether the bundle was written
                 by then — when podman cannot say whether the container runs,
-                when dnsmasq does not come back on the new config, or, once
-                the ruleset is rebuilt, when no dnsmasq runs to take it.
+                when the rebuild fails, or, once the ruleset is rebuilt,
+                when dnsmasq did not take the new config.
             ValueError: When an entry carries a port the ruleset would not
                 enforce, before any tier is written.
         """
@@ -498,15 +510,25 @@ class HookMode:
         if posture is ShieldState.OFFLINE:
             return posture
         sd = self._config.state_dir.resolve()
-        served = not _runs_dnsmasq(sd) or self._reload_dnsmasq(container, sd)
-        posture = self._rebuild_in_place(container)
+        unserved: Exception | None = None
+        if _runs_dnsmasq(sd):
+            try:
+                if not self._reload_dnsmasq(container, sd):
+                    unserved = RuntimeError(_NO_DNSMASQ.format(container=container))
+            except (RuntimeError, ExecError, OSError) as exc:
+                unserved = exc
+        try:
+            posture = self._rebuild_in_place(container)
+        except RuntimeError as exc:
+            if unserved is None:
+                raise
+            raise RuntimeError(f"{exc}; and {unserved}") from exc
         if posture not in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
             self._sync_dns_plane(container, sd)
-        if not served and posture is not ShieldState.OFFLINE:
+        if unserved is not None and posture is not ShieldState.OFFLINE:
             raise RuntimeError(
-                f"the policy is reloaded, but no dnsmasq runs for {container} (no PID file), "
-                "so nothing serves the new config until its next start"
-            )
+                f"{unserved}; the reload did the rest: {_RESTART_APPLIES}"
+            ) from unserved
         return posture
 
     @_one_change
@@ -531,7 +553,10 @@ class HookMode:
 
         Raises:
             RuntimeError: When the ruleset is not one the shield recognises,
-                or a step fails on a table that is not quarantined.
+                or a step fails on a table that is not quarantined.  The
+                message says that a restart applies the policy; it does not
+                say that the old ruleset stands, because a step can fail
+                after the new table is in place.
         """
         posture = self._posture_to_keep(container, changed=_BUNDLE_ALONE_CHANGED)
         if posture in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
@@ -547,10 +572,12 @@ class HookMode:
                 )
             if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
                 self.arm_window(container, f"{left}s")
-        except (ExecError, RuntimeError):
-            if self.shield_state(container) is not ShieldState.QUARANTINE:
-                raise
-            return ShieldState.QUARANTINE
+        except (ExecError, RuntimeError) as exc:
+            if self.shield_state(container) is ShieldState.QUARANTINE:
+                return ShieldState.QUARANTINE
+            raise RuntimeError(
+                f"the rebuild of {container}'s ruleset failed ({exc}): {_RESTART_APPLIES}"
+            ) from exc
         return posture
 
     def _posture_to_keep(self, container: str, *, changed: str) -> ShieldState:
