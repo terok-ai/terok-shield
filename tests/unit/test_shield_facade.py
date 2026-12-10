@@ -263,6 +263,34 @@ def test_reload_dispatches_logs_and_returns_the_posture_it_kept(
 
 
 @pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(RuntimeError("boom"), id="runtime-error"),
+        pytest.param(ExecError(["nft"], 1, "nft failed"), id="exec-error"),
+        pytest.param(ValueError("boom"), id="value-error"),
+    ],
+)
+def test_reload_that_fails_is_audited_with_its_error_and_raises_it_again(
+    make_shield: ShieldHarnessFactory,
+    make_config: ConfigFactory,
+    fault: Exception,
+) -> None:
+    """A failing backend reload lands in the audit trail as ``reload_failed`` and still raises.
+
+    The success event is not written, since the reload did not succeed.
+    """
+    harness = make_shield(config=make_config(default_profiles=("base",)))
+    harness.mode.reload.side_effect = fault
+
+    with pytest.raises(type(fault)) as ctx:
+        harness.shield.reload("test-ctr")
+
+    assert ctx.value is fault
+    harness.audit.log_event.assert_called_once_with("test-ctr", "reload_failed", detail=str(fault))
+    assert "reload" not in [call.args[1] for call in harness.audit.log_event.call_args_list]
+
+
+@pytest.mark.parametrize(
     ("method", "target", "resolver_method", "backend_method", "expected"),
     [
         pytest.param("allow", TEST_IP1, None, "allow_ip", [TEST_IP1], id="allow-ip"),

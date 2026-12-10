@@ -28,6 +28,7 @@ Each line is a JSON object:
 | `shield_down` | Container switched to the DOWN posture |
 | `shield_up` | Container restored to deny-all mode |
 | `reload` | The caller's current policy applied to the container, in the posture it holds (`detail` carries `posture=`; `posture=offline` means the policy waits for the next start) |
+| `reload_failed` | A reload that failed (`detail` carries the error, which says what the reload had changed by then: nothing, the bundle alone, or the bundle and the ruleset) |
 | `bypass_armed` | Timed allow-all window opened (`detail` carries the duration) |
 | `bypass_disarmed` | Timed allow-all window closed before its timeout |
 | `override` | Break-glass granted on a running container (`dest` is the target; `detail` carries `expires=` and the `reason`) |

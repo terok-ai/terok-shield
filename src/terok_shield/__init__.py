@@ -413,6 +413,10 @@ class Shield:
         break-glass override ends, the runtime overlay stays.  A stopped
         container gets the bundle alone.
 
+        A reload that fails lands in the audit trail as ``reload_failed``,
+        with its error as the detail: the error says what the reload had
+        changed by then.
+
         Returns:
             The posture the container holds, which a reload never changes:
             ``OFFLINE`` says the policy waits for the next start.
@@ -431,14 +435,18 @@ class Shield:
         """
         if profiles is None:
             profiles = list(self.config.default_profiles)
-        posture = self._mode.reload(
-            container,
-            profiles,
-            security_deny=security_deny,
-            provider_allow=provider_allow,
-            project_allow=project_allow,
-            override=override,
-        )
+        try:
+            posture = self._mode.reload(
+                container,
+                profiles,
+                security_deny=security_deny,
+                provider_allow=provider_allow,
+                project_allow=project_allow,
+                override=override,
+            )
+        except Exception as exc:
+            self.audit.log_event(container, "reload_failed", detail=str(exc))
+            raise
         self.audit.log_event(container, "reload", detail=f"posture={posture.value}")
         return posture
 
