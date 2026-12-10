@@ -526,16 +526,26 @@ class HookMode:
                 raise
             raise RuntimeError(f"{exc}; and {unserved}") from exc
         if posture not in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
-            try:
-                self._sync_dns_plane(container, sd, strict=True)
-            except (RuntimeError, ExecError, OSError) as exc:
-                if unserved is None:
-                    unserved = exc
+            late = self._sync_fault(container, sd)
+            unserved = unserved or late
         if unserved is not None and posture is not ShieldState.OFFLINE:
             raise RuntimeError(
                 f"{unserved}; the reload did the rest: {_RESTART_APPLIES}"
             ) from unserved
         return posture
+
+    def _sync_fault(self, container: str, sd: Path) -> Exception | None:
+        """What kept dnsmasq off a config that changed during a reload's rebuild, or ``None``.
+
+        The strict ``_sync_dns_plane``, with its error returned: the reload
+        reports it after its other work, and only when no earlier fault of
+        dnsmasq stands.
+        """
+        try:
+            self._sync_dns_plane(container, sd, strict=True)
+        except (RuntimeError, ExecError, OSError) as exc:
+            return exc
+        return None
 
     @_one_change
     def _rebuild_in_place(self, container: str) -> ShieldState:
