@@ -2206,6 +2206,40 @@ class TestPreStartDnsTierBranches:
         assert bundle.resolv_conf.read_text().startswith(f"nameserver {DNSMASQ_BIND_KRUN}\n")
 
     @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+    def test_a_launch_that_cannot_replace_the_dnsmasq_config_leaves_it_whole(
+        self,
+        _has_hooks: mock.Mock,
+        monkeypatch: pytest.MonkeyPatch,
+        make_hook_mode: HookModeHarnessFactory,
+        make_config: ConfigFactory,
+    ) -> None:
+        """A full disk at the config's replace fails the launch and keeps the earlier config."""
+        _set_euid(monkeypatch, 0)
+        harness = make_hook_mode(config=make_config(runtime=ShieldRuntime.KRUN))
+        harness.runner.run.side_effect = lambda cmd, **_kw: (
+            _DNSMASQ_VERSION_NFTSET if Path(cmd[0]).name == "dnsmasq" else _MODERN_PODMAN_INFO
+        )
+        harness.runner.has.return_value = True
+        harness.profiles.compose_profiles.return_value = [TEST_DOMAIN]
+        bundle = StateBundle(harness.config.state_dir.resolve())
+        bundle.ensure_dirs()
+        before = f"listen-address={DNSMASQ_BIND_DEFAULT}\n"
+        bundle.dnsmasq_conf.write_text(before)
+        replace = os.replace
+
+        def full_at_the_config(source: str, destination: Path) -> None:
+            if Path(destination).name == bundle.dnsmasq_conf.name:
+                raise OSError("disk full")
+            replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", full_at_the_config)
+
+        with pytest.raises(OSError, match="disk full"):
+            harness.mode.pre_start("test", ["dev-standard"])
+
+        assert bundle.dnsmasq_conf.read_text() == before
+
+    @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
     def test_pre_start_getent_tier_resolves_all_entries(
         self,
         _has_hooks: mock.Mock,

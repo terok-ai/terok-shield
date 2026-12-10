@@ -357,6 +357,22 @@ def test_rewrite_config_keeps_the_listen_address_and_the_query_log(tmp_path: Pat
     assert any(line.startswith(f"nftset=/{TEST_DOMAIN}/") for line in conf)
 
 
+def test_a_rewrite_that_cannot_replace_the_config_leaves_it_whole(tmp_path: Path) -> None:
+    """A full disk at the replace fails the rewrite and leaves the config and its directory as were."""
+    bundle = _launched(tmp_path)
+    bundle.dnsmasq_conf.write_text(f"listen-address={DNSMASQ_BIND_KRUN}\nlog-queries\n")
+    before = bundle.dnsmasq_conf.read_text()
+
+    with (
+        mock.patch("terok_shield.state.os.replace", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        rewrite_config(tmp_path, PASTA_DNS, [TEST_DOMAIN])
+
+    assert bundle.dnsmasq_conf.read_text() == before
+    assert not list(bundle.dnsmasq_conf.parent.glob("*.tmp"))
+
+
 def test_a_config_is_current_whatever_process_wrote_it(tmp_path: Path) -> None:
     """The generator's comment names its pid; two writes of one policy still match."""
     bundle = _launched(tmp_path)

@@ -1053,7 +1053,7 @@ class HookMode:
                 resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
                 populate=tier.live,
             )
-            bundle.dnsmasq_conf.write_text(conf)
+            bundle.write_dnsmasq_conf(conf)
             _write_in_place(bundle.resolv_conf, f"nameserver {bind}\noptions ndots:0\n")
             return
         bundle.dnsmasq_conf.unlink(missing_ok=True)

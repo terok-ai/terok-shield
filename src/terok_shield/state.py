@@ -1465,6 +1465,15 @@ class StateBundle:
         if not path.is_file() or path.read_text() != content:
             _replace_text(path, content)
 
+    def write_dnsmasq_conf(self, text: str) -> None:
+        """Replace the dnsmasq config atomically.
+
+        The next rewrite reads the listen address off this file, and the
+        container's start reads the file whole.  A write that fails part-way
+        leaves the config as it was, so neither reads a torn one.
+        """
+        _replace_text(self.dnsmasq_conf, text)
+
     def read_effective(self) -> EffectivePolicy:
         """Read and compose every tier into an [`EffectivePolicy`][terok_shield.state.EffectivePolicy]."""
         return EffectivePolicy(

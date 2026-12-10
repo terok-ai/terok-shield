@@ -172,7 +172,7 @@ def rewrite_config(
     [`reload`][terok_shield.dns.dnsmasq.reload] relaunches it, a stopped
     container's OCI hook starts dnsmasq from it at the next start.
     """
-    StateBundle(state_dir).dnsmasq_conf.write_text(
+    StateBundle(state_dir).write_dnsmasq_conf(
         _render_config(
             state_dir,
             upstream_dns,
