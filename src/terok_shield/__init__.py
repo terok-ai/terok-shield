@@ -482,9 +482,10 @@ class Shield:
                 container runs — with nothing changed — or a stopped
                 container's bundle was never prepared by a launch.  Also, on
                 a running container with the addresses already added, when
-                its dnsmasq cannot reload to follow the name; and with a deny
-                already lifted from the bundle, when the running ruleset or
-                dnsmasq cannot follow.
+                its dnsmasq cannot reload to follow the name, or nft cannot
+                put back the pinned allow that a deny of the name took; and
+                with a deny already lifted from the bundle, when the running
+                ruleset or dnsmasq cannot follow.
         """
         from .run import ExecError
 
@@ -553,7 +554,7 @@ class Shield:
         grant will leave it, held in memory, so the tier never records a
         grant the kernel did not take.  A grant and a
         [`revoke_override`][terok_shield.Shield.revoke_override] never
-        interleave: each holds the container's t10 lock from its read of the
+        interleave: each holds the container's lock from its read of the
         tier through its swap, and a grant resolves its names before taking
         it, so a revoke never waits on a resolver.
 
@@ -624,8 +625,19 @@ class Shield:
     def deny(self, container: str, target: str) -> list[str]:
         """Live-deny a domain or IP for a running container.
 
+        A deny wins by name over a project allow of *target*.  The addresses
+        join the deny set, which sits above every allow.  On a tier that runs
+        dnsmasq the name is recorded too, and a project allow of it loses its
+        pinned allow, in the bundle and in the running ruleset: the name
+        stays closed when it moves to an address the deny never saw.  On the
+        other tiers the deny is on record by address only.
+
         Raises:
             ValueError: When the target carries a port: a deny refuses a whole host.
+            RuntimeError: With the deny on record, when dnsmasq cannot reload
+                to sinkhole the name, or nft cannot take the name's pinned
+                allow out of the running ruleset.  The message says what
+                still holds.
         """
         from .run import ExecError
 

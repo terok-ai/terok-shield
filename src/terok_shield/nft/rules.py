@@ -699,6 +699,20 @@ def flush_override_sets() -> str:
     return f"flush set {NFT_TABLE} {TIER_OVERRIDE}_v4\nflush set {NFT_TABLE} {TIER_OVERRIDE}_v6\n"
 
 
+def flush_pinned_sets() -> str:
+    """Empty the four pinned-allow sets — the head of a reseed that swaps the pinned allow at once.
+
+    Sent in one transaction with the new elements, a flush never leaves the
+    sets empty in between: an address that stays pinned is accepted all the
+    way through.
+    """
+    return "".join(
+        f"flush set {NFT_TABLE} {base}_{fam}\n"
+        for base in (SET_PINNED_ALLOW, SET_PINNED_PORT_ALLOW)
+        for fam in ("v4", "v6")
+    )
+
+
 def delete_deny_elements_dual(ips: list[str]) -> str:
     """Remove IPs from the tier-20 security-deny sets, split by address family."""
     return _emit_dual(delete_elements, TIER_SECURITY_DENY, ips)

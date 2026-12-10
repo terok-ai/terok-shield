@@ -154,16 +154,23 @@ keeps one shape: an entry adds set elements, never a rule.
   answers, and a live `allow` refuses a target that is private when it is
   given. A caller files the operator's own lists under t40 and curated
   lists under t30. Profiles compose into t40.
-- **A deny still wins.** The deny set and the hard-deny floor sit above the
-  pinned allow. A vault host, the cloud metadata addresses and the host's own
-  loopback stay refused even when a project allow names them. Every rebuild
-  publishes the deny set in the transaction that publishes the pins, so no
-  pin is live without the denies. A deny of a parent domain does not take a
-  `host:port` name below it out of DNS: dnsmasq lets the more specific name
-  through, as it does for a whole-host allow, and the packet filter decides
-  by address. The operator's own runtime deny is theirs to take back: a live
-  `allow` of the same target lifts it and grants nothing, so the pin opens
-  the host again.
+- **A deny still wins.** By address: the deny set and the hard-deny floor sit
+  above the pinned allow. A vault host, the cloud metadata addresses and the
+  host's own loopback stay refused even when a project allow names them.
+  Every rebuild publishes the deny set in the transaction that publishes the
+  pins, so no pin is live without the denies. By name: a project allow whose
+  target a deny names is not pinned at all. The deny set holds the addresses
+  the deny resolved to, and the name can move to an address it never held, so
+  the entry has no pin while the deny stands. A runtime deny takes the pin
+  out of the running sets at once, and every rebuild leaves it out. The
+  security tier is on record by name on every DNS tier. A runtime `deny` of a
+  name is on record by name on the `dnsmasq-*` tiers; on `lookup` and
+  `getent` it is on record by address, and wins by address only. A deny of a
+  parent domain does not take a `host:port` name below it out of DNS: dnsmasq
+  lets the more specific name through, as it does for a whole-host allow, and
+  the packet filter decides by address. The operator's own runtime deny is
+  theirs to take back: a live `allow` of the same target lifts it and grants
+  nothing, and the lift puts the pin back, so the pin opens the host again.
 - **A pin does not follow DNS.** It holds the addresses of the last launch,
   restart or reload; a tier that resolves names once refreshes them at `up`
   and `down` too. A `host:port` entry for a name behind a rotating CDN can
@@ -230,14 +237,14 @@ be later. dnsmasq is reloaded either way, but its config comes from the tier,
 so a first grant of a name the tier could not record stays sinkholed — the
 error says that too.
 
-A grant and a revoke never interleave. Each holds a per-container lock
-(`override.lock`, an `flock` in the state directory) from its read of the t10
-tier through its swap and its record, so a revoke that lands while a grant's
-names resolve stays revoked — the grant swaps from the tier as the revoke left
-it — and two grants at once both stay in the kernel. A grant resolves its
-names before it takes the lock, so a revoke never waits on a resolver. An
-expiry that runs out while the names resolve is refused before anything
-reaches the kernel or the audit trail.
+A grant and a revoke never interleave. Each holds the container's lock
+(`change.lock`, see [One change at a time](#one-change-at-a-time)) from its
+read of the t10 tier through its swap and its record, so a revoke that lands
+while a grant's names resolve stays revoked — the grant swaps from the tier as
+the revoke left it — and two grants at once both stay in the kernel. A grant
+resolves its names before it takes the lock, so a revoke never waits on a
+resolver. An expiry that runs out while the names resolve is refused before
+anything reaches the kernel or the audit trail.
 
 A revoke (`Shield.revoke_override`, `terok-shield override --off`) fails
 closed. The tier entry goes first, then the `ruleset.nft` / `override.expiry`
@@ -279,6 +286,41 @@ Shield narrows the gap (`shield up` / `down` re-resolve caches older than an
 hour or than the policy before they rebuild) and names it: the log, an audit
 `note` and the CLI verbs say which denied names it holds by resolved address
 only, worded for the posture. Run a dnsmasq tier to close it.
+
+### One change at a time
+
+Every verb that changes a container's posture or policy holds one
+per-container lock, an `flock` on `change.lock` in the state directory. It
+holds the lock from its first read of the policy through its last write. That
+is a live `allow`, `deny` and lift, an override grant and revoke, a rebuild
+(`up`, `down`, the rebuild of a reload) from the posture it reads to the
+table it publishes, a reset of the allow sets, and the timed window. So no
+verb acts on a policy that another verb is changing, and a rebuild never
+seeds a set from a policy older than the one on record. An `allow` or a
+`deny` of a name is several changes: it takes the lock once for each address
+and once for the name.
+
+The lock is held for kernel and file work only. Names are resolved and
+dnsmasq is restarted outside it, so a `deny` or a revoke never waits on a
+resolver. Quarantine takes no lock: it reads no policy, and it must never
+wait. The rebuild of a reload fails as a whole on a quarantined table, so a
+quarantine holds against it.
+
+An authoring takes a second lock, `authoring.lock`: the bundle written at a
+launch, at a restart and at a reload. The authoring holds it from its first
+tier through its last step, the lookups included, so two reloads of one
+container never publish a mix of their policies. Only an authoring takes it.
+Inside it, an authoring takes `change.lock` for each group of files it
+writes, and a reload takes it for its rebuild, where it reads the posture and
+the timed window again. A `shield up` or `down` that lands while a reload
+resolves its names is therefore the posture the reload rebuilds in, and a
+window closed meanwhile stays closed.
+
+The caches of resolved addresses are not written under `change.lock`. Each
+resolver replaces a cache from the tier as it read it: an authoring, the
+`resolve` verb, and `up` and `down` on a tier that pins names. A refresh that
+overlaps another change of the same tier can therefore leave a cache without
+a name until the next refresh.
 
 ### Dual-stack (IPv4 + IPv6)
 

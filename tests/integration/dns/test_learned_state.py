@@ -16,7 +16,9 @@ tests pin the three guarantees that model rests on:
    — returns the allow sets to their just-launched contents.
 
 Plus the DNS-plane deny: a runtime ``shield deny <domain>`` restarts dnsmasq so
-the name stops resolving (NXDOMAIN), not merely IP-filtered.
+the name stops resolving (NXDOMAIN), not merely IP-filtered.  And the deny
+wins by name over a pinned allow: the pin of the name leaves the running
+ruleset until the allow flips the deny.
 """
 
 import subprocess
@@ -25,7 +27,7 @@ import pytest
 from terok_util import find_host_tool
 
 from terok_shield import DnsTier, Shield, ShieldConfig
-from terok_shield.nft.constants import NFT_TABLE_NAME, TIER_PROJECT_ALLOW
+from terok_shield.nft.constants import NFT_TABLE_NAME, SET_PINNED_PORT_ALLOW, TIER_PROJECT_ALLOW
 from terok_shield.state import StateBundle
 from tests.testnet import (
     ALLOWED_TARGET_DOMAIN,
@@ -77,6 +79,13 @@ def _allow_set_v4(pid: str) -> str:
     """Contents of the tier-40 IPv4 allow set inside the container's netns."""
     r = nsenter_nft(pid, "list", "set", "inet", NFT_TABLE_NAME, f"{TIER_PROJECT_ALLOW}_v4")
     assert r.returncode == 0, f"listing the allow set failed: {r.stderr}"
+    return r.stdout
+
+
+def _pinned_ports_v4(pid: str) -> str:
+    """Contents of the IPv4 pinned address·port set inside the container's netns."""
+    r = nsenter_nft(pid, "list", "set", "inet", NFT_TABLE_NAME, f"{SET_PINNED_PORT_ALLOW}_v4")
+    assert r.returncode == 0, f"listing the pinned port set failed: {r.stderr}"
     return r.stdout
 
 
@@ -200,6 +209,26 @@ class TestLearnedStateLifecycle:
         assert r.returncode != 0 or "NXDOMAIN" in (r.stdout + r.stderr), (
             f"denied domain still resolves:\n{r.stdout}\n{r.stderr}"
         )
+
+    def test_runtime_denied_name_loses_its_pin_until_the_allow_flips_the_deny(
+        self, learned_container
+    ) -> None:
+        """A runtime ``shield deny <domain>`` wins by name over a pinned allow of it.
+
+        The deny set holds the addresses the deny resolved to, and the name
+        can move to another.  So the pin itself leaves the running pinned
+        set, and the allow that flips the deny puts it back.
+        """
+        name, _sd, shield, _cid = learned_container
+        pid = _container_pid(name)
+        shield.reload(name, project_allow=(f"{ALLOWED_TARGET_DOMAIN}:{ALLOWED_TARGET_HTTPS_PORT}",))
+        assert any(ip in _pinned_ports_v4(pid) for ip in ALLOWED_TARGET_IPS)
+
+        shield.deny(name, ALLOWED_TARGET_DOMAIN)
+        assert not any(ip in _pinned_ports_v4(pid) for ip in ALLOWED_TARGET_IPS)
+
+        shield.allow(name, ALLOWED_TARGET_DOMAIN)
+        assert any(ip in _pinned_ports_v4(pid) for ip in ALLOWED_TARGET_IPS)
 
     def test_dnsmasq_cache_is_disabled(self, learned_container) -> None:
         """cache-size=0 in the generated config — a cached answer would skip

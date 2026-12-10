@@ -40,6 +40,7 @@ from terok_shield.nft.rules import (
     delete_deny_elements_dual,
     disarm_bypass_window,
     flush_override_sets,
+    flush_pinned_sets,
     parse_set_elements,
     parse_window_expiry,
     restore_elements,
@@ -602,6 +603,14 @@ def test_flush_override_sets_empties_both_families() -> None:
     """The head of an atomic t10 reseed."""
     assert flush_override_sets() == (
         f"flush set {NFT_TABLE} t10_override_v4\nflush set {NFT_TABLE} t10_override_v6\n"
+    )
+
+
+def test_flush_pinned_sets_empties_the_address_sets_and_the_pair_sets() -> None:
+    """The head of a swap of the pinned allow: all four sets, so no pin of the old state stays."""
+    assert flush_pinned_sets() == (
+        f"flush set {NFT_TABLE} pinned_allow_v4\nflush set {NFT_TABLE} pinned_allow_v6\n"
+        f"flush set {NFT_TABLE} pinned_port_allow_v4\nflush set {NFT_TABLE} pinned_port_allow_v6\n"
     )
 
 

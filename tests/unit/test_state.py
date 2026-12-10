@@ -7,6 +7,7 @@ import fcntl
 import ipaddress
 import os
 import stat
+import threading
 from collections.abc import Iterator
 from datetime import date, timedelta
 from pathlib import Path
@@ -101,7 +102,8 @@ def test_bundle_version_is_positive_int() -> None:
         pytest.param("dns_tier", FAKE_STATE_DIR / "dns.tier", id="dns-tier"),
         pytest.param("container_id", FAKE_STATE_DIR / "container.id", id="container-id"),
         pytest.param("reader_pid", FAKE_STATE_DIR / READER_PID_FILENAME, id="reader-pid"),
-        pytest.param("override_lock", FAKE_STATE_DIR / "override.lock", id="override-lock"),
+        pytest.param("change_lock", FAKE_STATE_DIR / "change.lock", id="change-lock"),
+        pytest.param("authoring_lock", FAKE_STATE_DIR / "authoring.lock", id="authoring-lock"),
         pytest.param(
             "project_resolved", FAKE_STATE_DIR / "project_resolved.ips", id="project-resolved"
         ),
@@ -859,22 +861,59 @@ def test_what_names_no_address_pins_nothing() -> None:
 
 
 def test_read_pinned_allows_seeds_from_the_project_tier_and_its_cache(tmp_path: Path) -> None:
-    """Only the project tier pins: the provider tier and the runtime overlay never do.
-
-    A deny is not subtracted either — the deny set sits above the pinned
-    allow in the ruleset, so the address stays refused there.
-    """
+    """Only the project tier pins: the provider tier and the runtime overlay never do."""
     bundle = StateBundle(tmp_path)
     bundle.policy_dir.mkdir()
     bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}\n")
     bundle.tier_path("provider_allow").write_text(f"+{RFC1918_HOST}\n+{TEST_DOMAIN}\n")
-    bundle.policy_live.write_text(f"+{IPV6_ULA}\n-{LAN_HOST}\n")
+    bundle.policy_live.write_text(f"+{IPV6_ULA}\n")
     bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN} {RFC1918_HOST}\n")
 
     assert bundle.read_pinned_allows() == [
         PinnedAllow(f"{LAN_DOMAIN}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT),
         PinnedAllow(LAN_HOST, (LAN_HOST,)),
     ]
+
+
+@pytest.mark.parametrize("deny_tier", ["security_deny", "live"])
+def test_a_deny_takes_the_pin_of_every_entry_that_names_its_target(
+    tmp_path: Path, deny_tier: str
+) -> None:
+    """A deny wins by name: an entry of the denied target pins nothing, with a port or without.
+
+    The deny set would not do it alone.  It holds the addresses the deny
+    resolved to, and the pin holds the ones the project entry resolved to.
+    An entry of another target keeps its pin, also at the same address:
+    there the deny set refuses the address, above the pinned allow.  The
+    denied name is still resolved, so a lift of the deny finds its addresses.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}\n+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}:{PINNED_PORT2}\n"
+    )
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    denies = bundle.policy_live if deny_tier == "live" else bundle.tier_path(deny_tier)
+    denies.write_text(f"-{LAN_DOMAIN}\n")
+
+    assert bundle.read_pinned_allows() == [
+        PinnedAllow(f"{LAN_HOST}:{PINNED_PORT2}", (LAN_HOST,), PINNED_PORT2)
+    ]
+    assert bundle.read_effective().pinned_names() == [LAN_DOMAIN]
+
+
+def test_an_allow_that_flips_a_deny_gives_the_target_its_pin_back(tmp_path: Path) -> None:
+    """The overlay holds one entry for a target: its allow leaves no deny to win."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    bundle.overlay_set("-", LAN_DOMAIN)
+    assert bundle.read_pinned_allows() == []
+
+    bundle.overlay_set("+", LAN_DOMAIN)
+
+    assert bundle.read_pinned_allows() == [PinnedAllow(LAN_DOMAIN, (LAN_HOST,))]
 
 
 def test_read_pinned_allows_without_a_cache_pins_the_literals(tmp_path: Path) -> None:
@@ -1628,24 +1667,85 @@ def _lock_taken(lock: Path) -> bool:
     return False
 
 
-def test_override_change_holds_the_t10_lock_for_its_block_alone(tmp_path: Path) -> None:
+def test_a_change_holds_the_lock_for_its_block_alone(tmp_path: Path) -> None:
     """Exclusive while the block runs — against every other descriptor — and free once it ends."""
     bundle = _override_bundle(tmp_path, "")
 
-    with bundle.override_change():
-        assert _lock_taken(bundle.override_lock)
-    assert not _lock_taken(bundle.override_lock)
+    with bundle.change():
+        assert _lock_taken(bundle.change_lock)
+    assert not _lock_taken(bundle.change_lock)
 
-    with pytest.raises(LookupError), bundle.override_change():
+    with pytest.raises(LookupError), bundle.change():
         raise LookupError  # an exception ends the block too, and the lock with it
-    assert not _lock_taken(bundle.override_lock)
+    assert not _lock_taken(bundle.change_lock)
 
 
-def test_override_change_without_a_bundle_creates_none(tmp_path: Path) -> None:
-    """No state directory, no tier to change: refused in words, and nothing is created."""
+def test_a_change_inside_a_change_is_the_same_change(tmp_path: Path) -> None:
+    """A verb that is one change calls another: the inner block takes nothing and ends nothing.
+
+    The lock is known by its file, so a second bundle object of the same
+    directory is inside the same change.  It is free when the outermost
+    block ends, also when an inner block ended in an exception.
+    """
+    bundle = _override_bundle(tmp_path, "")
+
+    with bundle.change():
+        with pytest.raises(LookupError), StateBundle(tmp_path).change():
+            raise LookupError
+        assert _lock_taken(bundle.change_lock)
+        with StateBundle(tmp_path).change():
+            assert _lock_taken(bundle.change_lock)
+        assert _lock_taken(bundle.change_lock)
+    assert not _lock_taken(bundle.change_lock)
+
+
+def test_a_change_makes_another_thread_wait(tmp_path: Path) -> None:
+    """The lock is the holder's own thread's: any other thread waits for the block to end."""
+    bundle = _override_bundle(tmp_path, "")
+    entered = threading.Event()
+
+    def _change() -> None:
+        with bundle.change():
+            entered.set()
+
+    other = threading.Thread(target=_change)
+    with bundle.change():
+        other.start()
+        assert not entered.wait(timeout=0.2), "a second thread got into a change that still runs"
+    other.join(timeout=5)
+    assert entered.is_set()
+    assert not _lock_taken(bundle.change_lock)
+
+
+def test_an_authoring_leaves_the_change_lock_free(tmp_path: Path) -> None:
+    """Two locks: an authoring holds its own through its lookups, and a change gets in meanwhile."""
+    bundle = _override_bundle(tmp_path, "")
+
+    with bundle.authoring():
+        assert _lock_taken(bundle.authoring_lock)
+        with bundle.change():
+            assert _lock_taken(bundle.change_lock)
+        assert not _lock_taken(bundle.change_lock)
+        assert _lock_taken(bundle.authoring_lock)
+    assert not _lock_taken(bundle.authoring_lock)
+
+
+def test_a_change_leaves_the_authoring_lock_free(tmp_path: Path) -> None:
+    """A live verb never takes the authoring lock, so it never waits on an authoring's lookups."""
+    bundle = _override_bundle(tmp_path, "")
+    with bundle.authoring():
+        pass  # the lock file exists from here on
+
+    with bundle.change():
+        assert not _lock_taken(bundle.authoring_lock)
+
+
+@pytest.mark.parametrize("lock", ["change", "authoring"])
+def test_a_lock_without_a_bundle_creates_none(tmp_path: Path, lock: str) -> None:
+    """No state directory, nothing to change: refused in words, and nothing is created."""
     bundle = StateBundle(tmp_path / "never-launched")
 
-    with pytest.raises(RuntimeError, match="holds no state bundle"), bundle.override_change():
+    with pytest.raises(RuntimeError, match="holds no state bundle"), getattr(bundle, lock)():
         pytest.fail("the block must not run without the lock")
 
     assert not bundle.state_dir.exists()

@@ -24,7 +24,8 @@ Bundle layout::
     ├── live_deny_resolved.ips         # derived: policy/live denied names → their resolved IPs (deny seed)
     ├── ruleset.nft                    # pre-generated nft ruleset (gateways baked in)
     ├── override.expiry                # derived: expiring t10 addresses + deadlines (the hook times them)
-    ├── override.lock                  # serializes live t10 grants and revokes (flock; empty)
+    ├── change.lock                    # one change to posture or policy at a time (flock; empty)
+    ├── authoring.lock                 # one launch, restart refresh or reload at a time (flock; empty)
     ├── upstream.dns                   # upstream DNS address
     ├── dns.tier                       # active DNS tier
     ├── dnsmasq.command                # symbolic/operator launch choice
@@ -49,6 +50,7 @@ import fcntl
 import ipaddress
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -304,6 +306,52 @@ def _replace_text(path: Path, text: str) -> None:
         raise
 
 
+class _Held(threading.local):
+    """The bundle locks one thread holds, each known by the identity of its lock file."""
+
+    def __init__(self) -> None:
+        """Start a thread with no lock held."""
+        self.locks: set[tuple[int, int]] = set()
+
+
+_HELD = _Held()
+
+
+@contextlib.contextmanager
+def _exclusive(lock: Path) -> Iterator[None]:
+    """Hold the exclusive ``flock`` on *lock* for the block, against every other thread and process.
+
+    The lock is reentrant on one thread: a block inside one that holds the
+    same lock runs as it is, so a verb may call another verb that locks for
+    itself.  A lock is known by the identity of its file, not by its path,
+    so two spellings of one state directory are one lock.  It is released
+    when the outermost block ends, however it ends.
+
+    Raises:
+        RuntimeError: When there is no state directory to hold the lock:
+            no bundle, so nothing to change.
+    """
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"{lock.parent} holds no state bundle, so there is nothing to change"
+        ) from exc
+    try:
+        identity = ((status := os.fstat(fd)).st_dev, status.st_ino)
+        if identity in _HELD.locks:
+            yield
+            return
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _HELD.locks.add(identity)
+        try:
+            yield
+        finally:
+            _HELD.locks.discard(identity)
+    finally:
+        os.close(fd)  # closing the descriptor drops the lock it took, and no other
+
+
 def override_entry(target: str, expires: str, *, reason: str) -> PolicyEntry:
     """The t10 entry a live break-glass grant records: ``+target %expires=… %reason=…``.
 
@@ -545,6 +593,21 @@ class EffectivePolicy:
         """
         names = domain_targets([e for e in self.project_allow if e.action == "+"])
         return _dedup([name for name in names if not name.startswith("*.")])
+
+    def pinned_entries(self) -> list[PolicyEntry]:
+        """The project tier's allows that no deny names: the entries the pinned allow may hold.
+
+        A deny wins by name here, as it does in the allow tiers: an entry
+        whose target the security tier or the runtime overlay denies pins
+        nothing.  The deny set alone would not do it.  It refuses the
+        addresses the deny resolved to, and the pin holds the addresses the
+        project entry resolved to, which a second lookup need not repeat.
+        The name still resolves
+        ([`pinned_names`][terok_shield.state.EffectivePolicy.pinned_names]),
+        so a lift of the deny finds its addresses.
+        """
+        denied = {e.target for e in self._denies()}
+        return [e for e in self.project_allow if e.action == "+" and e.target not in denied]
 
     def active_override(self, now: float | None = None) -> list[PolicyEntry]:
         """The t10 ``+`` entries still valid at *now* (epoch seconds; default: the current time).
@@ -1269,45 +1332,70 @@ class StateBundle:
         return self.state_dir / OVERRIDE_EXPIRY_FILE_NAME
 
     @property
-    def override_lock(self) -> Path:
-        """The lock file [`override_change`][terok_shield.state.StateBundle.override_change] holds.
+    def change_lock(self) -> Path:
+        """The lock file [`change`][terok_shield.state.StateBundle.change] holds.
 
         Empty; only its ``flock`` matters.  Created on first use.
         """
-        return self.state_dir / "override.lock"
+        return self.state_dir / "change.lock"
 
-    @contextlib.contextmanager
-    def override_change(self) -> Iterator[None]:
-        """Serialize live grants, revokes, denies, and table rebuilds across processes.
+    def change(self) -> contextlib.AbstractContextManager[None]:
+        """Hold the container's lock for one change to its posture or its policy.
 
-        A grant and a revoke each read the t10 tier, swap the running t10
-        set from it and record the change.  Interleaved, one would swap from
-        a tier the other just changed — a revoked address back into the
-        kernel, which the tier no longer records, or one grant's element out
-        of it.  So each holds this lock from its read of the tier through its
-        swap and record.  A rebuild holds the same lock from its policy
-        snapshot through publication, and a live deny through its kernel
-        update and overlay record, so neither can overwrite the other with
-        an older policy.  Names resolve before taking it, so a revoke never
-        waits on a resolver.  The lock is an exclusive ``flock``
-        on [`override_lock`][terok_shield.state.StateBundle.override_lock],
-        released when the block ends, however it ends.
+        A change reads the policy, moves the running ruleset to it and
+        records what it did.  Two changes interleaved would each act on a
+        policy the other just changed: a revoked address back in the kernel,
+        a rebuild that seeds a deny the operator lifted, an allow recorded in
+        an overlay that another verb then overwrote.  So every change holds
+        this lock from its first read of the policy through its last write.
+        That is a live allow, deny and lift, a grant and a revoke, a table
+        rebuild from the posture it reads, a reset, the timed window, and
+        each group of files an authoring writes.
+
+        The lock is held for kernel and file work only.  Names are resolved
+        and dnsmasq is restarted outside it, so a revoke or a deny never
+        waits on a resolver.  Quarantine takes no lock: it reads no policy,
+        and it must never wait.
+
+        The lock is an exclusive ``flock`` on
+        [`change_lock`][terok_shield.state.StateBundle.change_lock],
+        reentrant on one thread, and released when the outermost block ends,
+        however it ends.
 
         Raises:
             RuntimeError: When there is no state directory to hold the lock:
-                no bundle, so no t10 tier to change.
+                no bundle, so nothing to change.
         """
-        try:
-            fd = os.open(self.override_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        except FileNotFoundError as exc:
-            raise RuntimeError(
-                f"{self.state_dir} holds no state bundle, so there is no t10 override to change"
-            ) from exc
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)  # closing the descriptor drops the lock
+        return _exclusive(self.change_lock)
+
+    @property
+    def authoring_lock(self) -> Path:
+        """The lock file [`authoring`][terok_shield.state.StateBundle.authoring] holds.
+
+        Empty; only its ``flock`` matters.  Created on first use.
+        """
+        return self.state_dir / "authoring.lock"
+
+    def authoring(self) -> contextlib.AbstractContextManager[None]:
+        """Hold the container's authoring lock: one launch, restart refresh or reload at a time.
+
+        An authoring writes every tier from its caller's data, resolves the
+        names, and writes the files a start replays.  A reload then rebuilds
+        the running ruleset from them.  Two authorings interleaved could pair
+        the tiers of one caller with the addresses the other resolved, and
+        publish a policy that neither asked for.  So each holds this lock
+        from its first tier through its last step, the lookups included.
+
+        Only an authoring takes it.  The live verbs take
+        [`change`][terok_shield.state.StateBundle.change] alone, so none of
+        them waits on the resolver of an authoring.  An authoring takes
+        ``change`` inside this lock, for each group of files it writes and
+        for the rebuild of a reload, and never the other way round.
+
+        Raises:
+            RuntimeError: When there is no state directory to hold the lock.
+        """
+        return _exclusive(self.authoring_lock)
 
     @property
     def deny_resolved(self) -> Path:
@@ -1664,15 +1752,19 @@ class StateBundle:
     def read_pinned_allows(self) -> list[PinnedAllow]:
         """The pinned-allow set seed: each project allow held to exact addresses, with those addresses.
 
-        The project tier as authored, with the addresses the
+        The project tier's entries that no deny names
+        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]),
+        with the addresses the
         [`project_resolved`][terok_shield.state.StateBundle.project_resolved]
-        cache holds for its names ([`pinned_allows`][terok_shield.state.pinned_allows]).
-        Denies are not subtracted: the deny set sits above the pinned allow
-        in the ruleset, so a denied address stays refused.  Every rebuild
-        re-seeds the sets from here — they hold no learned state.
+        cache holds for their names ([`pinned_allows`][terok_shield.state.pinned_allows]).
+        A deny wins twice.  By name, here: a denied target pins nothing.  By
+        address, in the ruleset: the deny set sits above the pinned allow, so
+        an address another deny holds stays refused, and no address is
+        subtracted here.  Every rebuild re-seeds the sets from here — they
+        hold no learned state.
         """
-        project = self.read_tier(self.tier_path("project_allow"))
-        return pinned_allows(project, read_name_resolution(self.project_resolved) or {})
+        entries = self.read_effective().pinned_entries()
+        return pinned_allows(entries, read_name_resolution(self.project_resolved) or {})
 
     def read_override_ips(self, now: float | None = None) -> list[str]:
         """The tier-10 override set seed's addresses at *now* — see [`read_override_seeds`][terok_shield.state.StateBundle.read_override_seeds]."""

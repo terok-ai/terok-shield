@@ -43,7 +43,7 @@ from terok_shield.nft.constants import (
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
 )
-from terok_shield.nft.rules import RulesetBuilder
+from terok_shield.nft.rules import RulesetBuilder, flush_pinned_sets
 from terok_shield.policy import LOCALHOST, expiry_deadline
 from terok_shield.run import ExecError, ShieldNeedsSetup
 from terok_shield.state import SecurityTierRefusal, StateBundle, read_name_resolution
@@ -3870,10 +3870,10 @@ def test_a_grant_leaves_a_cache_the_next_rebuild_trusts(
     assert TEST_IP3 in reseed
 
 
-def _t10_lock_held(bundle: StateBundle) -> bool:
-    """Whether a grant or a revoke holds *bundle*'s t10 lock — probed without waiting for it."""
+def _flock_held(lock: Path) -> bool:
+    """Whether some descriptor holds *lock*'s ``flock`` — probed without waiting for it."""
     try:
-        fd = os.open(bundle.override_lock, os.O_RDONLY)
+        fd = os.open(lock, os.O_RDONLY)
     except FileNotFoundError:
         return False  # never taken
     try:
@@ -3883,6 +3883,16 @@ def _t10_lock_held(bundle: StateBundle) -> bool:
     finally:
         os.close(fd)
     return False
+
+
+def _lock_held(bundle: StateBundle) -> bool:
+    """Whether a change holds *bundle*'s lock."""
+    return _flock_held(bundle.change_lock)
+
+
+def _authoring(bundle: StateBundle) -> bool:
+    """Whether an authoring of *bundle* runs."""
+    return _flock_held(bundle.authoring_lock)
 
 
 def test_a_revoke_that_lands_while_a_grant_resolves_stays_revoked(
@@ -3901,7 +3911,7 @@ def test_a_revoke_that_lands_while_a_grant_resolves_stays_revoked(
     revoked: list[OverrideRevocation] = []
 
     def _revoke_meanwhile(names: list[str], _cache: Path, **_kwargs: object) -> dict:
-        assert not _t10_lock_held(bundle), "a revoke would wait on the grant's resolver"
+        assert not _lock_held(bundle), "a revoke would wait on the grant's resolver"
         revoked.append(harness.mode.revoke_override("test-ctr", TEST_IP2))
         return {name: [TEST_IP3] for name in names}
 
@@ -3927,7 +3937,7 @@ def test_a_grant_that_lands_while_another_resolves_keeps_its_element(
     bundle = _launched(config.state_dir, DnsTier.LOOKUP)
 
     def _grant_meanwhile(names: list[str], _cache: Path, **_kwargs: object) -> dict:
-        assert not _t10_lock_held(bundle), "a grant would wait on another's resolver"
+        assert not _lock_held(bundle), "a grant would wait on another's resolver"
         harness.mode.override("test-ctr", TEST_IP1, _SOON_ISO, reason=_REASON)
         return {name: [TEST_IP3] for name in names}
 
@@ -3944,7 +3954,7 @@ def test_a_grant_that_lands_while_another_resolves_keeps_its_element(
 
 
 @pytest.mark.parametrize("verb", ["grant", "revoke"])
-def test_a_grant_and_a_revoke_each_swap_holding_the_t10_lock(
+def test_a_grant_and_a_revoke_each_swap_holding_the_lock(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str
 ) -> None:
     """From the read of the tier through the swap, no other grant or revoke gets in — then it is free."""
@@ -3955,7 +3965,7 @@ def test_a_grant_and_a_revoke_each_swap_holding_the_t10_lock(
     held_at_swap: list[bool] = []
 
     def _swap(*_args: object, **_kwargs: object) -> str:
-        held_at_swap.append(_t10_lock_held(bundle))
+        held_at_swap.append(_lock_held(bundle))
         return ""
 
     harness.runner.nft_via_nsenter.side_effect = _swap
@@ -3966,7 +3976,7 @@ def test_a_grant_and_a_revoke_each_swap_holding_the_t10_lock(
             harness.mode.revoke_override("test-ctr", TEST_IP2)
 
     assert held_at_swap == [True]
-    assert not _t10_lock_held(bundle)
+    assert not _lock_held(bundle)
 
 
 @pytest.mark.parametrize("transition", ["up", "down"])
@@ -3991,12 +4001,12 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
     rebuilding_thread = get_ident()
     writes: list[str] = []
     read_seeds = StateBundle.read_override_seeds
-    take_lock = StateBundle.override_change
+    take_lock = StateBundle.change
 
     def _pause_after_snapshot(state: StateBundle, *args: object, **kwargs: object) -> list:
         seeds = read_seeds(state, *args, **kwargs)
         if not captured.is_set():
-            assert _t10_lock_held(bundle)
+            assert _lock_held(bundle)
             captured.set()
             assert attempting.wait(timeout=5), "policy mutation never reached the shared lock"
             assert not finished.is_set(), "mutation completed before its snapshot was published"
@@ -4012,7 +4022,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
     def _write(_container: str, *args: str, stdin: str | None = None) -> str:
         if stdin or (args and args[0] in ("add", "delete")):
             writes.append("rebuild" if get_ident() == rebuilding_thread else mutation)
-            assert _t10_lock_held(bundle)
+            assert _lock_held(bundle)
         return ""
 
     def _mutate() -> None:
@@ -4024,7 +4034,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
         finished.set()
 
     monkeypatch.setattr(StateBundle, "read_override_seeds", _pause_after_snapshot)
-    monkeypatch.setattr(StateBundle, "override_change", _observe_lock)
+    monkeypatch.setattr(StateBundle, "change", _observe_lock)
     harness.runner.nft_via_nsenter.side_effect = _write
     with (
         mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
@@ -4038,7 +4048,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
     assert writes[-1] == mutation
     assert writes == sorted(writes, key=lambda action: action != "rebuild")
     assert finished.is_set()
-    assert not _t10_lock_held(bundle)
+    assert not _lock_held(bundle)
     if mutation == "revoke":
         assert bundle.override_entries(TEST_IP2) == []
     else:
@@ -4064,9 +4074,7 @@ def test_dns_sync_leaves_the_rebuilt_firewall_available_for_policy_changes(
     def _sync(container: str, state_dir: Path) -> None:
         assert container == "test-ctr"
         assert state_dir == bundle.state_dir
-        assert not _t10_lock_held(bundle), (
-            "DNS synchronization must not block kernel policy changes"
-        )
+        assert not _lock_held(bundle), "DNS synchronization must not block kernel policy changes"
         restore.assert_called_once()
         assert any(
             "t10_override_v4" in command and TEST_IP2 in command for command in _stdins(harness)
@@ -4086,6 +4094,210 @@ def test_dns_sync_leaves_the_rebuilt_firewall_available_for_policy_changes(
     sync.assert_called_once_with("test-ctr", bundle.state_dir)
     assert bundle.override_entries(TEST_IP2) == []
     assert TEST_IP1 in bundle.read_denied_ips()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda mode: mode.allow_ip("test-ctr", TEST_IP1), id="allow-ip"),
+        pytest.param(lambda mode: mode.shield_reset("test-ctr"), id="reset"),
+        pytest.param(lambda mode: mode.arm_window("test-ctr", "5m"), id="arm-window"),
+        pytest.param(lambda mode: mode.disarm_window("test-ctr"), id="disarm-window"),
+    ],
+)
+def test_a_live_change_holds_the_lock_at_its_kernel_step(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    change: Callable[[HookMode], None],
+) -> None:
+    """Each verb that moves the ruleset is one change: no rebuild publishes between its steps."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    held: list[bool] = []
+    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: held.append(_lock_held(bundle))
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        change(harness.mode)
+
+    assert held
+    assert all(held)
+    assert not _lock_held(bundle)
+
+
+def test_a_window_opens_on_the_posture_read_under_the_lock(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The window opens in UP only: no ``shield down`` lands between that reading and the arming."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    read: list[bool] = []
+
+    def _posture(_container: str) -> ShieldState:
+        read.append(_lock_held(bundle))
+        return ShieldState.UP
+
+    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+        harness.mode.arm_window("test-ctr", "5m")
+
+    assert read == [True]
+
+
+def test_a_lift_reads_the_posture_and_empties_the_deny_set_as_one_change(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No rebuild lands between the lift's posture reading and its kernel step.
+
+    A rebuild in between would seed the deny set from a bundle that the lift
+    is still changing.
+    """
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    read: list[bool] = []
+    sent: list[bool] = []
+
+    def _posture(_container: str) -> ShieldState:
+        read.append(_lock_held(bundle))
+        return ShieldState.UP
+
+    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: sent.append(_lock_held(bundle))
+    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert read == [True]
+    assert sent == [True]
+    assert not _lock_held(bundle)
+
+
+@pytest.mark.parametrize("transition", ["up", "down"])
+def test_a_rebuild_reads_what_it_publishes_and_what_it_replaces_under_the_lock(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, transition: str
+) -> None:
+    """The ruleset and the posture are read where the table is published: no change lands between.
+
+    The ruleset carries the loopback ports the policy grants, and the
+    posture says whether there is a table to delete first.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    read: list[tuple[str, bool]] = []
+
+    def _ruleset(_container: str) -> object:
+        read.append(("ruleset", _lock_held(bundle)))
+        return harness.ruleset
+
+    def _posture(_container: str) -> ShieldState:
+        read.append(("posture", _lock_held(bundle)))
+        return ShieldState.UP
+
+    harness.mode._container_ruleset = _ruleset
+    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+        getattr(harness.mode, f"shield_{transition}")("test-ctr")
+
+    assert read == [("ruleset", True), ("posture", True)]
+
+
+@pytest.mark.parametrize(("verb", "action"), [("allow_domain", "+"), ("deny_domain", "-")])
+def test_a_name_is_recorded_under_the_lock_and_dnsmasq_restarts_outside_it(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, action: str
+) -> None:
+    """The overlay entry is one change.  The restart is slow, so the lock is free by then."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    seen: list[tuple[str, bool]] = []
+    record = StateBundle.overlay_set
+
+    def _record(state: StateBundle, *entry: str) -> None:
+        seen.append(("overlay", _lock_held(bundle)))
+        record(state, *entry)
+
+    def _restart(_container: str, _state_dir: Path) -> bool:
+        seen.append(("dnsmasq", _lock_held(bundle)))
+        return True
+
+    with (
+        mock.patch.object(StateBundle, "overlay_set", autospec=True, side_effect=_record),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_restart),
+    ):
+        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
+
+    assert seen == [("overlay", True), ("dnsmasq", False)]
+    assert bundle.policy_live.read_text() == f"{action}{TEST_DOMAIN}\n"
+
+
+def test_an_offline_allow_writes_under_the_lock_and_resolves_outside_it(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """The overlay entry is one change and the files a start replays another; the lookup holds no lock."""
+    harness = make_hook_mode()
+    bundle = _security_tier(harness.config.state_dir, tier=DnsTier.LOOKUP)
+    seen: list[tuple[str, bool]] = []
+    record, write = StateBundle.overlay_set, HookMode._write_ruleset
+
+    def _record(state: StateBundle, *entry: str) -> None:
+        seen.append(("overlay", _lock_held(bundle)))
+        record(state, *entry)
+
+    def _resolve(_targets: list[str], _cache: Path, **_kw: object) -> list[str]:
+        seen.append(("lookup", _lock_held(bundle)))
+        return []
+
+    def _write(mode: HookMode, *args: object) -> None:
+        seen.append(("ruleset", _lock_held(bundle)))
+        write(mode, *args)
+
+    harness.dns.resolve_and_cache.side_effect = _resolve
+    with (
+        mock.patch.object(StateBundle, "overlay_set", autospec=True, side_effect=_record),
+        mock.patch.object(HookMode, "_write_ruleset", autospec=True, side_effect=_write),
+    ):
+        harness.mode.allow_offline(TEST_DOMAIN)
+
+    assert seen == [("overlay", True), ("lookup", False), ("ruleset", True)]
+
+
+def test_an_authoring_writes_under_the_lock_and_resolves_outside_it(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The tiers are one change and the artifacts another; the lookups between them hold no lock.
+
+    A live verb then finds the tiers of one caller, never half of each, and
+    it never waits on a resolver.  No other authoring runs from the first
+    tier to the last artifact.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.profiles.compose_profiles.return_value = []
+    seen: list[tuple[str, bool, bool]] = []
+
+    def _noting(step: str, run: Callable[..., object]) -> Callable[..., object]:
+        def _run(*args: object, **kwargs: object) -> object:
+            seen.append((step, _lock_held(bundle), _authoring(bundle)))
+            return run(*args, **kwargs)
+
+        return _run
+
+    harness.dns.resolve_names_and_cache.side_effect = _noting("lookup", lambda *_a, **_kw: None)
+    with (
+        mock.patch.object(
+            StateBundle,
+            "write_tier",
+            autospec=True,
+            side_effect=_noting("tier", StateBundle.write_tier),
+        ),
+        mock.patch.object(
+            HookMode,
+            "_write_ruleset",
+            autospec=True,
+            side_effect=_noting("artifact", HookMode._write_ruleset),
+        ),
+    ):
+        harness.mode.refresh("test-ctr", [], project_allow=[LAN_DOMAIN], security_deny=[VAULT_HOST])
+
+    steps = [step for step, _held, _alone in seen]
+    assert steps == sorted(steps, key=["tier", "lookup", "artifact"].index)
+    assert {"tier", "lookup", "artifact"} == set(steps)
+    assert {(held, alone) for step, held, alone in seen if step != "lookup"} == {(True, True)}
+    assert {(held, alone) for step, held, alone in seen if step == "lookup"} == {(False, True)}
+    assert not _authoring(bundle)
 
 
 _AN_HOUR = 3600
@@ -5558,12 +5770,15 @@ def test_a_posture_change_publishes_the_deny_set_with_the_pins(
 ) -> None:
     """The deny sits above the pinned allow, so both arrive with the table.
 
-    A table that held the pins first would accept an address both name until
-    the denies arrived, and the connection would outlive them.  The deny is
-    seeded once: a second add of the same element aborts its transaction.
+    A name the project pins resolves to an address the security tier denies.
+    No deny names the name, so its pin stays.  A table that held the pins
+    first would accept the address until the denies arrived, and the
+    connection would outlive them.  The deny is seeded once: a second add of
+    the same element aborts its transaction.
     """
     harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
-    bundle.write_tier("project_allow", f"+{TEST_IP1}:{PINNED_PORT}\n")
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}:{PINNED_PORT}\n")
+    bundle.project_resolved.write_text(f"{TEST_DOMAIN} {TEST_IP1}\n")
     bundle.write_tier("security_deny", f"-{TEST_IP1}\n")
 
     getattr(harness.mode, f"shield_{transition}")("test-ctr")
@@ -5572,6 +5787,250 @@ def test_a_posture_change_publishes_the_deny_set_with_the_pins(
     assert _PORT_SEED in publication
     assert _pinned_seed("t20_security_deny_v4", TEST_IP1) in publication
     assert sum("t20_security_deny_v4" in stdin for stdin in _stdins(harness)) == 1
+
+
+def _pinning_a_name(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> tuple[HookModeHarness, StateBundle]:
+    """A running container whose project pins a LAN name, and an address to a port."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.runner.nft_via_nsenter.return_value = ""
+    harness.runner.podman_inspect.return_value = _RUNNING_PID
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_IP1}:{PINNED_PORT}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    return harness, bundle
+
+
+_NFT_REFUSED = ExecError(["nft", "-f", "-"], 1, "Error: Operation not permitted")
+"""An nft failure that says nothing about a set that is not there."""
+
+_NO_TARGET_PID = ExecError(["nsenter", "-t", _NO_PROCESS], 1, "nsenter: no target PID specified")
+"""What nsenter answers for the pid of a container with no process: nft never runs."""
+
+
+def test_a_deny_of_a_pinned_name_takes_its_pin_out_of_the_running_sets(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny wins by name at once: the name's pin leaves the running sets, and the others stay.
+
+    One transaction flushes the pinned sets and seeds what the bundle pins
+    now, so an address that stays pinned never leaves its set.  It runs
+    under the lock, with the overlay entry.  dnsmasq restarts after it.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    order: list[tuple[str, bool]] = []
+    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: order.append(
+        ("swap", _lock_held(bundle))
+    )
+
+    def _restart(_container: str, _state_dir: Path) -> bool:
+        order.append(("dnsmasq", _lock_held(bundle)))
+        return True
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_restart):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    assert _stdins(harness) == [flush_pinned_sets() + _PORT_SEED]
+    assert order == [("swap", True), ("dnsmasq", False)]
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+
+
+def test_an_allow_that_flips_the_deny_of_a_pinned_name_puts_its_pin_back(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny is gone from the overlay, so the name pins again, in the running sets too."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_DOMAIN)
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True):
+        harness.mode.allow_domain("test-ctr", LAN_DOMAIN)
+
+    assert _stdins(harness) == [flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED]
+
+
+@pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
+def test_a_name_that_moves_no_pin_sends_nft_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str
+) -> None:
+    """A name the project does not pin: the overlay and dnsmasq take the change, the ruleset none."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart:
+        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
+
+    harness.runner.nft_via_nsenter.assert_not_called()
+    restart.assert_called_once()
+
+
+def test_a_deny_finds_no_pinned_sets_on_a_ruleset_that_declares_none(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A quarantine, or a table from before the pinned allow, holds no pin: nothing to swap."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NO_SUCH_SET
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart:
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    restart.assert_called_once()
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(_NFT_REFUSED, id="nft-fails"),
+        pytest.param(OSError("No such file or directory: nsenter"), id="nft-does-not-run"),
+    ],
+)
+def test_a_deny_says_when_nft_cannot_swap_the_pinned_sets(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, failure: Exception
+) -> None:
+    """The deny is on record and dnsmasq sinkholes the name; the error says what still holds.
+
+    Only nft's own answer says that a set is not there: a command that did
+    not run says nothing about the ruleset, whatever its error reads.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = failure
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart,
+        pytest.raises(
+            RuntimeError,
+            match=f"pinned allow of {LAN_DOMAIN} changed in the bundle.*next shield up or down"
+            ".*could not swap the pinned sets of test-ctr's running ruleset.*until then",
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    restart.assert_called_once()
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+    assert not _lock_held(bundle)
+
+
+def test_a_deny_of_a_pinned_name_finds_no_pinned_sets_on_a_stopped_container(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No process, no ruleset: the deny is on record, and the next start seeds the pins without it.
+
+    nsenter fails before nft can say that a set is not there, so podman's
+    record decides.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NO_TARGET_PID
+    harness.runner.podman_inspect.return_value = _NO_PROCESS
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False) as restart:
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    restart.assert_called_once()
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+    assert LAN_DOMAIN not in [pin.entry for pin in bundle.read_pinned_allows()]
+
+
+def test_a_failed_swap_stands_when_podman_cannot_say_whether_the_container_runs(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Without podman's word the container may run on the earlier pins: the caller hears of it."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    locked = ExecError(["podman", "inspect"], 125, "database is locked")
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+    harness.runner.podman_inspect.side_effect = locked
+    _podman_container_exists_exits(harness, _PODMAN_CANNOT_LOOK)
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        pytest.raises(RuntimeError, match="could not swap the pinned sets of test-ctr's running"),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+
+def test_a_deny_reports_a_failed_swap_and_a_failed_restart_together(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Neither failure hides the other: the caller hears both in one message."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=RuntimeError("dnsmasq dead")),
+        pytest.raises(
+            RuntimeError,
+            match="could not swap the pinned sets.*and dnsmasq could not reload: dnsmasq dead",
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+
+def test_a_failed_restart_alone_reaches_the_caller_as_it_is(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """With the pinned sets in line, a dnsmasq that does not come back is the only thing to say."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    dead = RuntimeError("dnsmasq dead")
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=dead),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    assert raised.value is dead
+
+
+def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny took the pin by name, so its lift returns it — once the deny set let go."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    assert [pin.entry for pin in bundle.read_pinned_allows()] == [f"{TEST_IP1}:{PINNED_PORT}"]
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    *deletes, swap = harness.runner.nft_via_nsenter.call_args_list
+    assert [call.args[1] for call in deletes] == ["delete"]
+    assert swap.kwargs["stdin"] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
+
+
+def test_lift_deny_says_when_nft_cannot_put_the_pin_back(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny is lifted in the bundle and in the deny set; the caller hears the pin is not back."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        pytest.raises(RuntimeError, match=f"pinned allow of {LAN_DOMAIN} changed in the bundle"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [])
+
+    assert bundle.policy_live.read_text() == ""
+
+
+def test_lift_deny_on_a_stopped_container_swaps_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing runs: the next start seeds the pin from the bundle, which holds it again."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_DOMAIN)
+
+    with mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.OFFLINE):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [])
+
+    assert posture is ShieldState.OFFLINE
+    harness.runner.nft_via_nsenter.assert_not_called()
+    assert LAN_DOMAIN in [pin.entry for pin in bundle.read_pinned_allows()]
 
 
 @pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
@@ -5622,13 +6081,16 @@ def _reload(
     window: int | None = None,
     dnsmasq_runs: bool = True,
     resolved: ShieldState | None = None,
+    locked: ShieldState | None = None,
     **tiers: tuple[str, ...],
 ) -> tuple[ShieldState, list[str]]:
     """Reload *harness*'s container while it holds *posture*; the result, and what ran in order.
 
     A step is ``_DNSMASQ_RELAUNCH``, or the stdin of one nft transaction.
     *resolved* is the posture the container holds once the names are
-    resolved, for a posture that changed in that time.
+    resolved, for a posture that changed in that time.  *locked* is the
+    posture it holds when the reload takes the lock for its rebuild, for one
+    that changed while dnsmasq restarted.
     """
     steps: list[str] = []
 
@@ -5644,9 +6106,11 @@ def _reload(
     harness.runner.nft_via_nsenter.side_effect = _nft
     harness.profiles.compose_profiles.return_value = []
     held = resolved or posture
-    reading = ShieldReading(state=held, bypass_remaining=window)
+    reading = ShieldReading(state=locked or held, bypass_remaining=window)
     with (
-        mock.patch.object(HookMode, "confirmed_posture", side_effect=[posture, held]),
+        mock.patch.object(
+            HookMode, "confirmed_posture", side_effect=[posture, held, locked or held]
+        ),
         mock.patch.object(HookMode, "inspect", return_value=reading),
         mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_relaunch),
     ):
@@ -5797,6 +6261,108 @@ def test_reload_keeps_the_posture_the_container_holds_once_the_names_are_resolve
     assert held is resolved
     rebuilds = [step for step in steps if "up ruleset" in step or "down ruleset" in step]
     assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+
+
+@pytest.mark.parametrize(
+    ("posture", "locked", "publication"),
+    [
+        pytest.param(ShieldState.DOWN, ShieldState.UP, "up ruleset", id="raised"),
+        pytest.param(ShieldState.UP, ShieldState.DOWN, "down ruleset", id="lowered"),
+        pytest.param(ShieldState.UP, ShieldState.DISENGAGED, "down ruleset", id="disengaged"),
+        pytest.param(ShieldState.UP, ShieldState.QUARANTINE, None, id="quarantined"),
+        pytest.param(ShieldState.UP, ShieldState.OFFLINE, None, id="stopped"),
+    ],
+)
+def test_reload_rebuilds_in_the_posture_it_finds_under_the_lock(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    locked: ShieldState,
+    publication: str | None,
+) -> None:
+    """dnsmasq takes a moment to restart: a posture verb that got in before the rebuild is kept.
+
+    The rebuild reads the posture under the lock that every posture verb
+    takes.  So nothing but a quarantine lands between that reading and the
+    publication, and the rebuild fails on a quarantine.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with mock.patch.object(HookMode, "_sync_dns_plane") as sync:
+        held, steps = _reload(harness, posture, locked=locked)
+
+    assert held is locked
+    rebuilds = [step for step in steps if "up ruleset" in step or "down ruleset" in step]
+    assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+    assert (steps == [_DNSMASQ_RELAUNCH]) is (publication is None)
+    assert sync.call_count == (publication is not None)  # dnsmasq follows a rebuild, and no other
+
+
+@pytest.mark.parametrize(
+    ("posture", "window"),
+    [
+        pytest.param(ShieldState.UP, 120, id="raised"),
+        pytest.param(ShieldState.DOWN, None, id="lowered"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tier", "restarts"),
+    [
+        pytest.param(DnsTier.DNSMASQ_LIVE, 1, id="dnsmasq"),
+        pytest.param(DnsTier.LOOKUP, 0, id="lookup"),
+    ],
+)
+def test_reload_is_one_authoring_that_rebuilds_as_one_change(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    tier: DnsTier,
+    restarts: int,
+    posture: ShieldState,
+    window: int | None,
+) -> None:
+    """A second reload waits for all of it; a live verb waits for the rebuild alone.
+
+    The lookups, the dnsmasq restart and the DNS sync are slow, and the lock
+    is free for all three.  A tier that pins names resolves nothing again
+    inside the rebuild, of a raised shield or of a lowered one.  The posture
+    and the window are read under the lock, and every nft step from the
+    rebuild to the window runs under that one holding.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, tier)
+    harness.profiles.compose_profiles.return_value = []
+    seen: list[tuple[str, bool, bool]] = []
+
+    def _noting(step: str, answer: object) -> Callable[..., object]:
+        def _run(*_args: object, **_kwargs: object) -> object:
+            seen.append((step, _lock_held(bundle), _authoring(bundle)))
+            return answer
+
+        return _run
+
+    reading = ShieldReading(state=posture, bypass_remaining=window)
+    harness.dns.resolve_names_and_cache.side_effect = _noting("lookup", None)
+    harness.dns.resolve_and_cache.side_effect = _noting("lookup", [])
+    harness.runner.nft_via_nsenter.side_effect = _noting("nft", "")
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", side_effect=_noting("posture", posture)),
+        mock.patch.object(HookMode, "inspect", side_effect=_noting("window", reading)),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_noting("dnsmasq", True)),
+        mock.patch.object(HookMode, "_sync_dns_plane", side_effect=_noting("sync", None)),
+    ):
+        harness.mode.reload("test-ctr", [], project_allow=(LAN_DOMAIN,))
+
+    def _locks(step: str) -> list[tuple[bool, bool]]:
+        return [(held, alone) for name, held, alone in seen if name == step]
+
+    assert set(_locks("lookup")) == {(False, True)}
+    assert _locks("dnsmasq") == [(False, True)] * restarts
+    assert _locks("sync") == [(False, True)]
+    assert _locks("posture") == [(False, True), (False, True), (True, True)]
+    assert set(_locks("window")) == {(True, True)}
+    assert len(_locks("nft")) >= 2 + (window is not None)  # the rebuild, the reset, the window
+    assert set(_locks("nft")) == {(True, True)}
+    assert not _lock_held(bundle)
+    assert not _authoring(bundle)
 
 
 def test_reload_of_a_container_that_stopped_meanwhile_leaves_it_the_bundle(

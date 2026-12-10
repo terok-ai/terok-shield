@@ -263,6 +263,12 @@ logged but do not prevent the deny from being persisted) and added to the
 overlay, so it persists across `up`/`down` cycles and container restarts and
 flips any prior allow of the same target.
 
+A deny of a name wins by name too. On a `dnsmasq-*` tier the name itself is
+recorded and sinkholed, and a project allow of that name loses its
+[pin](../security.md#the-pinned-allow) at once: the name stays closed when it
+moves to an address the deny never resolved. On `lookup` and `getent` the
+deny holds the resolved addresses only.
+
 ## down
 
 Switch a container to the DOWN posture. Public traffic is accepted with
