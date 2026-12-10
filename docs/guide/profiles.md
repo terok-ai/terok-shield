@@ -23,10 +23,11 @@ terok-shield status
 ## Profile file format
 
 Each profile is a plain text file in the unified policy grammar: one entry
-per line, prefixed with `+` (allow) or `-` (deny). A target is a domain
-(optionally `*.`-prefixed for every subdomain), an IP address or CIDR, with
-an optional `:port`. Comments start with `#`. The prefix is mandatory — a
-bare line is rejected at launch.
+per line, prefixed with `+` (allow). A target is a domain (optionally
+`*.`-prefixed for every subdomain), an IP address or CIDR, with an optional
+`:port`. Comments start with `#`. The prefix is mandatory — a bare line is
+rejected at launch. Capitals in a target do not matter, as in DNS:
+`+API.Example.com` allows the host `api.example.com`.
 
 ```text
 # My project's API servers
@@ -37,9 +38,13 @@ bare line is rejected at launch.
 +203.0.113.10
 +10.0.0.5/32
 
-# Refuse a host even if another profile admits it
--telemetry.example.com
+# One port of one host
++build.example.com:22
 ```
+
+A profile only allows. A line with the `-` (deny) prefix is refused like a
+bare line: the launch fails, and the message names the profile and what the
+line denies. To refuse a host, use [`deny`](cli.md#deny) on the container.
 
 The reserved target `localhost` is a host-service grant: `+localhost:PORT`
 opens the host machine's own `localhost:PORT` to the container, which reaches
@@ -52,10 +57,17 @@ reachable while the rest of the host and the internet remain blocked.
 +localhost:9931
 ```
 
-!!! note "Private-range addresses in profiles"
-    Private network addresses like `10.0.0.5/32` (RFC 1918) or ULA addresses
-    (RFC 4193) are valid in profiles. Allowlisting them generates a notice
-    in the audit log.
+!!! note "Private-range addresses and ports in profiles"
+    An entry that names a private address like `10.0.0.5/32` (RFC 1918, or a
+    ULA address, RFC 4193), resolves to one, or carries a port is **pinned**.
+    The shield resolves it on the host at launch. An entry with a port
+    opens that port alone, TCP and UDP, on exactly the addresses it found.
+    An entry without a port is pinned for its private addresses only: every
+    port of the private addresses it found is open, and its public addresses
+    stay an ordinary allow, which the `dnsmasq-live` tier keeps filling from
+    DNS. Each pin is recorded in the audit log as `pinned`. A port on a
+    wildcard or on a subnet stops the launch. See
+    [the pinned allow](../security.md#the-pinned-allow).
 
 ## Custom profiles
 

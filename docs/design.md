@@ -79,6 +79,11 @@ The mechanism:
   and upsert `+target` into `policy/live` (flipping any prior deny of the same
   target).  A stopped container gets the `policy/live` upsert alone, which its
   next start applies.
+- On allow of a target in a private range: grant nothing.  When `policy/live`
+  holds the operator's own deny of the target, drop that deny from the overlay
+  and its addresses from the `t20_security_deny` set, unless another deny still
+  holds them; otherwise refuse.  A private address opens through a pinned
+  project allow or a t10 override, never through the allow sets.
 - On reload (`shield_up`): compute the effective allow IPs as the composed
   `policy/` tiers plus the runtime overlay, minus the security-deny tier, and
   repopulate the deny sets from the composed denies
@@ -125,11 +130,12 @@ across state files are reliable regardless of input notation (e.g.
 ├── policy/                        # v15 tiered +/- policy, one file per tier set
 │   ├── 10-override                #   → nft set t10_override      (break-glass allow, above the deny)
 │   ├── 20-security-deny           #   → nft set t20_security_deny (vault hosts + operator deny)
-│   ├── 30-provider-allow          #   → nft set t30_provider_allow (executor roster / provider egress)
-│   ├── 40-project-allow           #   → nft set t40_project_allow (project allowlist: common sets + git remote + custom)
+│   ├── 30-provider-allow          #   → nft set t30_provider_allow (provider egress + curated lists)
+│   ├── 40-project-allow           #   → nft set t40_project_allow (the operator's own allows: git remote + custom; the tier that pins)
 │   └── live                       #   runtime allow/deny overlay (folded into its owning tiers)
 ├── resolved.ips                   # derived: resolved allow IPs (the t40 set seed; every tier but dnsmasq-live)
 ├── override_resolved.ips          # derived: one line per t10 override name, with the addresses it resolved to
+├── project_resolved.ips           # derived: one line per t40 project name, with the addresses it resolved to (the pinned-allow seed)
 ├── deny_resolved.ips              # derived: one line per security-tier name, with its addresses (t20 seed; never lifted by a live allow)
 ├── live_deny_resolved.ips         # derived: one line per policy/live denied name, with its addresses (t20 seed; the operator's to lift)
 ├── ruleset.nft                    # pre-generated nft ruleset (gateways baked in; overrides that never expire)
@@ -231,8 +237,9 @@ allow_ip(container, ip)
 │   └── yes → nft delete from t20_security_deny set     (un-deny)
 │
 ├── nft add element             add to t40_project_allow set
-│                               (timeout 0s on the live tier,
-│                                so it never auto-expires)
+│                               (with a ten-year timeout on the
+│                                live tier, so it does not expire
+│                                with the learned addresses)
 │
 └── upsert +ip into policy/live (flips any prior deny of this IP)
 ```
@@ -301,7 +308,7 @@ nftables rules log per-packet events via NFLOG (`log group 100`) — written
 to the kernel log and delivered over netlink to userspace consumers
 (`terok-shield watch`, the per-container NFLOG reader):
 
-- `TEROK_SHIELD_ALLOWED:` new connections accepted by an allow tier (t10, t30, t40) in
+- `TEROK_SHIELD_ALLOWED:` new connections accepted by an allow tier (t10, the pinned allow, t30, t40) in
   any posture, logged and counted (not rate-limited -- established traffic is
   accepted earlier in the chain)
 - `TEROK_SHIELD_DENIED:` traffic rejected by the t20 deny set (the security tier's
@@ -332,10 +339,11 @@ shield = Shield(ShieldConfig(state_dir=Path("/path/to/state")))
 | Method | Purpose |
 |--------|---------|
 | `pre_start(container, profiles)` | Verify setup, resolve DNS, return extra podman args |
-| `allow(container, target)` | Allow a domain/IP — live on a running container, recorded for the next start on a stopped one; returns an `AllowResult`, raises `SecurityTierRefusal` for a security-tier target |
+| `reload(container, profiles)` | Author the bundle again from the caller's tiers, every name resolved afresh, and rebuild a running container's ruleset from it in the posture it holds when the rebuild takes the container's lock; the allow sets hold the policy's seeds alone, because the rebuild carries no learned address across, and an open bypass window keeps the time it had left. A quarantine that lands meanwhile holds: nft refuses the rebuild as a whole on a quarantined table, and the reload returns `QUARANTINE`. Returns the posture (`OFFLINE`: the policy waits for the next start); raises `RuntimeError` for a ruleset it does not recognise, checked before anything changes and again before the rebuild, for a rebuild that fails, and, once the ruleset is rebuilt, for a dnsmasq that did not take the new config (none runs, or it does not restart). A reload undoes nothing: a failed rebuild and a failed dnsmasq both say that the bundle holds the new policy and that a restart of the container applies it. A reload that fails is audited as `reload_failed`, with its error |
+| `allow(container, target)` | Allow a domain/IP — live on a running container, recorded for the next start on a stopped one; returns an `AllowResult`, raises `SecurityTierRefusal` for a security-tier target, `PrivateRangeRefusal` for one in a private range and `ValueError` for a target with a port |
 | `override(container, target, expires, *, reason)` | Break glass on a running container: a t10 element kernel-timed to the end of *expires*, its non-empty *reason* recorded on the tier and audited when the kernel takes it; never the hard-deny floor or the host's own loopback |
 | `revoke_override(container, target)` | End an override still in force before its expiry, a live grant or an authored one: the tier entry first, then the replayed `ruleset.nft` / `override.expiry`, then one t10 swap; returns an `OverrideRevocation` (addresses closed, addresses another override keeps open, whether the container was running); raises when none is in force |
-| `deny(container, target)` | Live-deny a domain/IP (best-effort) |
+| `deny(container, target)` | Live-deny a domain/IP (best-effort); on a `dnsmasq-*` tier a denied name also loses the pin of a project allow of it; raises `ValueError` for a target with a port |
 | `down(container, container_id, *, disengaged=False)` | Switch to DOWN: accept and log; keep the hard-deny floor, the security-deny set, and the private-range reject. `disengaged=True` enforces nothing |
 | `up(container, container_id)` | Restore deny-all mode |
 | `quarantine(container)` | Total network blackout (drop all, log dropped traffic) |

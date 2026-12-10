@@ -19,11 +19,13 @@ Bundle layout::
     │   └── live                       #   runtime overlay (folded into its tiers)
     ├── resolved.ips                   # derived: resolved allow IPs (t40 set seed)
     ├── override_resolved.ips          # derived: t10 override names → their resolved IPs
+    ├── project_resolved.ips           # derived: t40 project names → their resolved IPs (pinned-allow seed)
     ├── deny_resolved.ips              # derived: t20 security-tier names → their resolved IPs (deny seed)
     ├── live_deny_resolved.ips         # derived: policy/live denied names → their resolved IPs (deny seed)
     ├── ruleset.nft                    # pre-generated nft ruleset (gateways baked in)
     ├── override.expiry                # derived: expiring t10 addresses + deadlines (the hook times them)
-    ├── override.lock                  # serializes live t10 grants and revokes (flock; empty)
+    ├── change.lock                    # one change to posture or policy at a time (flock; empty)
+    ├── authoring.lock                 # one launch, restart refresh or reload at a time (flock; empty)
     ├── upstream.dns                   # upstream DNS address
     ├── dns.tier                       # active DNS tier
     ├── dnsmasq.command                # symbolic/operator launch choice
@@ -48,13 +50,19 @@ import fcntl
 import ipaddress
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import DnsTier, ShieldState
-from .nft.constants import CONTAINER_HOST_ALIAS, CONTAINER_HOST_ALIASES, HARD_DENY_RANGES
+from .nft.constants import (
+    CONTAINER_HOST_ALIAS,
+    CONTAINER_HOST_ALIASES,
+    HARD_DENY_RANGES,
+    PRIVATE_RANGES,
+)
 from .podman_info.network import host_loopback_addresses
 from .policy import (
     EXPIRES_MARKER,
@@ -70,6 +78,7 @@ from .policy import (
     marker_value,
     parse_policy,
     render_policy,
+    render_target,
 )
 from .resources._oci_state import (
     DNSMASQ_BIN_FILE_NAME,
@@ -155,6 +164,15 @@ def _same_target(recorded: str, wanted: str) -> bool:
     return recorded_net == wanted_net
 
 
+def _denies_of(entries: Iterable[PolicyEntry], wanted: Sequence[str]) -> list[PolicyEntry]:
+    """The ``-`` entries among *entries* for one of the *wanted* targets, compared as targets are."""
+    return [
+        entry
+        for entry in entries
+        if entry.action == "-" and any(_same_target(entry.target, one) for one in wanted)
+    ]
+
+
 def _deadline(entry: PolicyEntry) -> float | None:
     """Epoch seconds at which *entry*'s ``%expires`` runs out; ``None`` when it never does.
 
@@ -192,6 +210,23 @@ def _never_overridden(address: str, host: Iterable[str]) -> str | None:
     return None
 
 
+_PRIVATE_NETS = tuple(ipaddress.ip_network(net) for net in PRIVATE_RANGES)
+
+
+def _private(address: str) -> bool:
+    """Whether *address* — an IP or a CIDR — lies wholly inside a private range.
+
+    A wider range that merely takes private space in is not private: its
+    public part is an ordinary allow, and the private-range reject keeps
+    refusing the rest.
+    """
+    net = ipaddress.ip_network(address, strict=False)
+    return any(
+        net.version == private.version and net.subnet_of(private)  # type: ignore[arg-type]
+        for private in _PRIVATE_NETS
+    )
+
+
 def _valid_at(entry: PolicyEntry, now: float) -> bool:
     """Whether *entry* still holds at *now*.  An unreadable expiry never does.
 
@@ -213,6 +248,10 @@ def read_name_resolution(cache: Path) -> dict[str, list[str]] | None:
     is absent or written in the flat one-address-per-line form, which keeps
     no names — a caller treats that as nothing resolved, never as addresses
     it could pin to any name.
+
+    A name reads in lowercase, the form the policy parser files a target in,
+    so a tier's entry finds its line.  A bundle that an earlier release wrote
+    keeps the names as they were authored.
     """
     if not cache.is_file():
         return None
@@ -223,7 +262,7 @@ def read_name_resolution(cache: Path) -> dict[str, list[str]] | None:
         name, *addresses = line.split()
         if not addresses:
             return None
-        mapping.setdefault(name, []).extend(addresses)
+        mapping.setdefault(name.lower(), []).extend(addresses)
     return mapping
 
 
@@ -265,6 +304,52 @@ def _replace_text(path: Path, text: str) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+class _Held(threading.local):
+    """The bundle locks one thread holds, each known by the identity of its lock file."""
+
+    def __init__(self) -> None:
+        """Start a thread with no lock held."""
+        self.locks: set[tuple[int, int]] = set()
+
+
+_HELD = _Held()
+
+
+@contextlib.contextmanager
+def _exclusive(lock: Path) -> Iterator[None]:
+    """Hold the exclusive ``flock`` on *lock* for the block, against every other thread and process.
+
+    The lock is reentrant on one thread: a block inside one that holds the
+    same lock runs as it is, so a verb may call another verb that locks for
+    itself.  A lock is known by the identity of its file, not by its path,
+    so two spellings of one state directory are one lock.  It is released
+    when the outermost block ends, however it ends.
+
+    Raises:
+        RuntimeError: When there is no state directory to hold the lock:
+            no bundle, so nothing to change.
+    """
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"{lock.parent} holds no state bundle, so there is nothing to change"
+        ) from exc
+    try:
+        identity = ((status := os.fstat(fd)).st_dev, status.st_ino)
+        if identity in _HELD.locks:
+            yield
+            return
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _HELD.locks.add(identity)
+        try:
+            yield
+        finally:
+            _HELD.locks.discard(identity)
+    finally:
+        os.close(fd)  # closing the descriptor drops the lock it took, and no other
 
 
 def override_entry(target: str, expires: str, *, reason: str) -> PolicyEntry:
@@ -384,8 +469,8 @@ POLICY_DIR = "policy"
 TIER_FILES: dict[str, str] = {
     "override": "10-override",  # t10 — authored break-glass
     "security_deny": "20-security-deny",  # t20 — vault hosts + operator deny
-    "provider_allow": "30-provider-allow",  # t30 — executor roster projection
-    "project_allow": "40-project-allow",  # t40 — common sets + git remote + custom
+    "provider_allow": "30-provider-allow",  # t30 — provider egress + curated lists
+    "project_allow": "40-project-allow",  # t40 — the operator's own: git remote + custom
 }
 LIVE_FILE = "live"  # runtime allow/deny, folded into its owning tiers
 
@@ -426,10 +511,15 @@ class EffectivePolicy:
         into ``resolved.ips`` and re-admitted through the t40 set.  (Tier-10
         break-glass overrides are a *separate* nft set, above the deny tier —
         they are not composed here.)
+
+        These are the whole-host allows.  An entry that carries a port is
+        none: the allow sets and dnsmasq hold addresses, so it would open
+        every port of its host.  The pinned allow holds it to its port instead
+        ([`pinned_allows`][terok_shield.state.pinned_allows]).
         """
         denied = {e.target for e in self._denies()}
         pool = [*self.provider_allow, *self.project_allow, *self.live]
-        return [e for e in pool if e.action == "+" and e.target not in denied]
+        return [e for e in pool if e.action == "+" and e.port is None and e.target not in denied]
 
     def _denies(self) -> list[PolicyEntry]:
         """Every refusing (``-``) entry: security-deny + live's ``-``."""
@@ -490,6 +580,35 @@ class EffectivePolicy:
         """Admitted domains + literal IPs to resolve (``localhost`` excluded) — the resolver input."""
         return _dedup([e.target for e in self._allows() if e.target != LOCALHOST])
 
+    def pinned_names(self) -> list[str]:
+        """The project tier's names the shield resolves on the host when it writes the policy.
+
+        A project allow is pinned when it carries a port or names a private
+        address, and only its resolution says whether a name does the second
+        — so every name of the tier is resolved, on every DNS tier, into
+        [`project_resolved`][terok_shield.state.StateBundle.project_resolved].
+        A ``*.`` entry names no address to resolve.  The other allow tiers
+        are never pinned: a name the operator did not write for this project
+        must not open a private address, whatever its DNS answers.
+        """
+        names = domain_targets([e for e in self.project_allow if e.action == "+"])
+        return _dedup([name for name in names if not name.startswith("*.")])
+
+    def pinned_entries(self) -> list[PolicyEntry]:
+        """The project tier's allows that no deny names: the entries the pinned allow may hold.
+
+        A deny wins by name here, as it does in the allow tiers: an entry
+        whose target the security tier or the runtime overlay denies pins
+        nothing.  The deny set alone would not do it.  It refuses the
+        addresses the deny resolved to, and the pin holds the addresses the
+        project entry resolved to, which a second lookup need not repeat.
+        The name still resolves
+        ([`pinned_names`][terok_shield.state.EffectivePolicy.pinned_names]),
+        so a lift of the deny finds its addresses.
+        """
+        denied = {e.target for e in self._denies()}
+        return [e for e in self.project_allow if e.action == "+" and e.target not in denied]
+
     def active_override(self, now: float | None = None) -> list[PolicyEntry]:
         """The t10 ``+`` entries still valid at *now* (epoch seconds; default: the current time).
 
@@ -537,15 +656,39 @@ class EffectivePolicy:
         return [d for d in self.allow_domains() if d.startswith("*.")]
 
     def override_domains(self, now: float | None = None) -> list[str]:
-        """Break-glass override domains — the DNS-plane punch-through set.
+        """Break-glass override domains — punched through the DNS sinkholes.
 
         A t10 override host is usually *also* denied by t20 (that is the
         point of an override), so the dnsmasq sinkhole generator must treat
         these names as allowed — otherwise the override host would NXDOMAIN
         and the statically seeded t10 set would never see a connection.
-        Only the overrides still valid at *now* punch through.
+        Only the overrides still valid at *now* punch through
+        ([`resolve_only_domains`][terok_shield.state.EffectivePolicy.resolve_only_domains]).
         """
         return _dedup(domain_targets(self.active_override(now)))
+
+    def port_allow_domains(self) -> list[str]:
+        """Project-allow names held to a port, less the names a deny refuses.
+
+        The pinned allow holds their addresses
+        ([`pinned_allows`][terok_shield.state.pinned_allows]), so dnsmasq
+        must not learn from them: an address set opens every port.  It still
+        has to resolve them for the workload.
+        """
+        denied = {e.target for e in self._denies()}
+        held = (e for e in self.project_allow if e.action == "+" and e.port is not None)
+        return _dedup(domain_targets([e for e in held if e.target not in denied]))
+
+    def resolve_only_domains(self, now: float | None = None) -> list[str]:
+        """Names dnsmasq resolves and never learns from: overrides and port allows.
+
+        The shield seeds their addresses itself, an override's into the t10
+        set and a port allow's into the pinned sets.  The sinkhole generator
+        treats them as allowed, so a name under a denied parent domain keeps
+        resolving
+        ([`deny_config_lines`][terok_shield.dns.dnsmasq.deny_config_lines]).
+        """
+        return _dedup([*self.override_domains(now), *self.port_allow_domains()])
 
     def rotation_risk(self, tier: DnsTier, now: float | None = None) -> RotationRisk | None:
         """The names *tier* pins to resolved addresses, by kind; ``None`` when there are none.
@@ -584,6 +727,54 @@ class OverrideSeed:
 
     address: str
     deadline: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedAllow:
+    """One project allow the shield holds to exact addresses, as the pinned-allow sets seed it.
+
+    Attributes:
+        entry: The allow as authored: ``target`` or ``target:port``.
+        addresses: The addresses it opens, in nft's canonical text — its own
+            for an IP or a CIDR, the ones its name resolved to on the host.
+        port: The one port it opens on them, TCP and UDP; ``None`` opens
+            every port.
+    """
+
+    entry: str
+    addresses: tuple[str, ...]
+    port: int | None = None
+
+
+def pinned_allows(
+    entries: Iterable[PolicyEntry], resolution: Mapping[str, Sequence[str]]
+) -> list[PinnedAllow]:
+    """What the pinned-allow sets hold for the project tier's *entries*.
+
+    A project allow is pinned in two cases.  One that carries a port is held
+    to that port, on its own address or on every address *resolution* gives
+    for its name.  One without a port is pinned to its private addresses
+    only: the pinned allow sits above the private-range reject, so it is what
+    opens a LAN host; the public addresses stay with the ordinary allow sets.
+
+    A pinned allow never follows DNS: *resolution* is what the host answered
+    when the policy was last written.  ``+localhost:PORT`` grants and ``-``
+    entries are not project allows, and a name absent from *resolution* —
+    a ``*.`` entry, or one that answered nothing — pins nothing.
+    """
+    pins: list[PinnedAllow] = []
+    for entry in entries:
+        if entry.action != "+" or entry.target == LOCALHOST:
+            continue
+        named = [entry.target] if is_ip(entry.target) else resolution.get(entry.target, ())
+        addresses = [
+            address
+            for address in filter(None, map(_canonical_ip, named))
+            if entry.port is not None or _private(address)
+        ]
+        if addresses:
+            pins.append(PinnedAllow(render_target(entry), tuple(_dedup(addresses)), entry.port))
+    return pins
 
 
 # ── Rotation risk: names a DNS tier pins to launch-time addresses ──
@@ -840,6 +1031,56 @@ class SecurityTier:
         return None if narrowest is None else _nft_spelling(narrowest)
 
 
+# ── Tier authority: the private ranges ──────────────────
+
+
+class PrivateRangeRefusal(RuntimeError):
+    """A live allow the private-range reject would void: the address would join a set below it.
+
+    A live allow feeds the allow sets, and the private-range reject sits
+    above them.  An address in a private range would join its set and stay
+    refused, so the allow would pass for a grant and open nothing.  Two
+    things open such an address: a project allow, which the policy authoring
+    pins above the reject, and a break-glass override.  Raised before
+    anything changes.
+
+    Attributes:
+        target: The domain, IP or CIDR the caller asked to allow.
+        address: The private address or range the target is, or resolved to.
+    """
+
+    def __init__(self, target: str, *, address: str) -> None:
+        """Record what was refused and the private address behind it."""
+        self.target = target
+        self.address = address
+        super().__init__(f"{self.cause} — only a project allow or a break-glass override opens it")
+
+    @property
+    def cause(self) -> str:
+        """One clause saying why a live allow opens nothing for the target."""
+        if _canonical_ip(self.target) == self.address:
+            return f"{self.target} is in a private network range"
+        return f"{self.target} resolves to {self.address}, in a private network range"
+
+
+def check_private_range(target: str, addresses: Iterable[str]) -> None:
+    """Refuse a live allow of *target* when any of *addresses* lies in a private range.
+
+    *addresses* are the target's own: itself for an IP or a CIDR, what it
+    resolved to for a name.  The test is the one that pins a project allow
+    (``pinned_allows``), so what a live allow refuses is what a project
+    allow opens.  One private address refuses the whole target, as the
+    security tier does: a grant of the public addresses alone would report
+    a host as allowed while part of it stays refused.
+
+    Raises:
+        PrivateRangeRefusal: Naming the first private address.
+    """
+    for address in filter(None, map(_canonical_ip, addresses)):
+        if _private(address):
+            raise PrivateRangeRefusal(target, address=address)
+
+
 STATE_DIR_MODE = 0o700
 """Permission mode for ``state_dir`` and its subdirectories.
 
@@ -1066,6 +1307,20 @@ class StateBundle:
         return self.state_dir / "override_resolved.ips"
 
     @property
+    def project_resolved(self) -> Path:
+        """Derived per-container cache of the t40 project names' addresses (the pinned-allow seed).
+
+        What the host answered for each name of the project tier when the
+        policy was last written — resolved statically on every DNS tier, as
+        the override names are, because a pinned allow is held to exact
+        addresses.  Keyed by name, one line each
+        ([`read_name_resolution`][terok_shield.state.read_name_resolution]):
+        an entry that carries a port pairs its own name's addresses with it.
+        A name that answers nothing at a refresh keeps the addresses it had.
+        """
+        return self.state_dir / "project_resolved.ips"
+
+    @property
     def override_expiry(self) -> Path:
         """Derived: the expiring t10 addresses and their deadlines, for the OCI hook to time.
 
@@ -1077,45 +1332,70 @@ class StateBundle:
         return self.state_dir / OVERRIDE_EXPIRY_FILE_NAME
 
     @property
-    def override_lock(self) -> Path:
-        """The lock file [`override_change`][terok_shield.state.StateBundle.override_change] holds.
+    def change_lock(self) -> Path:
+        """The lock file [`change`][terok_shield.state.StateBundle.change] holds.
 
         Empty; only its ``flock`` matters.  Created on first use.
         """
-        return self.state_dir / "override.lock"
+        return self.state_dir / "change.lock"
 
-    @contextlib.contextmanager
-    def override_change(self) -> Iterator[None]:
-        """Serialize live grants, revokes, denies, and table rebuilds across processes.
+    def change(self) -> contextlib.AbstractContextManager[None]:
+        """Hold the container's lock for one change to its posture or its policy.
 
-        A grant and a revoke each read the t10 tier, swap the running t10
-        set from it and record the change.  Interleaved, one would swap from
-        a tier the other just changed — a revoked address back into the
-        kernel, which the tier no longer records, or one grant's element out
-        of it.  So each holds this lock from its read of the tier through its
-        swap and record.  A rebuild holds the same lock from its policy
-        snapshot through publication, and a live deny through its kernel
-        update and overlay record, so neither can overwrite the other with
-        an older policy.  Names resolve before taking it, so a revoke never
-        waits on a resolver.  The lock is an exclusive ``flock``
-        on [`override_lock`][terok_shield.state.StateBundle.override_lock],
-        released when the block ends, however it ends.
+        A change reads the policy, moves the running ruleset to it and
+        records what it did.  Two changes interleaved would each act on a
+        policy the other just changed: a revoked address back in the kernel,
+        a rebuild that seeds a deny the operator lifted, an allow recorded in
+        an overlay that another verb then overwrote.  So every change holds
+        this lock from its first read of the policy through its last write.
+        That is a live allow, deny and lift, a grant and a revoke, a table
+        rebuild from the posture it reads, a reset, the timed window, and
+        each group of files an authoring writes.
+
+        The lock is held for kernel and file work only.  Names are resolved
+        and dnsmasq is restarted outside it, so a revoke or a deny never
+        waits on a resolver.  Quarantine takes no lock: it reads no policy,
+        and it must never wait.
+
+        The lock is an exclusive ``flock`` on
+        [`change_lock`][terok_shield.state.StateBundle.change_lock],
+        reentrant on one thread, and released when the outermost block ends,
+        however it ends.
 
         Raises:
             RuntimeError: When there is no state directory to hold the lock:
-                no bundle, so no t10 tier to change.
+                no bundle, so nothing to change.
         """
-        try:
-            fd = os.open(self.override_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        except FileNotFoundError as exc:
-            raise RuntimeError(
-                f"{self.state_dir} holds no state bundle, so there is no t10 override to change"
-            ) from exc
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)  # closing the descriptor drops the lock
+        return _exclusive(self.change_lock)
+
+    @property
+    def authoring_lock(self) -> Path:
+        """The lock file [`authoring`][terok_shield.state.StateBundle.authoring] holds.
+
+        Empty; only its ``flock`` matters.  Created on first use.
+        """
+        return self.state_dir / "authoring.lock"
+
+    def authoring(self) -> contextlib.AbstractContextManager[None]:
+        """Hold the container's authoring lock: one launch, restart refresh or reload at a time.
+
+        An authoring writes every tier from its caller's data, resolves the
+        names, and writes the files a start replays.  A reload then rebuilds
+        the running ruleset from them.  Two authorings interleaved could pair
+        the tiers of one caller with the addresses the other resolved, and
+        publish a policy that neither asked for.  So each holds this lock
+        from its first tier through its last step, the lookups included.
+
+        Only an authoring takes it.  The live verbs take
+        [`change`][terok_shield.state.StateBundle.change] alone, so none of
+        them waits on the resolver of an authoring.  An authoring takes
+        ``change`` inside this lock, for each group of files it writes and
+        for the rebuild of a reload, and never the other way round.
+
+        Raises:
+            RuntimeError: When there is no state directory to hold the lock.
+        """
+        return _exclusive(self.authoring_lock)
 
     @property
     def deny_resolved(self) -> Path:
@@ -1185,6 +1465,15 @@ class StateBundle:
         if not path.is_file() or path.read_text() != content:
             _replace_text(path, content)
 
+    def write_dnsmasq_conf(self, text: str) -> None:
+        """Replace the dnsmasq config atomically.
+
+        The next rewrite reads the listen address off this file, and the
+        container's start reads the file whole.  A write that fails part-way
+        leaves the config as it was, so neither reads a torn one.
+        """
+        _replace_text(self.dnsmasq_conf, text)
+
     def read_effective(self) -> EffectivePolicy:
         """Read and compose every tier into an [`EffectivePolicy`][terok_shield.state.EffectivePolicy]."""
         return EffectivePolicy(
@@ -1208,6 +1497,45 @@ class StateBundle:
         kept.append(entry)
         self.policy_live.parent.mkdir(parents=True, exist_ok=True)
         self.policy_live.write_text(render_policy(kept))
+
+    def live_denies_of(self, target: str, addresses: Iterable[str] = ()) -> list[PolicyEntry]:
+        """The operator's own runtime denies of *target*: its ``-`` entries in the overlay.
+
+        A runtime deny of a name leaves two kinds of entry: ``-name`` where
+        dnsmasq sinkholes it, and one ``-address`` for each address the name
+        had then.  So the entries for *target* and for each of *addresses*,
+        which are what the target resolves to now, all count.  A target is
+        compared the way the shield compares targets: a network by the
+        network it names, a name in any case.
+        """
+        return _denies_of(self.read_tier(self.policy_live), (target, *addresses))
+
+    def lift_live_denies(self, target: str, addresses: Iterable[str] = ()) -> list[PolicyEntry]:
+        """Drop the operator's own runtime denies of *target* from the bundle; return the entries dropped.
+
+        The entries are the ones
+        [`live_denies_of`][terok_shield.state.StateBundle.live_denies_of]
+        finds.  The line of a dropped name leaves
+        [`live_deny_resolved`][terok_shield.state.StateBundle.live_deny_resolved]
+        too, or the deny set would still be seeded from it.  The cache is
+        written before the overlay, so it never post-dates the policy: a
+        cache newer than its policy counts as fresh, and the lines that stay
+        are as old as they were.  A cache in the flat form keeps no names, so
+        it stays as it is and denies until the next refresh writes it again.
+        Every ``+`` entry stays and none is added: a lift grants nothing.
+        When no entry matches, no file is written.
+        """
+        entries = self.read_tier(self.policy_live)
+        dropped = _denies_of(entries, (target, *addresses))
+        if not dropped:
+            return []
+        lifted = {entry.target for entry in dropped}
+        cached = read_name_resolution(self.live_deny_resolved) or {}
+        still_denied = {name: ips for name, ips in cached.items() if name not in lifted}
+        if len(still_denied) < len(cached):
+            write_name_resolution(self.live_deny_resolved, still_denied)
+        _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
+        return dropped
 
     def upsert_override(self, target: str, expires: str, *, reason: str) -> None:
         """Record ``+target %expires=… %reason=…`` in the t10 tier, replacing any earlier entry for *target*.
@@ -1429,6 +1757,36 @@ class StateBundle:
         denied = set(eff.deny_ips())
         seed = [ip for ip in _read_cached_ips(self.resolved_cache) if ip not in denied]
         return _dedup(seed + eff.effective_ips())
+
+    def read_pinned_allows(self) -> list[PinnedAllow]:
+        """The pinned-allow set seed: each project allow held to exact addresses, with those addresses.
+
+        The project tier's entries that no deny names
+        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]),
+        with the addresses the
+        [`project_resolved`][terok_shield.state.StateBundle.project_resolved]
+        cache holds for their names ([`pinned_allows`][terok_shield.state.pinned_allows]).
+        A deny wins twice.  By name, here: a denied target pins nothing.  By
+        address, in the ruleset: the deny set sits above the pinned allow, so
+        an address another deny holds stays refused, and no address is
+        subtracted here.  Every rebuild re-seeds the sets from here — they
+        hold no learned state.
+        """
+        entries = self.read_effective().pinned_entries()
+        return pinned_allows(entries, read_name_resolution(self.project_resolved) or {})
+
+    def pins_of(self, target: str) -> list[PinnedAllow]:
+        """What the project tier's allows of *target* pin when no deny names it.
+
+        A deny of *target* takes no other pin out of the pinned allow, and
+        its lift puts no other one back
+        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]).
+        So these say whether a change of that deny moves the running pinned
+        sets.  The target is compared as targets are: a name in any case, a
+        network by the network it names.
+        """
+        entries = [e for e in self.read_effective().project_allow if _same_target(e.target, target)]
+        return pinned_allows(entries, read_name_resolution(self.project_resolved) or {})
 
     def read_override_ips(self, now: float | None = None) -> list[str]:
         """The tier-10 override set seed's addresses at *now* — see [`read_override_seeds`][terok_shield.state.StateBundle.read_override_seeds]."""

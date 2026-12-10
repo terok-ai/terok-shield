@@ -21,16 +21,24 @@ from terok_shield.policy import (
     localhost_ports,
     marker_value,
     parse_policy,
+    port_of,
     render_policy,
     render_target,
+    unenforced_port,
+    validate_project_allow,
     validate_target,
 )
 from tests.testfs import FORBIDDEN_TRAVERSAL
 from tests.testnet import (
     DEV_PYPI_DOMAIN,
     IPV6_NET1,
+    IPV6_ULA,
     IPV6_VERBOSE_CANONICAL,
+    LAN_HOST,
     LINK_LOCAL_DNS,
+    LOCALHOST_GRANT,
+    LOCALHOST_GRANT_PORT,
+    PINNED_PORT,
     RFC1918_CIDR_10,
     TEST_DOMAIN,
     TEST_DOMAIN2,
@@ -71,6 +79,35 @@ def test_ignores_blank_and_comment_lines() -> None:
 def test_accepts_valid_targets(target: str) -> None:
     """Domains, wildcards, IP literals, and CIDRs (v4 and v6) all parse."""
     assert parse_policy(f"+{target}") == [PolicyEntry("+", target)]
+
+
+@pytest.mark.parametrize(
+    ("line", "entry"),
+    [
+        pytest.param(f"-{TEST_DOMAIN.upper()}", PolicyEntry("-", TEST_DOMAIN), id="name"),
+        pytest.param(f"+*.{TEST_DOMAIN2.title()}", PolicyEntry("+", WILDCARD), id="wildcard"),
+        pytest.param(
+            f"+[{IPV6_ULA.upper()}]:{PINNED_PORT}",
+            PolicyEntry("+", IPV6_ULA, PINNED_PORT),
+            id="ipv6-port",
+        ),
+        pytest.param(
+            f"+{LOCALHOST_GRANT.upper()}",
+            PolicyEntry("+", LOCALHOST, LOCALHOST_GRANT_PORT),
+            id="localhost-grant",
+        ),
+    ],
+)
+def test_a_target_is_filed_in_lowercase(line: str, entry: PolicyEntry) -> None:
+    """DNS compares names without regard to case, so every spelling of a host is one target."""
+    assert parse_policy(line) == [entry]
+
+
+def test_a_marker_keeps_its_case() -> None:
+    """Only the target is folded: a marker carries the operator's own words."""
+    assert parse_policy(f"+{TEST_DOMAIN.upper()} %{REASON_MARKER}=Vendor-Outage") == [
+        PolicyEntry("+", TEST_DOMAIN, meta={REASON_MARKER: "Vendor-Outage"})
+    ]
 
 
 def test_parses_ipv4_port() -> None:
@@ -224,6 +261,121 @@ def test_validate_target_is_the_packages_public_rule() -> None:
     import terok_shield
 
     assert terok_shield.validate_target is validate_target
+
+
+# ── a port: where the shield holds an entry to it ─────────
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(TEST_DOMAIN, id="name"),
+        pytest.param(LAN_HOST, id="ipv4"),
+        pytest.param(f"[{IPV6_ULA}]", id="ipv6"),
+    ],
+)
+def test_a_port_is_enforced_on_one_host_of_a_tier_that_pins(target: str) -> None:
+    """One host and one port: the project allow holds that, a tier that does not pin cannot."""
+    (entry,) = parse_policy(f"+{target}:{PINNED_PORT}\n")
+    assert unenforced_port(entry, pins=True) is None
+    assert "a project allow only" in unenforced_port(entry, pins=False)
+
+
+@pytest.mark.parametrize(
+    ("target", "why"),
+    [
+        pytest.param(WILDCARD, "a wildcard names none", id="wildcard"),
+        pytest.param(TEST_NET1, "not on a subnet", id="subnet"),
+    ],
+)
+def test_a_port_is_never_enforced_on_what_names_no_single_host(target: str, why: str) -> None:
+    """A wildcard and a subnet name no one address a port could be paired with."""
+    (entry,) = parse_policy(f"+{target}:{PINNED_PORT}\n")
+    assert why in unenforced_port(entry, pins=True)
+    assert unenforced_port(entry, pins=False) is not None
+
+
+@pytest.mark.parametrize("pins", [True, False])
+def test_an_entry_without_a_port_and_a_localhost_grant_are_never_refused(pins: bool) -> None:
+    """Nothing to enforce without a port; and ``localhost:PORT`` is a preamble port in every tier."""
+    for line in (TEST_DOMAIN, WILDCARD, TEST_NET1, LOCALHOST_GRANT):
+        (entry,) = parse_policy(f"+{line}\n")
+        assert unenforced_port(entry, pins=pins) is None, line
+
+
+@pytest.mark.parametrize(
+    ("target", "port"),
+    [
+        pytest.param(f"{TEST_DOMAIN}:{PINNED_PORT}", PINNED_PORT, id="name-port"),
+        pytest.param(f"{LAN_HOST}:{PINNED_PORT}", PINNED_PORT, id="ipv4-port"),
+        pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", PINNED_PORT, id="ipv6-port"),
+        pytest.param(f" {LOCALHOST_GRANT}\n", LOCALHOST_GRANT_PORT, id="padded"),
+        pytest.param(TEST_DOMAIN, None, id="name"),
+        pytest.param(IPV6_ULA, None, id="bare-ipv6"),
+        pytest.param(TEST_NET1, None, id="cidr"),
+    ],
+)
+def test_port_of_splits_a_target_the_way_a_policy_line_does(target: str, port: int | None) -> None:
+    """The grammar's own split: a bare IPv6 literal carries no port, a bracketed one may."""
+    assert port_of(target) == port
+
+
+def test_port_of_refuses_a_port_out_of_range() -> None:
+    """A port that no line could carry is an error, not an absent port."""
+    with pytest.raises(ValueError, match="invalid port"):
+        port_of(f"{TEST_DOMAIN}:0")
+
+
+@pytest.mark.parametrize(
+    ("target", "host", "port"),
+    [
+        pytest.param(TEST_DOMAIN, TEST_DOMAIN, None, id="name"),
+        pytest.param(WILDCARD, WILDCARD, None, id="wildcard"),
+        pytest.param(TEST_NET1, TEST_NET1, None, id="subnet"),
+        pytest.param(IPV6_ULA, IPV6_ULA, None, id="bare-ipv6"),
+        pytest.param(f"{TEST_DOMAIN}:{PINNED_PORT}", TEST_DOMAIN, PINNED_PORT, id="name-port"),
+        pytest.param(f"{LAN_HOST}:{PINNED_PORT}", LAN_HOST, PINNED_PORT, id="ipv4-port"),
+        pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", IPV6_ULA, PINNED_PORT, id="ipv6-port"),
+        pytest.param(LOCALHOST_GRANT, LOCALHOST, LOCALHOST_GRANT_PORT, id="localhost-grant"),
+        pytest.param(
+            f"{TEST_DOMAIN.upper()}:{PINNED_PORT}", TEST_DOMAIN, PINNED_PORT, id="name-in-capitals"
+        ),
+        pytest.param(
+            LOCALHOST_GRANT.upper(), LOCALHOST, LOCALHOST_GRANT_PORT, id="localhost-in-capitals"
+        ),
+    ],
+)
+def test_validate_project_allow_returns_the_host_and_port_the_tier_holds(
+    target: str, host: str, port: int | None
+) -> None:
+    """A bare target, one host with its port, and the ``localhost:PORT`` grant — each as
+    the host the tier files and the port it holds that host to."""
+    assert validate_project_allow(target) == (host, port)
+
+
+@pytest.mark.parametrize(
+    ("bad", "why"),
+    [
+        pytest.param(f"{WILDCARD}:{PINNED_PORT}", "a wildcard names none", id="wildcard-port"),
+        pytest.param(f"{TEST_NET1}:{PINNED_PORT}", "not on a subnet", id="subnet-port"),
+        pytest.param(LOCALHOST, "needs an explicit port", id="bare-localhost"),
+        pytest.param(f"{TEST_DOMAIN}:0", "invalid port", id="port-out-of-range"),
+        pytest.param(f"+{TEST_DOMAIN}", "invalid target", id="action-prefix"),
+        pytest.param(f"{TEST_DOMAIN} %{REASON_MARKER}=x", "invalid target", id="marker"),
+        pytest.param("", "invalid target", id="empty"),
+    ],
+)
+def test_validate_project_allow_refuses_what_authoring_would(bad: str, why: str) -> None:
+    """A port the ruleset would not enforce is refused here, before a launch refuses it."""
+    with pytest.raises(ValueError, match=why):
+        validate_project_allow(bad)
+
+
+def test_validate_project_allow_is_the_packages_public_rule() -> None:
+    """Exported at the top level, beside ``validate_target``, for an orchestrator's allow list."""
+    import terok_shield
+
+    assert terok_shield.validate_project_allow is validate_project_allow
 
 
 # ── %expires ─────────────────────────────────────────────

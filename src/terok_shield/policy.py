@@ -17,6 +17,10 @@ markers carry optional metadata (``reason``, ``expires``, ``from``,
 ``first``/``last``, ``hits``); ``#`` starts a free-text comment that the
 parser ignores entirely.  Blank and comment-only lines are skipped.
 
+A target is filed in lowercase.  DNS compares names without regard to case,
+so every spelling of a name is one target: ``-API.Example.ORG`` refuses the
+host that ``+api.example.org`` allows.
+
 ``%expires`` is the one marker the shield enforces, on the t10 override tier:
 a date (``2026-06-09``) keeps the entry valid *through* that day, until the
 host's local midnight that ends it; a full ISO-8601 timestamp
@@ -196,6 +200,40 @@ def entry_deadline(entry: PolicyEntry) -> datetime | None:
         ) from exc
 
 
+def unenforced_port(entry: PolicyEntry, *, pins: bool) -> str | None:
+    """Why the shield cannot hold *entry* to its port — ``None`` when it can, or the entry has none.
+
+    A port is enforced in two places.  The reserved ``localhost`` target
+    carries one in every tier.  Any other target carries one only in a tier
+    that pins (*pins*) — the project allow — and only when it names a single
+    host: an IP literal or a plain name.  Everywhere else the port would be
+    dropped and the entry would act on the whole host, so a caller refuses
+    the entry with this reason.
+    """
+    if entry.port is None or entry.target == LOCALHOST:
+        return None
+    if not pins:
+        return "a port is enforced on a project allow only; this entry acts on a whole host"
+    if entry.target.startswith("*."):
+        return "a port is enforced on one host, and a wildcard names none"
+    if "/" in entry.target:
+        return "a port is enforced on one host, not on a subnet"
+    return None
+
+
+def port_of(target: str) -> int | None:
+    """The port a ``target[:port]`` text carries, or ``None`` when it carries none.
+
+    The split the policy grammar itself makes, for a caller that must refuse
+    a port before it parses anything else: a live ``allow`` or ``deny``
+    takes a bare target.
+
+    Raises:
+        ValueError: For an unterminated ``[`` or a port outside 1..65535.
+    """
+    return _host_and_port(target.strip())[1]
+
+
 def is_ip(target: str) -> bool:
     """True when *target* is an IP literal or CIDR (a domain or ``localhost`` is False)."""
     try:
@@ -221,7 +259,7 @@ def _parse_line(body: str) -> PolicyEntry:
     if not head or head[0] not in "+-":
         raise ValueError("entry must start with '+' (allow) or '-' (deny)")
     action: Action = head[0]  # type: ignore[assignment]
-    target, port = _split_port(head[1:])
+    target, port = _host_and_port(head[1:])
     if not target:
         raise ValueError("empty target")
     if target == LOCALHOST:
@@ -252,8 +290,14 @@ def _parse_markers(markers: list[str]) -> dict[str, str]:
     return meta
 
 
-def _split_port(spec: str) -> tuple[str, int | None]:
-    """Split an optional ``:port``, handling bracketed and bare IPv6 literals."""
+def _host_and_port(spec: str) -> tuple[str, int | None]:
+    """*spec* as the host a tier files, and the optional ``:port`` it carries.
+
+    A tier files a host in lowercase, and an IPv6 literal without its
+    brackets.  Every reader of target text goes through here, so two
+    spellings of one name never become two targets.
+    """
+    spec = spec.lower()
     if spec.startswith("["):  # [ipv6] or [ipv6]:port
         host, sep, rest = spec[1:].partition("]")
         if not sep:
@@ -300,6 +344,37 @@ def validate_target(target: str) -> None:
         raise ValueError(f"invalid target: {target!r}")
 
 
+def validate_project_allow(target: str) -> tuple[str, int | None]:
+    """Accept what a project allow may name, and return it as its host and its port.
+
+    [`validate_target`][terok_shield.policy.validate_target]'s grammar, plus
+    the two forms that carry a port in the project-allow tier: ``host:port``
+    for one host — a name or an IP literal, which the shield pins to that
+    port — and the reserved ``localhost:PORT`` host-service grant.  A port on
+    a wildcard or a subnet is refused, as authoring refuses it
+    ([`unenforced_port`][terok_shield.policy.unenforced_port]).  Public for
+    the reason ``validate_target`` is: an orchestrator that keeps the
+    operator's allow list checks it by the shield's own rule, before a launch
+    does, and reads an entry's port by the split the grammar makes.
+
+    Returns:
+        The host as the tier files it — in lowercase, an IPv6 literal without
+        its brackets — and the port the entry holds it to, ``None`` for the
+        whole host.
+
+    Raises:
+        ValueError: Saying which rule *target* breaks.
+    """
+    host, port = _host_and_port(target)
+    if host == LOCALHOST:
+        _validate_localhost("+", port)
+        return host, port
+    validate_target(host)
+    if (reason := unenforced_port(PolicyEntry("+", host, port), pins=True)) is not None:
+        raise ValueError(f"{target}: {reason}")
+    return host, port
+
+
 __all__ = [
     "EXPIRES_MARKER",
     "LOCALHOST",
@@ -314,7 +389,10 @@ __all__ = [
     "localhost_ports",
     "marker_value",
     "parse_policy",
+    "port_of",
     "render_policy",
     "render_target",
+    "unenforced_port",
+    "validate_project_allow",
     "validate_target",
 ]

@@ -19,7 +19,7 @@ from terok_shield.dns.dnsmasq import (
     nftset_entry,
     read_denied_domains,
     read_merged_domains,
-    read_override_domains,
+    read_resolve_only_domains,
     reload,
     rewrite_config,
 )
@@ -357,6 +357,22 @@ def test_rewrite_config_keeps_the_listen_address_and_the_query_log(tmp_path: Pat
     assert any(line.startswith(f"nftset=/{TEST_DOMAIN}/") for line in conf)
 
 
+def test_a_rewrite_that_cannot_replace_the_config_leaves_it_whole(tmp_path: Path) -> None:
+    """A full disk at the replace fails the rewrite and leaves the config and its directory as were."""
+    bundle = _launched(tmp_path)
+    bundle.dnsmasq_conf.write_text(f"listen-address={DNSMASQ_BIND_KRUN}\nlog-queries\n")
+    before = bundle.dnsmasq_conf.read_text()
+
+    with (
+        mock.patch("terok_shield.state.os.replace", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        rewrite_config(tmp_path, PASTA_DNS, [TEST_DOMAIN])
+
+    assert bundle.dnsmasq_conf.read_text() == before
+    assert not list(bundle.dnsmasq_conf.parent.glob("*.tmp"))
+
+
 def test_a_config_is_current_whatever_process_wrote_it(tmp_path: Path) -> None:
     """The generator's comment names its pid; two writes of one policy still match."""
     bundle = _launched(tmp_path)
@@ -372,11 +388,11 @@ def test_a_config_is_stale_once_a_punch_through_lapses(tmp_path: Path) -> None:
     """An override that ran out leaves the conf punching its name through: stale, so reload it."""
     _launched(tmp_path)
     rewrite_config(
-        tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2], override_domains=[TEST_DOMAIN2]
+        tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2], resolve_only_domains=[TEST_DOMAIN2]
     )
 
     assert config_is_current(
-        tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2], override_domains=[TEST_DOMAIN2]
+        tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2], resolve_only_domains=[TEST_DOMAIN2]
     )
     assert not config_is_current(tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2])
 
@@ -390,7 +406,7 @@ def test_reload_without_a_running_dnsmasq_still_rewrites_the_config(tmp_path: Pa
     bundle = _launched(tmp_path)
     bundle.dnsmasq_pid.unlink()
     rewrite_config(
-        tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2], override_domains=[TEST_DOMAIN2]
+        tmp_path, PASTA_DNS, [], deny_domains=[TEST_DOMAIN2], resolve_only_domains=[TEST_DOMAIN2]
     )
     runner = mock.MagicMock()
 
@@ -627,12 +643,12 @@ def test_read_denied_domains_composes_from_policy(tmp_path: Path) -> None:
     assert read_denied_domains(tmp_path) == [TEST_DOMAIN2]
 
 
-def test_read_override_domains_composes_from_policy(tmp_path: Path) -> None:
-    """read_override_domains() surfaces '+' t10 domains from the tiered bundle."""
+def test_read_resolve_only_domains_composes_from_policy(tmp_path: Path) -> None:
+    """read_resolve_only_domains() surfaces '+' t10 domains from the tiered bundle."""
     bundle = StateBundle(tmp_path)
     bundle.ensure_dirs()
     bundle.write_tier("override", f"+{TEST_DOMAIN}\n")
-    assert read_override_domains(tmp_path) == [TEST_DOMAIN]
+    assert read_resolve_only_domains(tmp_path) == [TEST_DOMAIN]
 
 
 def test_generate_config_override_punches_through_exact_deny(tmp_path: Path) -> None:
@@ -649,7 +665,7 @@ def test_generate_config_override_punches_through_exact_deny(tmp_path: Path) -> 
         tmp_path / "dnsmasq.pid",
         listen_address=DNSMASQ_BIND_DEFAULT,
         deny_domains=[TEST_DOMAIN],
-        override_domains=[TEST_DOMAIN],
+        resolve_only_domains=[TEST_DOMAIN],
     )
     assert f"local=/{TEST_DOMAIN}/" not in config
     assert f"nftset=/{TEST_DOMAIN}/" not in config
@@ -664,7 +680,7 @@ def test_generate_config_override_subdomain_gets_punch_through(tmp_path: Path) -
         tmp_path / "dnsmasq.pid",
         listen_address=DNSMASQ_BIND_DEFAULT,
         deny_domains=[TEST_DOMAIN],
-        override_domains=[sub],
+        resolve_only_domains=[sub],
     )
     assert f"local=/{TEST_DOMAIN}/" in config
     assert f"server=/{sub}/{PASTA_DNS}" in config

@@ -7,6 +7,7 @@ import fcntl
 import ipaddress
 import os
 import stat
+import threading
 from collections.abc import Iterator
 from datetime import date, timedelta
 from pathlib import Path
@@ -17,16 +18,20 @@ import pytest
 
 from terok_shield.config import DnsTier, ShieldState
 from terok_shield.nft.constants import PASTA_HOST_LOOPBACK_MAP
-from terok_shield.policy import PolicyEntry, expiry_deadline, parse_policy
+from terok_shield.policy import LOCALHOST, PolicyEntry, expiry_deadline, parse_policy
 from terok_shield.state import (
     BUNDLE_VERSION,
     STATE_DIR_MODE,
     OverrideSeed,
+    PinnedAllow,
+    PrivateRangeRefusal,
     RotationRisk,
     SecurityTier,
     SecurityTierRefusal,
     StateBundle,
+    check_private_range,
     override_entry,
+    pinned_allows,
     read_name_resolution,
     recorded_container_id,
     recorded_dns_tier,
@@ -37,6 +42,7 @@ from terok_shield.state import (
 
 from ..testfs import FAKE_STATE_DIR, READER_PID_FILENAME
 from ..testnet import (
+    ANY_IPV4,
     AWS_IMDS_V4,
     AWS_IMDS_V6,
     CONTAINER_HOSTNAME,
@@ -44,12 +50,19 @@ from ..testnet import (
     DOCKER_HOSTNAME,
     IPV6_CLOUDFLARE,
     IPV6_NET1,
+    IPV6_ULA,
     IPV6_VERBOSE,
     IPV6_VERBOSE_CANONICAL,
+    LAN_DOMAIN,
+    LAN_HOST,
     LOCALHOST_GRANT,
     LOCALHOST_GRANT_PORT,
     LOCALHOST_SUBDOMAIN,
+    PINNED_PORT,
+    PINNED_PORT2,
     RFC1918_CIDR_10,
+    RFC1918_CIDR_192,
+    RFC1918_HOST,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
     TEST_DOMAIN,
@@ -89,7 +102,11 @@ def test_bundle_version_is_positive_int() -> None:
         pytest.param("dns_tier", FAKE_STATE_DIR / "dns.tier", id="dns-tier"),
         pytest.param("container_id", FAKE_STATE_DIR / "container.id", id="container-id"),
         pytest.param("reader_pid", FAKE_STATE_DIR / READER_PID_FILENAME, id="reader-pid"),
-        pytest.param("override_lock", FAKE_STATE_DIR / "override.lock", id="override-lock"),
+        pytest.param("change_lock", FAKE_STATE_DIR / "change.lock", id="change-lock"),
+        pytest.param("authoring_lock", FAKE_STATE_DIR / "authoring.lock", id="authoring-lock"),
+        pytest.param(
+            "project_resolved", FAKE_STATE_DIR / "project_resolved.ips", id="project-resolved"
+        ),
     ],
 )
 def test_path_property(attr: str, expected: Path) -> None:
@@ -325,6 +342,219 @@ def test_override_domains_lists_only_domains(tmp_path: Path) -> None:
     assert bundle.read_effective().override_domains() == [TEST_DOMAIN]
 
 
+def test_port_allow_domains_lists_the_names_the_project_holds_to_a_port(tmp_path: Path) -> None:
+    """A project name with a port counts, unless a deny refuses that very name.
+
+    A whole-host allow is learned from DNS, an address needs no lookup, and
+    ``localhost:PORT`` is the host-service grant.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{VAULT_SUBDOMAIN}:{PINNED_PORT}\n"
+        f"+{TEST_DOMAIN}\n"
+        f"+{TEST_IP1}:{PINNED_PORT}\n"
+        f"+{LOCALHOST_GRANT}\n"
+        f"+{TEST_DOMAIN2}:{PINNED_PORT}\n"
+    )
+    bundle.tier_path("security_deny").write_text(f"-{VAULT_HOST}\n-{TEST_DOMAIN2}\n")
+    assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN]
+
+
+@pytest.mark.parametrize(
+    ("denied", "allowed"),
+    [
+        pytest.param(VAULT_HOST.upper(), VAULT_HOST, id="deny-in-capitals"),
+        pytest.param(VAULT_HOST, VAULT_HOST.upper(), id="allow-in-capitals"),
+    ],
+)
+def test_port_allow_domains_drops_a_denied_name_however_it_is_spelled(
+    tmp_path: Path, denied: str, allowed: str
+) -> None:
+    """DNS compares names without regard to case, and so does the deny of a port entry's name.
+
+    The name below the denied one is another name: it stays.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{allowed}:{PINNED_PORT}\n+{VAULT_SUBDOMAIN.upper()}:{PINNED_PORT}\n"
+    )
+    bundle.tier_path("security_deny").write_text(f"-{denied}\n")
+    assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN]
+
+
+@pytest.mark.parametrize(
+    ("denied", "allowed"),
+    [
+        pytest.param(VAULT_HOST.upper(), VAULT_HOST, id="deny-in-capitals"),
+        pytest.param(VAULT_HOST, VAULT_HOST.upper(), id="allow-in-capitals"),
+    ],
+)
+def test_a_deny_refuses_the_allow_of_its_name_however_either_is_spelled(
+    tmp_path: Path, denied: str, allowed: str
+) -> None:
+    """One name in two spellings is one target: the deny wins, and dnsmasq learns nothing for it."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("provider_allow").write_text(f"+{allowed}\n+{TEST_DOMAIN}\n")
+    bundle.tier_path("security_deny").write_text(f"-{denied}\n")
+    effective = bundle.read_effective()
+    assert effective.allow_domains() == [TEST_DOMAIN]
+    assert effective.deny_domains() == [VAULT_HOST]
+
+
+def test_a_runtime_allow_flips_a_deny_of_the_name_in_another_spelling(tmp_path: Path) -> None:
+    """The overlay holds one entry for a name, however the two verbs spelled it."""
+    bundle = StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    bundle.overlay_set("-", TEST_DOMAIN.upper())
+    bundle.overlay_set("+", TEST_DOMAIN)
+    assert bundle.read_tier(bundle.policy_live) == [PolicyEntry("+", TEST_DOMAIN)]
+
+
+# ── the lift of a runtime deny ───────────────────────────────────────────────
+
+
+def _overlay(tmp_path: Path, text: str) -> StateBundle:
+    """A bundle whose runtime overlay holds *text*."""
+    bundle = StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    bundle.policy_live.write_text(text)
+    return bundle
+
+
+@pytest.mark.parametrize(
+    ("overlay", "target", "addresses", "found"),
+    [
+        pytest.param(f"-{LAN_HOST}\n", LAN_HOST, [LAN_HOST], [LAN_HOST], id="address"),
+        pytest.param(f"-{LAN_HOST}/32\n", LAN_HOST, [], [f"{LAN_HOST}/32"], id="one-host-network"),
+        pytest.param(
+            f"-{LAN_DOMAIN}\n-{LAN_HOST}\n",
+            LAN_DOMAIN,
+            [LAN_HOST],
+            [LAN_DOMAIN, LAN_HOST],
+            id="name-and-its-address",
+        ),
+        pytest.param(f"-{LAN_HOST}\n", LAN_DOMAIN, [LAN_HOST], [LAN_HOST], id="name-by-address"),
+        pytest.param(f"-{LAN_DOMAIN}\n", LAN_DOMAIN.upper(), [], [LAN_DOMAIN], id="capitals"),
+        pytest.param(f"-*.{LAN_DOMAIN}\n", LAN_DOMAIN, [], [], id="wildcard-stays-apart"),
+        pytest.param(f"-{RFC1918_CIDR_192}\n", LAN_HOST, [LAN_HOST], [], id="range-around-it"),
+        pytest.param(f"-{RFC1918_HOST}\n", LAN_HOST, [LAN_HOST], [], id="another-address"),
+        pytest.param(f"+{LAN_HOST}\n", LAN_HOST, [LAN_HOST], [], id="an-allow-is-no-deny"),
+    ],
+)
+def test_live_denies_of_finds_the_denies_of_the_target_and_of_its_addresses(
+    tmp_path: Path, overlay: str, target: str, addresses: list[str], found: list[str]
+) -> None:
+    """A deny of a name is on record as the name, as its addresses, or as both."""
+    bundle = _overlay(tmp_path, overlay)
+    assert [entry.target for entry in bundle.live_denies_of(target, addresses)] == found
+
+
+def test_a_lift_drops_the_denies_of_the_target_and_grants_nothing(tmp_path: Path) -> None:
+    """Every other entry stays in its place, and no allow of the target is added."""
+    bundle = _overlay(tmp_path, f"+{TEST_DOMAIN}\n-{LAN_DOMAIN}\n-{RFC1918_HOST}\n-{LAN_HOST}\n")
+
+    dropped = bundle.lift_live_denies(LAN_DOMAIN, [LAN_HOST])
+
+    assert dropped == [PolicyEntry("-", LAN_DOMAIN), PolicyEntry("-", LAN_HOST)]
+    assert bundle.read_tier(bundle.policy_live) == [
+        PolicyEntry("+", TEST_DOMAIN),
+        PolicyEntry("-", RFC1918_HOST),
+    ]
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [pytest.param(LAN_DOMAIN, id="as-filed"), pytest.param(LAN_DOMAIN.upper(), id="caps")],
+)
+def test_a_lift_takes_the_line_of_the_name_out_of_the_deny_cache(
+    tmp_path: Path, spelled: str
+) -> None:
+    """The deny set is seeded from the cache, so a line left there would deny on.
+
+    A bundle that an earlier release wrote can hold the name in capitals,
+    in the overlay and in the cache.
+    """
+    bundle = _overlay(tmp_path, f"-{spelled}\n-{TEST_DOMAIN2}\n")
+    bundle.live_deny_resolved.write_text(f"{spelled} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP2}\n")
+    assert bundle.read_denied_ips() == {LAN_HOST, TEST_IP2}
+
+    bundle.lift_live_denies(LAN_DOMAIN)
+
+    assert bundle.live_deny_resolved.read_text() == f"{TEST_DOMAIN2} {TEST_IP2}\n"
+    assert bundle.read_denied_ips() == {TEST_IP2}
+
+
+def test_a_lift_of_an_address_keeps_the_cache_line_of_a_denied_name(tmp_path: Path) -> None:
+    """The name is still denied, and its line still says which addresses that holds."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n-{LAN_HOST}\n")
+    cache = f"{LAN_DOMAIN} {LAN_HOST}\n"
+    bundle.live_deny_resolved.write_text(cache)
+
+    assert bundle.lift_live_denies(LAN_HOST, [LAN_HOST]) == [PolicyEntry("-", LAN_HOST)]
+
+    assert bundle.live_deny_resolved.read_text() == cache
+    assert bundle.read_denied_ips() == {LAN_HOST}
+
+
+def test_a_lift_writes_the_cache_before_the_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache newer than its policy counts as fresh, and the lines that stay are not."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n-{TEST_DOMAIN2}\n")
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP2}\n")
+    written: list[Path] = []
+    replace = os.replace
+
+    def recording(source: str, destination: Path) -> None:
+        written.append(Path(destination))
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", recording)
+
+    bundle.lift_live_denies(LAN_DOMAIN)
+
+    assert written == [bundle.live_deny_resolved, bundle.policy_live]
+
+
+def test_a_lift_leaves_a_cache_in_the_flat_form_as_it_is(tmp_path: Path) -> None:
+    """A flat cache keeps no names: it denies until the next refresh writes it again."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n")
+    flat = f"{LAN_HOST}\n{TEST_IP2}\n"
+    bundle.live_deny_resolved.write_text(flat)
+
+    assert bundle.lift_live_denies(LAN_DOMAIN) == [PolicyEntry("-", LAN_DOMAIN)]
+
+    assert bundle.live_deny_resolved.read_text() == flat
+
+
+def test_a_lift_of_a_target_no_deny_holds_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing to take back, so neither the overlay nor the cache is written."""
+    bundle = _overlay(tmp_path, f"-{RFC1918_HOST}\n+{LAN_HOST}\n")
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    replace_text = mock.Mock()
+    monkeypatch.setattr("terok_shield.state._replace_text", replace_text)
+
+    assert bundle.lift_live_denies(LAN_HOST, [LAN_HOST]) == []
+
+    replace_text.assert_not_called()
+
+
+def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
+    """The shield seeds the addresses of both kinds itself: dnsmasq resolves them, learns nothing."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("override").write_text(f"+{TEST_DOMAIN}\n")
+    bundle.tier_path("project_allow").write_text(f"+{TEST_DOMAIN2}:{PINNED_PORT}\n")
+    effective = bundle.read_effective()
+    assert effective.resolve_only_domains() == [TEST_DOMAIN, TEST_DOMAIN2]
+    assert effective.dnsmasq_domains() == []
+
+
 # ── ballast sync contract ────────────────────────────────────────────────────
 
 
@@ -532,6 +762,199 @@ def test_ensure_dirs_creates_policy_dir_owner_only(tmp_path: Path) -> None:
     assert stat.S_IMODE(bundle.policy_dir.stat().st_mode) == STATE_DIR_MODE
 
 
+# ── the pinned allow: project allows held to exact addresses ──────────────
+
+
+def _project_entries(*lines: str) -> list[PolicyEntry]:
+    """The project tier as authoring writes it: one ``+`` entry per line."""
+    return parse_policy("".join(f"+{line}\n" for line in lines))
+
+
+def test_an_entry_with_a_port_is_no_whole_host_allow(tmp_path: Path) -> None:
+    """``host:port`` stays out of every view that feeds an address set or dnsmasq.
+
+    Those hold addresses, so the entry would open every port of its host.
+    The ``+localhost:PORT`` grant is a preamble port, as before.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{TEST_IP1}:{PINNED_PORT}\n+{TEST_DOMAIN}\n+{LOCALHOST_GRANT}\n"
+    )
+
+    eff = bundle.read_effective()
+
+    assert eff.allow_targets() == [TEST_DOMAIN]
+    assert eff.allow_domains() == [TEST_DOMAIN]
+    assert eff.dnsmasq_domains() == [TEST_DOMAIN]
+    assert eff.effective_ips() == []
+    assert eff.localhost_ports() == (LOCALHOST_GRANT_PORT,)
+
+
+def test_pinned_names_are_the_project_tiers_own_names(tmp_path: Path) -> None:
+    """Every name of the project tier is resolved on the host — and no name of another tier.
+
+    A name the operator did not write for this project must never open a
+    private address, so the provider tier and the runtime overlay stay out.
+    A wildcard names no address, and an IP needs no resolving.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_DOMAIN}:{PINNED_PORT2}\n+{TEST_DOMAIN}\n"
+        f"+*.{TEST_DOMAIN2}\n+{LAN_HOST}\n+{LOCALHOST_GRANT}\n"
+    )
+    bundle.tier_path("provider_allow").write_text(f"+{DEV_PYPI_DOMAIN}\n")
+    bundle.policy_live.write_text(f"+{TEST_DOMAIN2}\n")
+
+    assert bundle.read_effective().pinned_names() == [LAN_DOMAIN, TEST_DOMAIN]
+
+
+def test_a_private_address_is_pinned_whole_and_a_public_one_is_not() -> None:
+    """The pinned allow is what opens a LAN host; a public literal stays with the t40 set."""
+    pins = pinned_allows(_project_entries(LAN_HOST, IPV6_ULA, TEST_IP1, IPV6_CLOUDFLARE), {})
+    assert pins == [
+        PinnedAllow(LAN_HOST, (LAN_HOST,)),
+        PinnedAllow(IPV6_ULA, (IPV6_ULA,)),
+    ]
+
+
+def test_a_private_subnet_is_pinned_and_a_wider_range_is_not() -> None:
+    """A range is private only when all of it is: the rest of a wider one stays an ordinary allow."""
+    pins = pinned_allows(_project_entries(RFC1918_CIDR_192, RFC1918_CIDR_10, ANY_IPV4), {})
+    assert [pin.entry for pin in pins] == [RFC1918_CIDR_192, RFC1918_CIDR_10]
+
+
+def test_a_name_is_pinned_to_its_private_addresses_only() -> None:
+    """A name that answers with a LAN address opens it; its public addresses are not pinned."""
+    resolution = {LAN_DOMAIN: [LAN_HOST, TEST_IP1], TEST_DOMAIN: [TEST_IP2]}
+    pins = pinned_allows(_project_entries(LAN_DOMAIN, TEST_DOMAIN), resolution)
+    assert pins == [PinnedAllow(LAN_DOMAIN, (LAN_HOST,))]
+
+
+def test_an_entry_with_a_port_is_pinned_to_every_address_it_names() -> None:
+    """The port applies wherever the host is: private or public, name or literal, either family."""
+    resolution = {TEST_DOMAIN: [TEST_IP1, IPV6_VERBOSE, TEST_IP1]}
+    entries = _project_entries(
+        f"{TEST_DOMAIN}:{PINNED_PORT}", f"{LAN_HOST}:{PINNED_PORT2}", f"[{IPV6_ULA}]:{PINNED_PORT}"
+    )
+    assert pinned_allows(entries, resolution) == [
+        PinnedAllow(
+            f"{TEST_DOMAIN}:{PINNED_PORT}", (TEST_IP1, IPV6_VERBOSE_CANONICAL), PINNED_PORT
+        ),
+        PinnedAllow(f"{LAN_HOST}:{PINNED_PORT2}", (LAN_HOST,), PINNED_PORT2),
+        PinnedAllow(f"[{IPV6_ULA}]:{PINNED_PORT}", (IPV6_ULA,), PINNED_PORT),
+    ]
+
+
+def test_what_names_no_address_pins_nothing() -> None:
+    """A wildcard, a name that answered nothing, a deny and a localhost grant pin nothing.
+
+    The localhost grant is the host-service grant, not a project allow: it
+    pins nothing even where the resolution holds an answer for its name.
+    """
+    entries = [
+        *_project_entries(f"*.{TEST_DOMAIN}", f"{TEST_DOMAIN2}:{PINNED_PORT}", LOCALHOST_GRANT),
+        *parse_policy(f"-{LAN_HOST}\n"),
+    ]
+    assert pinned_allows(entries, {LAN_DOMAIN: [LAN_HOST], LOCALHOST: [LAN_HOST]}) == []
+
+
+def test_read_pinned_allows_seeds_from_the_project_tier_and_its_cache(tmp_path: Path) -> None:
+    """Only the project tier pins: the provider tier and the runtime overlay never do."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}\n")
+    bundle.tier_path("provider_allow").write_text(f"+{RFC1918_HOST}\n+{TEST_DOMAIN}\n")
+    bundle.policy_live.write_text(f"+{IPV6_ULA}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN} {RFC1918_HOST}\n")
+
+    assert bundle.read_pinned_allows() == [
+        PinnedAllow(f"{LAN_DOMAIN}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT),
+        PinnedAllow(LAN_HOST, (LAN_HOST,)),
+    ]
+
+
+@pytest.mark.parametrize("deny_tier", ["security_deny", "live"])
+def test_a_deny_takes_the_pin_of_every_entry_that_names_its_target(
+    tmp_path: Path, deny_tier: str
+) -> None:
+    """A deny wins by name: an entry of the denied target pins nothing, with a port or without.
+
+    The deny set would not do it alone.  It holds the addresses the deny
+    resolved to, and the pin holds the ones the project entry resolved to.
+    An entry of another target keeps its pin, also at the same address:
+    there the deny set refuses the address, above the pinned allow.  The
+    denied name is still resolved, so a lift of the deny finds its addresses.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}\n+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}:{PINNED_PORT2}\n"
+    )
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    denies = bundle.policy_live if deny_tier == "live" else bundle.tier_path(deny_tier)
+    denies.write_text(f"-{LAN_DOMAIN}\n")
+
+    assert bundle.read_pinned_allows() == [
+        PinnedAllow(f"{LAN_HOST}:{PINNED_PORT2}", (LAN_HOST,), PINNED_PORT2)
+    ]
+    assert bundle.read_effective().pinned_names() == [LAN_DOMAIN]
+
+
+def test_an_allow_that_flips_a_deny_gives_the_target_its_pin_back(tmp_path: Path) -> None:
+    """The overlay holds one entry for a target: its allow leaves no deny to win."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    bundle.overlay_set("-", LAN_DOMAIN)
+    assert bundle.read_pinned_allows() == []
+
+    bundle.overlay_set("+", LAN_DOMAIN)
+
+    assert bundle.read_pinned_allows() == [PinnedAllow(LAN_DOMAIN, (LAN_HOST,))]
+
+
+def test_the_pins_of_a_target_are_what_its_project_allows_hold_whatever_denies_it(
+    tmp_path: Path,
+) -> None:
+    """A deny of a target moves these pins and no others, so they say when the running sets follow.
+
+    The deny does not empty them: they are what the entries pin once it is
+    gone.  The target is compared as targets are, a name in any case and a
+    network by the network it names.  An entry that pins nothing has none: a
+    public name without a port, or a ``-`` line of the tier.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}\n+{TEST_DOMAIN}\n-{RFC1918_HOST}\n"
+    )
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN} {TEST_IP1}\n")
+    bundle.overlay_set("-", LAN_DOMAIN)
+    assert f"{LAN_DOMAIN}:{PINNED_PORT}" not in [pin.entry for pin in bundle.read_pinned_allows()]
+
+    assert bundle.pins_of(LAN_DOMAIN.upper()) == [
+        PinnedAllow(f"{LAN_DOMAIN}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT)
+    ]
+    assert bundle.pins_of(f"{LAN_HOST}/32") == [PinnedAllow(LAN_HOST, (LAN_HOST,))]
+    assert bundle.pins_of(TEST_DOMAIN) == []
+    assert bundle.pins_of(RFC1918_HOST) == []
+    assert bundle.pins_of(f"sub.{LAN_DOMAIN}") == []
+
+
+def test_read_pinned_allows_without_a_cache_pins_the_literals(tmp_path: Path) -> None:
+    """Before any resolution — or with a cache nobody wrote — a literal still pins itself."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(f"+{LAN_DOMAIN}\n+{LAN_HOST}:{PINNED_PORT}\n")
+
+    assert bundle.read_pinned_allows() == [
+        PinnedAllow(f"{LAN_HOST}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT)
+    ]
+
+
 # ── tier authority: the t20 security tier as a matcher ───────────────────
 
 
@@ -687,6 +1110,85 @@ def test_security_tier_skips_an_unparsable_cached_address() -> None:
 def test_security_tier_refusal_is_a_runtime_error() -> None:
     """Callers that treat runtime failures alike (both CLIs) report it without special-casing."""
     assert isinstance(SecurityTierRefusal(VAULT_HOST, entry=VAULT_HOST), RuntimeError)
+
+
+# ── the private ranges, for a live allow ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("target", "addresses", "private"),
+    [
+        pytest.param(LAN_HOST, [LAN_HOST], LAN_HOST, id="address"),
+        pytest.param(f"{LAN_HOST}/32", [f"{LAN_HOST}/32"], LAN_HOST, id="one-host-range"),
+        pytest.param(RFC1918_CIDR_192, [RFC1918_CIDR_192], RFC1918_CIDR_192, id="range"),
+        pytest.param(IPV6_ULA, [IPV6_ULA], IPV6_ULA, id="ipv6-ula"),
+        pytest.param(LAN_DOMAIN, [TEST_IP1, LAN_HOST], LAN_HOST, id="name-partly-private"),
+    ],
+)
+def test_check_private_range_refuses_a_target_with_a_private_address(
+    target: str, addresses: list[str], private: str
+) -> None:
+    """One private address refuses the whole target, named in its canonical spelling."""
+    with pytest.raises(PrivateRangeRefusal) as ctx:
+        check_private_range(target, addresses)
+
+    assert (ctx.value.target, ctx.value.address) == (target, private)
+
+
+@pytest.mark.parametrize(
+    ("target", "addresses"),
+    [
+        pytest.param(TEST_IP1, [TEST_IP1], id="public-address"),
+        pytest.param(IPV6_CLOUDFLARE, [IPV6_CLOUDFLARE], id="public-ipv6"),
+        pytest.param(ANY_IPV4, [ANY_IPV4], id="range-wider-than-private-space"),
+        pytest.param(TEST_DOMAIN, [TEST_IP1, TEST_IP2], id="name-all-public"),
+        pytest.param(TEST_DOMAIN, [], id="name-that-resolved-to-nothing"),
+        pytest.param(TEST_DOMAIN, ["garbage", TEST_IP1], id="unparsable-answer-skipped"),
+    ],
+)
+def test_check_private_range_passes_what_a_live_allow_can_open(
+    target: str, addresses: list[str]
+) -> None:
+    """Public addresses, and a range that is not wholly private, are ordinary allows."""
+    check_private_range(target, addresses)
+
+
+def test_check_private_range_refuses_what_a_project_allow_pins() -> None:
+    """The two tests agree: what the live verb refuses is what the project tier opens."""
+    targets = (LAN_HOST, RFC1918_CIDR_192, RFC1918_CIDR_10, IPV6_ULA, TEST_IP1, ANY_IPV4)
+    pinned = {pin.entry for pin in pinned_allows(_project_entries(*targets), {})}
+
+    refused = set()
+    for target in targets:
+        try:
+            check_private_range(target, [target])
+        except PrivateRangeRefusal:
+            refused.add(target)
+
+    assert refused == pinned == {LAN_HOST, RFC1918_CIDR_192, RFC1918_CIDR_10, IPV6_ULA}
+
+
+@pytest.mark.parametrize(
+    ("target", "cause"),
+    [
+        pytest.param(LAN_HOST, f"{LAN_HOST} is in a private network range", id="address"),
+        pytest.param(
+            f"{LAN_HOST}/32", f"{LAN_HOST}/32 is in a private network range", id="one-host-range"
+        ),
+        pytest.param(
+            LAN_DOMAIN,
+            f"{LAN_DOMAIN} resolves to {LAN_HOST}, in a private network range",
+            id="name",
+        ),
+    ],
+)
+def test_private_range_refusal_says_why_and_what_opens_the_target(target: str, cause: str) -> None:
+    """The cause names the private address behind a name; the message adds the two ways through."""
+    refusal = PrivateRangeRefusal(target, address=LAN_HOST)
+
+    assert refusal.cause == cause
+    assert str(refusal) == f"{cause} — only a project allow or a break-glass override opens it"
+    assert isinstance(refusal, RuntimeError)
 
 
 # ── provenance of the t20 seed ────────────────────────────────────────────
@@ -998,6 +1500,20 @@ def test_name_resolution_round_trips_and_leaves_out_unresolved_names(tmp_path: P
     assert read_name_resolution(cache) == {TEST_DOMAIN: [TEST_IP1, IPV6_CLOUDFLARE]}
 
 
+def test_a_name_resolution_cache_reads_its_names_in_lowercase(tmp_path: Path) -> None:
+    """A tier entry is filed in lowercase, and it finds the line of a cache that kept the capitals."""
+    cache = tmp_path / "names.ips"
+    cache.write_text(f"{TEST_DOMAIN.upper()} {TEST_IP1}\n")
+    assert read_name_resolution(cache) == {TEST_DOMAIN: [TEST_IP1]}
+
+
+def test_an_override_seeds_from_a_cache_that_kept_its_name_in_capitals(tmp_path: Path) -> None:
+    """A bundle an earlier release wrote spells a name as authored; its override stays open."""
+    bundle = _override_bundle(tmp_path, f"+{TEST_DOMAIN.upper()}\n")
+    bundle.override_resolved.write_text(f"{TEST_DOMAIN.upper()} {TEST_IP1}\n")
+    assert bundle.read_override_seeds() == [OverrideSeed(TEST_IP1, None)]
+
+
 def test_name_resolution_skips_blank_lines(tmp_path: Path) -> None:
     """A blank line between names is no name of its own."""
     cache = tmp_path / "names.ips"
@@ -1179,24 +1695,85 @@ def _lock_taken(lock: Path) -> bool:
     return False
 
 
-def test_override_change_holds_the_t10_lock_for_its_block_alone(tmp_path: Path) -> None:
+def test_a_change_holds_the_lock_for_its_block_alone(tmp_path: Path) -> None:
     """Exclusive while the block runs — against every other descriptor — and free once it ends."""
     bundle = _override_bundle(tmp_path, "")
 
-    with bundle.override_change():
-        assert _lock_taken(bundle.override_lock)
-    assert not _lock_taken(bundle.override_lock)
+    with bundle.change():
+        assert _lock_taken(bundle.change_lock)
+    assert not _lock_taken(bundle.change_lock)
 
-    with pytest.raises(LookupError), bundle.override_change():
+    with pytest.raises(LookupError), bundle.change():
         raise LookupError  # an exception ends the block too, and the lock with it
-    assert not _lock_taken(bundle.override_lock)
+    assert not _lock_taken(bundle.change_lock)
 
 
-def test_override_change_without_a_bundle_creates_none(tmp_path: Path) -> None:
-    """No state directory, no tier to change: refused in words, and nothing is created."""
+def test_a_change_inside_a_change_is_the_same_change(tmp_path: Path) -> None:
+    """A verb that is one change calls another: the inner block takes nothing and ends nothing.
+
+    The lock is known by its file, so a second bundle object of the same
+    directory is inside the same change.  It is free when the outermost
+    block ends, also when an inner block ended in an exception.
+    """
+    bundle = _override_bundle(tmp_path, "")
+
+    with bundle.change():
+        with pytest.raises(LookupError), StateBundle(tmp_path).change():
+            raise LookupError
+        assert _lock_taken(bundle.change_lock)
+        with StateBundle(tmp_path).change():
+            assert _lock_taken(bundle.change_lock)
+        assert _lock_taken(bundle.change_lock)
+    assert not _lock_taken(bundle.change_lock)
+
+
+def test_a_change_makes_another_thread_wait(tmp_path: Path) -> None:
+    """The lock is the holder's own thread's: any other thread waits for the block to end."""
+    bundle = _override_bundle(tmp_path, "")
+    entered = threading.Event()
+
+    def _change() -> None:
+        with bundle.change():
+            entered.set()
+
+    other = threading.Thread(target=_change)
+    with bundle.change():
+        other.start()
+        assert not entered.wait(timeout=0.2), "a second thread got into a change that still runs"
+    other.join(timeout=5)
+    assert entered.is_set()
+    assert not _lock_taken(bundle.change_lock)
+
+
+def test_an_authoring_leaves_the_change_lock_free(tmp_path: Path) -> None:
+    """Two locks: an authoring holds its own through its lookups, and a change gets in meanwhile."""
+    bundle = _override_bundle(tmp_path, "")
+
+    with bundle.authoring():
+        assert _lock_taken(bundle.authoring_lock)
+        with bundle.change():
+            assert _lock_taken(bundle.change_lock)
+        assert not _lock_taken(bundle.change_lock)
+        assert _lock_taken(bundle.authoring_lock)
+    assert not _lock_taken(bundle.authoring_lock)
+
+
+def test_a_change_leaves_the_authoring_lock_free(tmp_path: Path) -> None:
+    """A live verb never takes the authoring lock, so it never waits on an authoring's lookups."""
+    bundle = _override_bundle(tmp_path, "")
+    with bundle.authoring():
+        pass  # the lock file exists from here on
+
+    with bundle.change():
+        assert not _lock_taken(bundle.authoring_lock)
+
+
+@pytest.mark.parametrize("lock", ["change", "authoring"])
+def test_a_lock_without_a_bundle_creates_none(tmp_path: Path, lock: str) -> None:
+    """No state directory, nothing to change: refused in words, and nothing is created."""
     bundle = StateBundle(tmp_path / "never-launched")
 
-    with pytest.raises(RuntimeError, match="holds no state bundle"), bundle.override_change():
+    with pytest.raises(RuntimeError, match="holds no state bundle"), getattr(bundle, lock)():
         pytest.fail("the block must not run without the lock")
 
     assert not bundle.state_dir.exists()

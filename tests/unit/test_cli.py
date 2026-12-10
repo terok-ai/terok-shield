@@ -21,6 +21,7 @@ from terok_shield import (
     AllowResult,
     ExecError,
     OverrideRevocation,
+    PrivateRangeRefusal,
     SecurityTierRefusal,
     ShieldReading,
     ShieldState,
@@ -57,12 +58,15 @@ from ..testfs import (
     VOLUME_MOUNT_DATA,
     VOLUME_MOUNT_HOST,
 )
-from ..testnet import TEST_DOMAIN, TEST_IP1
+from ..testnet import LAN_HOST, TEST_DOMAIN, TEST_IP1
 from .helpers import write_jsonl
 
 _CONTAINER = "test"
 _CONTAINER_ID = "deadbeefcafe1234"
 _IMAGE = "alpine:latest"
+
+_CLEARANCE_STDERR_CAP = 512
+"""How many bytes of this CLI's stderr the clearance verdict helper forwards to a popup."""
 
 
 @dataclass
@@ -830,6 +834,26 @@ def test_allow_refused_by_the_security_tier_exits_1_naming_the_way_through(
     err = capsys.readouterr().err
     assert TEST_IP1 in err
     assert "break-glass only: use a shield.override" in err
+
+
+def test_allow_refused_for_a_private_address_exits_1_naming_both_ways_through(
+    cli_dispatch: CliDispatchHarness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A private-range refusal is an exit-1 error, in one line a clearance popup can show whole.
+
+    The verdict helper forwards 512 bytes of stderr, so the line has to say
+    why and what to do next within them.
+    """
+    cli_dispatch.shield.allow.side_effect = PrivateRangeRefusal(TEST_DOMAIN, address=LAN_HOST)
+    with pytest.raises(SystemExit) as ctx:
+        main(["allow", _CONTAINER, TEST_DOMAIN])
+    assert ctx.value.code == 1
+    err = capsys.readouterr().err
+    assert f"{TEST_DOMAIN} resolves to {LAN_HOST}, in a private network range" in err
+    assert "write it into shield.allow and reload the policy" in err
+    assert "shield.override (reason + expires)" in err
+    assert len(err.encode()) < _CLEARANCE_STDERR_CAP
 
 
 def test_allow_on_a_stopped_container_says_it_applies_at_the_next_start(

@@ -35,6 +35,7 @@ EXPECTED_ALL = [
     "HarvestReport",
     "HooksInstaller",
     "OverrideRevocation",
+    "PrivateRangeRefusal",
     "RotationRisk",
     "SecurityTierRefusal",
     "Shield",
@@ -48,6 +49,7 @@ EXPECTED_ALL = [
     "recorded_dns_tier",
     "recorded_rotation_risk",
     "user_hooks_dir_configured",
+    "validate_project_allow",
     "validate_target",
 ]
 

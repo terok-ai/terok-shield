@@ -22,16 +22,20 @@ Each line is a JSON object:
 |--------|---------|
 | `setup` | Firewall setup step (ruleset applied, IPs loaded, verification) |
 | `allowed` | Domain/IP added to allow set at runtime (`detail` says `at next start` when the container was stopped and the allow was recorded for its next start) |
-| `allow_refused` | Allow refused because the security tier denies the target (`dest` is the shared address when that was the cause; break-glass only) |
+| `allow_refused` | Allow refused: the security tier denies the target (`dest` is the shared address when that was the cause; break-glass only), or the target is in a private range (`dest` is the private address; a project allow or an override opens it) |
 | `denied` | Domain/IP removed from allow set at runtime |
+| `deny_lifted` | An allow of a target in a private range took back the operator's own runtime deny of it, and granted nothing (`dest` is the target; `detail` lists the `policy/live` entries dropped, plus `at next start` when the container was stopped). Written when the deny leaves `policy/live`, before the running ruleset and dnsmasq follow — when they cannot, the allow fails with an error and the event stands |
 | `shield_down` | Container switched to the DOWN posture |
 | `shield_up` | Container restored to deny-all mode |
+| `reload` | The caller's current policy applied to the container, in the posture it holds (`detail` carries `posture=`; `posture=offline` means the policy waits for the next start) |
+| `reload_failed` | A reload that failed (`detail` carries the error, which says what the reload had changed by then: nothing, the bundle alone, or the bundle and the ruleset) |
 | `bypass_armed` | Timed allow-all window opened (`detail` carries the duration) |
 | `bypass_disarmed` | Timed allow-all window closed before its timeout |
 | `override` | Break-glass granted on a running container (`dest` is the target; `detail` carries `expires=` and the `reason`) |
 | `override_revoked` | Break-glass revoked before its expiry, written once no running ruleset holds it (`dest` is the target; `detail` repeats the grant's `expires=` and `reason`, plus `at next start` when the container was stopped). Not written when nft could not drop the override from the running ruleset — the revoke then fails with an error |
 | `override_expired` | An authored t10 override had already run out, so it was not applied (`detail` carries `expires=`) |
 | `override_range` | A t10 override opens a whole CIDR above the security tier (`detail` is the range) |
+| `pinned` | A project allow is held to exact addresses: a LAN host, or the one port of a `host:port` entry (`dest` is the entry as written; `detail` lists the addresses it got). Written at launch, restart and reload, on `shield up` and on `shield down`; see [the pinned allow](../security.md#the-pinned-allow) |
 | `note` | Names the container's DNS tier pins to the addresses they resolved to, one line per kind — allowlisted, break-glass, denied — worded for the posture. Written at launch and restart, on `shield up` (every kind) and on a plain `shield down` (denied names only); see [Pinned names](modes.md#pinned-names-and-the-rotation-warning) |
 | `error` | Something failed |
 

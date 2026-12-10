@@ -124,7 +124,7 @@ never drops a name's addresses out of the deny.
 ### Chain evaluation order
 
 ```text
-preamble (lo, established, DNS, infra ports, +localhost grants) → t00 hard-deny (link-local + IMDS + the host's own loopback) → t10 override (each element kernel-timed to its expiry) → t20 security-deny (@t20_security_deny + RFC1918/RFC4193) → t30 provider allow → t40 project allow → bypass window (UP only) → terminal reject (log BLOCKED)
+preamble (lo, established, DNS, infra ports, +localhost grants) → t00 hard-deny (link-local + IMDS + the host's own loopback) → t10 override (each element kernel-timed to its expiry) → t20 security-deny (@t20_security_deny) → pinned allow (@pinned_allow + @pinned_port_allow) → t20 private ranges (RFC1918/RFC4193) → t30 provider allow → t40 project allow → bypass window (UP only) → terminal reject (log BLOCKED)
 ```
 
 The bypass window sits below every deny: while it is open, a connection the
@@ -135,7 +135,9 @@ be opened in any other posture.
 ### Break-glass overrides and their expiry
 
 A t10 override is the one way past the security tier: direct reach to a
-vault-relayed provider host, or a LAN service in a private range. Agents keep
+vault-relayed provider host. It also reaches a LAN service in a private range,
+which a project allow reaches too, through the
+[pinned allow](../security.md#the-pinned-allow). Agents keep
 reaching a vault-relayed provider through the vault for its keys; the override
 only adds the direct route. The hard-deny floor (link-local, cloud metadata)
 sits above t10 and is never overridden.

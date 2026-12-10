@@ -12,7 +12,13 @@ from unittest import mock
 
 import pytest
 
-from terok_shield import AllowResult, OverrideRevocation, SecurityTierRefusal, Shield
+from terok_shield import (
+    AllowResult,
+    OverrideRevocation,
+    PrivateRangeRefusal,
+    SecurityTierRefusal,
+    Shield,
+)
 from terok_shield.commands import COMMANDS, is_container_arg, needs_container, standalone_only
 from terok_shield.config import DnsTier, ShieldConfig, ShieldReading, ShieldState
 from terok_shield.nft.constants import PASTA_DNS, PASTA_HOST_LOOPBACK_MAP
@@ -44,6 +50,7 @@ from ..testnet import (
     AWS_IMDS_V4,
     CONTAINER_HOSTNAME,
     DOCKER_HOSTNAME,
+    LAN_HOST,
     TEST_DOMAIN,
     TEST_IP1,
     TEST_IP2,
@@ -194,6 +201,26 @@ class TestHandlers:
         assert "applies at its next start" in out
 
     @pytest.mark.parametrize(
+        ("live", "when"),
+        [
+            pytest.param(True, "for ctr.", id="running"),
+            pytest.param(False, "for ctr, from its next start.", id="stopped"),
+        ],
+    )
+    def test_handle_allow_says_that_a_lift_opened_nothing(
+        self, capsys: pytest.CaptureFixture[str], live: bool, when: str
+    ) -> None:
+        """A lift is a success that granted nothing: the verb says so, with what does open the target."""
+        shield = mock.MagicMock()
+        shield.allow.return_value = AllowResult(LAN_HOST, live=live, lifted=True)
+        _handle_allow(shield, "ctr", target=LAN_HOST)
+        out = capsys.readouterr().out
+        assert f"Lifted your runtime deny of {LAN_HOST} {when}" in out
+        assert "The allow itself opens nothing" in out
+        assert "a project allow (shield.allow) or a shield.override opens" in out
+        assert "is not running" not in out
+
+    @pytest.mark.parametrize(
         ("refusal", "named"),
         [
             pytest.param(
@@ -217,6 +244,19 @@ class TestHandlers:
         message = str(ctx.value)
         assert named in message
         assert "break-glass only: use a shield.override" in message
+        assert ctx.value.__cause__ is refusal
+
+    def test_handle_allow_turns_a_private_range_refusal_into_the_two_ways_through(self) -> None:
+        """The refusal fails the verb with its cause, the project allow and the override."""
+        shield = mock.MagicMock()
+        refusal = PrivateRangeRefusal(TEST_DOMAIN, address=LAN_HOST)
+        shield.allow.side_effect = refusal
+        with pytest.raises(RuntimeError) as ctx:
+            _handle_allow(shield, "ctr", target=TEST_DOMAIN)
+        message = str(ctx.value)
+        assert f"{TEST_DOMAIN} resolves to {LAN_HOST}, in a private network range" in message
+        assert "write it into shield.allow and reload the policy" in message
+        assert "or use a shield.override (reason + expires)" in message
         assert ctx.value.__cause__ is refusal
 
     def test_handle_logs_prints_json(self, capsys: pytest.CaptureFixture[str]) -> None:

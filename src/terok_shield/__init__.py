@@ -39,11 +39,13 @@ from .config import (
     ShieldState,
 )
 from .paths import HOOK_ENTRYPOINT_NAME
-from .policy import validate_target
+from .policy import port_of, validate_project_allow, validate_target
 from .state import (
+    PrivateRangeRefusal,
     RotationRisk,
     SecurityTierRefusal,
     StateBundle,
+    check_private_range,
     recorded_container_id,
     recorded_dns_tier,
     recorded_rotation_risk,
@@ -146,26 +148,32 @@ class EnvironmentCheck:
 
 @dataclass(frozen=True)
 class AllowResult:
-    """What [`Shield.allow`][terok_shield.Shield.allow] granted, and when it takes effect.
+    """What [`Shield.allow`][terok_shield.Shield.allow] did, and when it takes effect.
 
     A grant lands one of two ways, and a caller reporting it to an operator
     has to say which: a running container takes it live, a stopped one only
-    at its next start.
+    at its next start.  For a target in a private range the call grants
+    nothing, and says so: it only lifted the operator's own deny.
 
     Attributes:
         target: The domain or IP the caller asked to allow.
         ips: The addresses the running ruleset admits now.  Empty when the
             grant waits for the next start — or when every live attempt
             failed, which a caller should treat as nothing allowed.
-        live: True when the grant went to the container's running ruleset;
+        live: True when the change went to the container's running ruleset;
             False when podman said no process runs for the container — it is
-            stopped, or gone — so the grant sits in its runtime overlay and
+            stopped, or gone — so the change sits in its runtime overlay and
             applies at its next start.
+        lifted: True when the target is in a private range and the call
+            lifted the operator's own runtime deny of it, in place of a
+            grant.  ``ips`` is empty: the target is as reachable as it was
+            before that deny, through a project allow or an override.
     """
 
     target: str
     ips: tuple[str, ...] = ()
     live: bool = True
+    lifted: bool = False
 
 
 class Shield:
@@ -323,9 +331,20 @@ class Shield:
         The four tier arguments are the orchestrator-generated policy tiers,
         which shield writes into the bundle so callers pass data and never touch
         the layout: *security_deny* → t20 (vault hosts denied direct),
-        *provider_allow* → t30 (provider egress), *project_allow* → t40 (git
-        remote + custom, merged with the composed profiles), *override* → t10
-        (break-glass allow above the deny; a CIDR is accepted but logged as a warning).
+        *provider_allow* → t30 (provider egress and curated lists),
+        *project_allow* → t40 (the operator's own allows: git remote + custom,
+        merged with the composed profiles), *override* → t10 (break-glass
+        allow above the deny; a CIDR is accepted but logged as a warning).
+
+        Only t40 is pinned: an entry there that names a private address,
+        resolves to one, or carries a port is held to the exact addresses the
+        host resolves ([`pinned_allows`][terok_shield.state.pinned_allows]).
+        So a caller files under t40 only what the operator wrote for this
+        container, and every other allow under t30.
+
+        Raises:
+            ValueError: When an entry carries a port the ruleset would not
+                enforce: outside t40, or on a wildcard or a subnet.
         """
         if profiles is None:
             profiles = list(self.config.default_profiles)
@@ -371,6 +390,66 @@ class Shield:
         )
         self.audit.log_event(container, "refresh", detail=f"profiles={','.join(profiles)}")
 
+    def reload(
+        self,
+        container: str,
+        profiles: list[str] | None = None,
+        *,
+        security_deny: Sequence[str] = (),
+        provider_allow: Sequence[str] = (),
+        project_allow: Sequence[str] = (),
+        override: Sequence[str] = (),
+    ) -> ShieldState:
+        """Apply the caller's current policy to *container* now, in the posture it holds.
+
+        Same tier arguments as [`pre_start`][terok_shield.Shield.pre_start].
+        The bundle is authored as [`refresh`][terok_shield.Shield.refresh]
+        authors it, with every name resolved again, and a running container
+        takes it at once: its ruleset is rebuilt from the bundle in the
+        posture it holds once the names are resolved, and its allow sets hold
+        the seeds of the new policy until the workload's next lookups.  A
+        quarantine that lands meanwhile stays.  So a reload gives a running
+        container the policy its next restart would give it — a live
+        break-glass override ends, the runtime overlay stays.  A stopped
+        container gets the bundle alone.
+
+        A reload that fails lands in the audit trail as ``reload_failed``,
+        with its error as the detail: the error says what the reload had
+        changed by then.
+
+        Returns:
+            The posture the container holds, which a reload never changes:
+            ``OFFLINE`` says the policy waits for the next start.
+
+        Raises:
+            RuntimeError: When the running ruleset cannot be read or is not
+                one the shield recognises — the message says whether the
+                bundle was written by then.  Also when the rebuild fails,
+                and, once the ruleset is rebuilt, when the container's
+                dnsmasq did not take the new config: none runs, or it does
+                not restart.  A reload undoes nothing, so both messages
+                say that the bundle holds the new policy and that a
+                restart of the container applies it.
+            ValueError: When an entry carries a port the ruleset would not
+                enforce.
+        """
+        if profiles is None:
+            profiles = list(self.config.default_profiles)
+        try:
+            posture = self._mode.reload(
+                container,
+                profiles,
+                security_deny=security_deny,
+                provider_allow=provider_allow,
+                project_allow=project_allow,
+                override=override,
+            )
+        except Exception as exc:
+            self.audit.log_event(container, "reload_failed", detail=str(exc))
+            raise
+        self.audit.log_event(container, "reload", detail=f"posture={posture.value}")
+        return posture
+
     def allow(self, container: str, target: str) -> AllowResult:
         """Allow a domain or IP for *container*: live when it runs, from its next start when not.
 
@@ -380,7 +459,17 @@ class Shield:
         [`SecurityTierRefusal`][terok_shield.state.SecurityTierRefusal] and
         nothing is granted, not even the addresses that were not shared: a
         security-tier host is reachable through a break-glass override only.
-        The refusal lands in the audit trail as ``allow_refused``.
+        A target that is an address in a private range, or resolves to one,
+        raises [`PrivateRangeRefusal`][terok_shield.state.PrivateRangeRefusal]
+        the same way: the private-range reject sits above the allow sets, so
+        the allow would open nothing.  Either refusal lands in the audit trail
+        as ``allow_refused``.
+
+        One thing an allow still does for a private target: it lifts the
+        operator's own runtime deny of it, which is theirs to take back.  The
+        result then says ``lifted`` and grants nothing — the target is as
+        reachable as it was before the deny.  With no such deny in the
+        overlay, the refusal stands.
 
         A running container takes the grant live, address by address — an nft
         failure is logged and skipped — and a domain also joins its dnsmasq
@@ -396,25 +485,38 @@ class Shield:
 
         Raises:
             SecurityTierRefusal: When the security tier refuses the target.
+            PrivateRangeRefusal: When the target is, or resolves to, an
+                address in a private range, and no runtime deny of the
+                operator's own holds it.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
+            ValueError: When the target carries a port: a live allow opens a
+                whole host, and only a project allow is held to a port.
             RuntimeError: When neither the ruleset nor podman says whether the
                 container runs — with nothing changed — or a stopped
                 container's bundle was never prepared by a launch.  Also, on
                 a running container with the addresses already added, when
-                its dnsmasq cannot reload to follow the name.
+                its dnsmasq cannot reload to follow the name, or nft cannot
+                put back the pinned allow that a deny of the name took; and
+                with a deny already lifted from the bundle, when the running
+                ruleset or dnsmasq cannot follow.
         """
         from .run import ExecError
 
+        _refuse_port(target, "allow")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
         try:
             self._mode.check_security_tier(target, ips)
+            check_private_range(target, ips)
         except SecurityTierRefusal as refusal:
-            self.audit.log_event(
-                container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
-            )
+            self._audit_refusal(container, target, refusal)
             raise
+        except PrivateRangeRefusal as refusal:
+            if (posture := self._mode.lift_deny(container, target, ips)) is None:
+                self._audit_refusal(container, target, refusal)
+                raise
+            return AllowResult(target=target, live=posture is not ShieldState.OFFLINE, lifted=True)
         if self._mode.confirmed_posture(container) is ShieldState.OFFLINE:
             self._mode.allow_offline(target)
             self.audit.log_event(container, "allowed", dest=target, detail="at next start")
@@ -432,6 +534,14 @@ class Shield:
         if is_domain and allowed:
             self._mode.allow_domain(container, target)
         return AllowResult(target=target, ips=tuple(allowed))
+
+    def _audit_refusal(
+        self, container: str, target: str, refusal: SecurityTierRefusal | PrivateRangeRefusal
+    ) -> None:
+        """Record an allow that tier authority refused, with the address behind it when there is one."""
+        self.audit.log_event(
+            container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
+        )
 
     def override(
         self, container: str, target: str, expires: date | str, *, reason: str
@@ -457,7 +567,7 @@ class Shield:
         grant will leave it, held in memory, so the tier never records a
         grant the kernel did not take.  A grant and a
         [`revoke_override`][terok_shield.Shield.revoke_override] never
-        interleave: each holds the container's t10 lock from its read of the
+        interleave: each holds the container's lock from its read of the
         tier through its swap, and a grant resolves its names before taking
         it, so a revoke never waits on a resolver.
 
@@ -526,9 +636,27 @@ class Shield:
         return self._mode.revoke_override(container, target)
 
     def deny(self, container: str, target: str) -> list[str]:
-        """Live-deny a domain or IP for a running container."""
+        """Live-deny a domain or IP for a running container.
+
+        A deny wins by name over a project allow of *target*.  The addresses
+        join the deny set, which sits above every allow.  On a tier that runs
+        dnsmasq the name is recorded too, and a project allow of it loses its
+        pinned allow, in the bundle, in the ruleset that a start replays and
+        in the running ruleset: the name stays closed when it moves to an
+        address the deny never saw.  On the other tiers the deny is on record
+        by address only.  A name that resolves to no address now is not
+        denied at all: nothing is recorded, and the list is empty.
+
+        Raises:
+            ValueError: When the target carries a port: a deny refuses a whole host.
+            RuntimeError: With the deny on record, when dnsmasq cannot reload
+                to sinkhole the name, or nft cannot take the name's pinned
+                allow out of the running ruleset.  The message says what
+                still holds.
+        """
         from .run import ExecError
 
+        _refuse_port(target, "deny")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
@@ -749,6 +877,24 @@ class Shield:
         return self.profiles.compose_profiles(names)
 
 
+def _refuse_port(target: str, verb: str) -> None:
+    """Refuse a live *verb* whose *target* carries a port, before anything changes.
+
+    The live verbs act on a whole host: their sets hold addresses, so a port
+    would be dropped and the grant — or the deny — would cover every port of
+    the host.  A port is held on a project allow only, which the policy
+    authoring pins.
+
+    Raises:
+        ValueError: Naming the target and where a port does hold.
+    """
+    if port_of(target) is not None:
+        raise ValueError(
+            f"{target} carries a port, and a live {verb} acts on a whole host: "
+            "a port is enforced on a project allow only"
+        )
+
+
 # The stable public contract.  Kept deliberately small: a symbol earns
 # its place here only when consumed cross-package from the top-level
 # ``terok_shield`` namespace.  Names still reachable via ``_LAZY_IMPORTS``
@@ -771,6 +917,7 @@ __all__ = [
     "HarvestReport",
     "HooksInstaller",
     "OverrideRevocation",
+    "PrivateRangeRefusal",
     "RotationRisk",
     "SecurityTierRefusal",
     "Shield",
@@ -784,5 +931,6 @@ __all__ = [
     "recorded_dns_tier",
     "recorded_rotation_risk",
     "user_hooks_dir_configured",
+    "validate_project_allow",
     "validate_target",
 ]

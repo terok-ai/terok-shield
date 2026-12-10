@@ -19,15 +19,16 @@ Orchestrates collaborators per lifecycle phase:
 """
 # WAYPOINT: Shield (__init__)
 
+import functools
 import ipaddress
 import logging
 import math
 import os
 import sys
 import time
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Concatenate
 from urllib.parse import unquote
 
 from terok_util import find_host_tool, require_setup
@@ -58,11 +59,13 @@ from ..nft.constants import (
     DNSMASQ_BIND_KRUN,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_SET_TIMEOUT_DNSMASQ,
     NFT_TABLE,
     NFT_TABLE_NAME,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
+    SET_BYPASS_WINDOW,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY_V6,
     TIER_PROJECT_ALLOW,
@@ -72,10 +75,12 @@ from ..nft.rules import (
     add_deny_elements_dual,
     add_elements_dual,
     add_override_elements_dual,
+    add_pinned_elements_dual,
     arm_bypass_window,
     delete_deny_elements_dual,
     disarm_bypass_window,
     flush_override_sets,
+    flush_pinned_sets,
     parse_set_elements,
     parse_window_expiry,
     restore_elements,
@@ -87,12 +92,15 @@ from ..policy import (
     EXPIRES_MARKER,
     LOCALHOST,
     REASON_MARKER,
+    Action,
     PolicyEntry,
     entry_deadline,
     expiry_deadline,
     ip_targets,
     localhost_ports,
     parse_policy,
+    render_target,
+    unenforced_port,
     validate_target,
 )
 from ..resources._oci_state import render_override_expiry
@@ -100,9 +108,11 @@ from ..run import ExecError, ShieldNeedsSetup
 from ..state import (
     EffectivePolicy,
     OverrideSeed,
+    PinnedAllow,
     SecurityTier,
     StateBundle,
     override_entry,
+    pinned_allows,
     read_name_resolution,
     write_name_resolution,
 )
@@ -129,14 +139,74 @@ OVERRIDE_NEEDS_RULESET = (
 )
 """Refusal for a live override on a container with no override set to add to."""
 
+_KEEP_QUARANTINE = f"flush set {NFT_TABLE} {SET_BYPASS_WINDOW}_v4\n"
+"""Opens a rebuild that must leave a quarantine in place.
+
+nft applies a transaction whole or not at all.  Every policy ruleset declares
+the window set and a quarantine declares no set, so on a quarantined table
+this line fails and the rebuild behind it is not applied.  On a policy table
+it empties a set the same transaction deletes with its table.
+"""
+
 _PODMAN_NO_SUCH_CONTAINER = 1
 """``podman container exists``'s exit status for a container podman has no record of."""
+
+_NO_DNSMASQ = (
+    "no dnsmasq runs for {container} (no PID file), so nothing serves the new config until "
+    "its next start"
+)
+"""What a running container on a dnsmasq tier is told when its dnsmasq is gone."""
+
+_RESTART_APPLIES = "the bundle holds the new policy, and a restart of the container applies it"
+"""What a reload leaves when a step fails after its authoring, and the way out."""
+
+_BUNDLE_ALONE_CHANGED = f"the ruleset stays as it is; {_RESTART_APPLIES}"
+"""What a reload had changed when it read a posture after its authoring."""
 
 if TYPE_CHECKING:
     from ..audit import AuditLogger
     from ..dns.resolver import DnsResolver
     from ..profiles import ProfileLoader
     from ..run import CommandRunner
+
+
+def _one_change[M: HookMode, **P, R](
+    verb: Callable[Concatenate[M, P], R],
+) -> Callable[Concatenate[M, P], R]:
+    """Make *verb* one change to its container: it holds the bundle's lock from start to end.
+
+    For a verb that only reads the policy, talks to the kernel and writes
+    files.  A verb with a slow step — a lookup, a dnsmasq restart — takes
+    [`change`][terok_shield.state.StateBundle.change] itself, around the
+    rest, so that the lock never waits on that step.
+    """
+
+    @functools.wraps(verb)
+    def exclusive(self: M, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Run the verb holding the lock of its container."""
+        with StateBundle(self._config.state_dir.resolve()).change():
+            return verb(self, *args, **kwargs)
+
+    return exclusive
+
+
+def _one_authoring[M: HookMode, **P, R](
+    verb: Callable[Concatenate[M, P], R],
+) -> Callable[Concatenate[M, P], R]:
+    """Make *verb* one authoring of its container's bundle: no other authoring runs beside it.
+
+    The verb holds [`authoring`][terok_shield.state.StateBundle.authoring]
+    from start to end, its lookups included.  The live verbs never take that
+    lock, so none of them waits here.
+    """
+
+    @functools.wraps(verb)
+    def alone(self: M, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Run the verb holding the authoring lock of its container."""
+        with StateBundle(self._config.state_dir.resolve()).authoring():
+            return verb(self, *args, **kwargs)
+
+    return alone
 
 
 class HookMode:
@@ -249,6 +319,7 @@ class HookMode:
             tier,
             upstream_dns,
             (gw_v4, gw_v6),
+            _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
             provider_allow=provider_allow,
             project_allow=project_allow,
@@ -306,6 +377,7 @@ class HookMode:
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
+        force: bool = False,
     ) -> None:
         """Recompute an existing container's policy bundle before a plain restart.
 
@@ -319,7 +391,14 @@ class HookMode:
         bundle persisted — DNS tier, upstream DNS, network mode, loopback
         ports — rather than re-detecting: the container's mounts and
         annotations were built for those, a fresh detection could disagree
-        with them, and a restart stays free of ``podman info``.
+        with them, and a restart stays free of ``podman info``.  The dnsmasq
+        listen address is such a fact, and the dnsmasq config is its record:
+        the caller's runtime does not move it, so a caller that holds
+        another config never points a krun guest at an address it cannot
+        reach.  *force* resolves every name again, even into a cache that is
+        still fresh.
+        The refresh is one authoring: no launch, refresh or reload of the
+        same bundle runs beside it (``_author_policy``).
 
         Raises:
             RuntimeError: When the bundle carries no persisted DNS tier /
@@ -344,11 +423,194 @@ class HookMode:
             tier,
             upstream_dns,
             self._gateways,
+            dnsmasq.listen_address(sd) or _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
+            force=force,
         )
+
+    @_one_authoring
+    def reload(
+        self,
+        container: str,
+        profiles: list[str],
+        *,
+        security_deny: Sequence[str] = (),
+        provider_allow: Sequence[str] = (),
+        project_allow: Sequence[str] = (),
+        override: Sequence[str] = (),
+    ) -> ShieldState:
+        """Apply the caller's current policy to a container now, in the posture it holds.
+
+        A restart's policy without the restart.  The bundle is authored the
+        way [`refresh`][terok_shield.hooks.mode.HookMode.refresh] authors it,
+        every tier from the caller's current data, and every name is resolved
+        again: the caller asks for the policy as it stands now.  So a reload
+        ends what a restart ends — a live break-glass override, a live revoke
+        — and keeps the runtime overlay.
+
+        A running container then takes that bundle at once.  dnsmasq starts
+        on the new config, the table is rebuilt in the posture it holds, and
+        the allow sets return to the seeds of the new policy: an address
+        learned under an entry the policy no longer holds must not outlive
+        it, and the workload learns the others again at its next lookup.  A
+        timed window that was open keeps the time it had left.  Quarantine
+        reads no policy, so its ruleset stays as it is; a stopped container
+        gets the bundle alone, for its next start.
+
+        A dnsmasq that does not take the new config, because none runs or
+        because it does not restart, does not stop the rebuild.  The
+        ruleset follows the policy all the same, and the reload fails after
+        that: it never reports a policy as live that no resolver serves.
+        The same holds for the restart after the rebuild, which a config
+        that changed meanwhile calls for.
+        A reload undoes nothing.  When the rebuild or dnsmasq fails, the
+        bundle holds the new policy, and the message says that a restart
+        of the container applies it.
+
+        The names take seconds to resolve, and the posture can change in
+        that time.  So the posture to keep is read after them, under the
+        container's lock, which every posture verb takes
+        (``_rebuild_in_place``): the rebuild keeps a ``shield up`` or
+        ``down`` that landed meanwhile, and a window that was closed
+        meanwhile stays closed.  Quarantine takes no lock, and it holds
+        even when it lands after that reading: the rebuild fails as a whole
+        on a quarantined table (``_KEEP_QUARANTINE``), and the reload
+        returns ``QUARANTINE``.
+
+        A reload is one authoring from its first tier to its rebuild.  A
+        second reload of the container waits for it, so each publishes the
+        policy that its own caller gave.  The live verbs do not wait for
+        its lookups: they take the container's lock only, which a reload
+        holds for its file groups and its rebuild.
+
+        Returns:
+            The posture the container holds.  A reload never changes it.
+
+        Raises:
+            RuntimeError: When the running ruleset is not one the shield
+                recognises, or podman cannot say whether the container runs
+                — the message says whether the bundle was written by then —
+                when the rebuild fails, or, once the ruleset is rebuilt,
+                when dnsmasq did not take the new config.
+            ValueError: When an entry carries a port the ruleset would not
+                enforce, before any tier is written.
+        """
+        self._posture_to_keep(container)
+        self.refresh(
+            container,
+            profiles,
+            security_deny=security_deny,
+            provider_allow=provider_allow,
+            project_allow=project_allow,
+            override=override,
+            force=True,
+        )
+        posture = self._posture_to_keep(container, changed=_BUNDLE_ALONE_CHANGED)
+        if posture is ShieldState.OFFLINE:
+            return posture
+        sd = self._config.state_dir.resolve()
+        unserved: Exception | None = None
+        if _runs_dnsmasq(sd):
+            try:
+                if not self._reload_dnsmasq(container, sd):
+                    unserved = RuntimeError(_NO_DNSMASQ.format(container=container))
+            except (RuntimeError, ExecError, OSError) as exc:
+                unserved = exc
+        try:
+            posture = self._rebuild_in_place(container)
+        except RuntimeError as exc:
+            if unserved is None:
+                raise
+            raise RuntimeError(f"{exc}; and {unserved}") from exc
+        if posture not in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
+            late = self._sync_fault(container, sd)
+            unserved = unserved or late
+        if unserved is not None and posture is not ShieldState.OFFLINE:
+            raise RuntimeError(
+                f"{unserved}; the reload did the rest: {_RESTART_APPLIES}"
+            ) from unserved
+        return posture
+
+    def _sync_fault(self, container: str, sd: Path) -> Exception | None:
+        """What kept dnsmasq off a config that changed during a reload's rebuild, or ``None``.
+
+        The strict ``_sync_dns_plane``, with its error returned: the reload
+        reports it after its other work, and only when no earlier fault of
+        dnsmasq stands.
+        """
+        try:
+            self._sync_dns_plane(container, sd, strict=True)
+        except (RuntimeError, ExecError, OSError) as exc:
+            return exc
+        return None
+
+    @_one_change
+    def _rebuild_in_place(self, container: str) -> ShieldState:
+        """Rebuild the running ruleset from the bundle in the posture it holds: a reload's kernel step.
+
+        One change.  The posture and the timed window are read here, under
+        the lock that every posture verb takes, so the rebuild keeps what the
+        container holds now and not what it held when the reload began.  The
+        rebuild seeds the allow sets from the new policy and carries no
+        learned address across (*reloading*), and a window that is open keeps
+        the time it has left.  A stopped or quarantined container is left as
+        it is.
+
+        Only a quarantine can land between the reading and the rebuild,
+        because it takes no lock.  The rebuild then fails as a whole
+        (``_KEEP_QUARANTINE``), and so does every step after it.  That
+        quarantine is the posture the container holds.
+
+        Nothing slow runs here.  The names are resolved and dnsmasq is
+        restarted before, and the rebuild is told so (*reloading*).
+
+        Raises:
+            RuntimeError: When the ruleset is not one the shield recognises,
+                or a step fails on a table that is not quarantined.  The
+                message says that a restart applies the policy; it does not
+                say that the old ruleset stands, because a step can fail
+                after the new table is in place.
+        """
+        posture = self._posture_to_keep(container, changed=_BUNDLE_ALONE_CHANGED)
+        if posture in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
+            return posture
+        window = self.inspect(container).bypass_remaining if posture is ShieldState.UP else None
+        window_closes = time.monotonic() + window if window else None
+        try:
+            if posture is ShieldState.UP:
+                self.shield_up(container, reloading=True)
+            else:
+                self.shield_down(
+                    container, disengaged=posture is ShieldState.DISENGAGED, reloading=True
+                )
+            if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
+                self.arm_window(container, f"{left}s")
+        except (ExecError, RuntimeError) as exc:
+            if self.shield_state(container) is ShieldState.QUARANTINE:
+                return ShieldState.QUARANTINE
+            raise RuntimeError(
+                f"the rebuild of {container}'s ruleset failed ({exc}): {_RESTART_APPLIES}"
+            ) from exc
+        return posture
+
+    def _posture_to_keep(self, container: str, *, changed: str | None = None) -> ShieldState:
+        """The posture a reload rebuilds in; a ruleset the shield does not recognise is refused.
+
+        Such a ruleset cannot be rebuilt as what it was.  *changed* says what
+        the reload had changed when it read the posture, ``None`` for
+        nothing.  It ends the refusal, and the error of a podman that cannot
+        say whether the container runs.
+        """
+        posture = self.confirmed_posture(container, changed=changed)
+        if posture is ShieldState.ERROR:
+            raise RuntimeError(
+                f"{container} runs, but its ruleset is not one the shield recognises: "
+                f"{changed or 'nothing was changed'}"
+            )
+        return posture
 
     def resolve(self, *, force: bool = False) -> list[str]:
         """Re-resolve the authored policy into its static-resolution caches.
@@ -373,6 +635,7 @@ class HookMode:
             )
         return self._resolve_policy(sd, tier, force=force)
 
+    @_one_authoring
     def _author_policy(
         self,
         container: str,
@@ -381,11 +644,13 @@ class HookMode:
         tier: DnsTier,
         upstream_dns: str,
         gateways: tuple[str, str],
+        bind: str,
         *,
         security_deny: Sequence[str],
         provider_allow: Sequence[str],
         project_allow: Sequence[str],
         override: Sequence[str],
+        force: bool = False,
     ) -> None:
         """Write every tier, refresh the seed caches, regenerate the artifacts.
 
@@ -395,15 +660,44 @@ class HookMode:
         tier data, so a new tier or a new resolution step belongs here — where
         neither path can miss it.  That includes the rotation note: the names
         this tier pins to resolved addresses are logged and audited on both.
+
+        One authoring: no other runs beside it, so the tiers of one caller
+        are never paired with the addresses another resolved.  The tiers are
+        written as one change, and so are the artifacts: a live verb finds
+        all four tiers of one caller, never two of each.  The lookups run
+        between the two, outside the container's lock, so no live verb
+        waits on them.
         """
         entries = self._profiles.compose_profiles(profiles) + list(project_allow)
-        self._write_generated_tiers(container, sd, security_deny, provider_allow, override)
-        self._write_project_allow(sd, entries)
-        self._resolve_policy(sd, tier)
-        self._write_ruleset(sd, tier, upstream_dns, *gateways)
-        self._write_dns_artifacts(sd, tier, upstream_dns)
+        _refuse_unenforced_ports(
+            project=entries, others=(*security_deny, *provider_allow, *override)
+        )
+        bundle = StateBundle(sd)
+        with bundle.change():
+            self._write_generated_tiers(container, sd, security_deny, provider_allow, override)
+            self._write_project_allow(sd, entries)
+        self._resolve_policy(sd, tier, force=force)
+        with bundle.change():
+            self._write_ruleset(sd, tier, upstream_dns, *gateways)
+            self._write_dns_artifacts(sd, tier, upstream_dns, bind)
+        self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
         self._note_rotation_risk(container, sd, posture=None)
+
+    def _note_pinned_allows(self, container: str, sd: Path) -> None:
+        """Log and audit, as ``pinned``, each project allow the policy now holds to exact addresses.
+
+        A pinned allow opens what the ordinary allow sets never do — a
+        private address, a single port — and it opens whatever its name
+        last answered on the host.  So each one lands in the log and the
+        audit trail with the addresses it got, on every path that seeds the
+        pinned sets: launch and restart, and each ``shield up``/``down``.  A
+        name pointed at the LAN never opens it unnoticed.
+        """
+        for pin in StateBundle(sd).read_pinned_allows():
+            addresses = ", ".join(pin.addresses)
+            logger.info("project allow %s is pinned to %s", pin.entry, addresses)
+            self._audit.log_event(container, "pinned", dest=pin.entry, detail=addresses)
 
     def _note_rotation_risk(self, container: str, sd: Path, *, posture: ShieldState | None) -> None:
         """Log and audit, as ``note``, each name the DNS tier pins that matters in *posture*.
@@ -543,6 +837,7 @@ class HookMode:
         """
         allow_ips = self._resolve_allow(sd, tier, force=force)
         self._resolve_override(sd, force=force)
+        self._resolve_project(sd, force=force)
         self._resolve_security_deny(sd, force=force)
         return allow_ips
 
@@ -606,6 +901,33 @@ class HookMode:
             force=force,
             source_mtime=bundle.policy_mtime(),
             keep_unanswered=True,
+        )
+
+    def _resolve_project(self, sd: Path, *, force: bool) -> None:
+        """Statically resolve the t40 project names into the name-keyed project cache.
+
+        The pinned allow seeds from this cache
+        ([`read_pinned_allows`][terok_shield.state.StateBundle.read_pinned_allows]),
+        so the names are resolved on every DNS tier, the live one included:
+        dnsmasq adds an answer to the t40 set, below the private-range
+        reject, and knows no port.  The launch pays one lookup per name for
+        it — the project tier is the operator's own list, and the curated
+        tiers stay unresolved there.  A name that answers nothing keeps the
+        addresses it had — a lookup that times out at a restart must not
+        close a LAN host the project allows.
+        """
+        bundle = StateBundle(sd)
+        names = bundle.read_effective().pinned_names()
+        if not names:
+            bundle.project_resolved.unlink(missing_ok=True)
+            return
+        self._dns.resolve_names_and_cache(
+            names,
+            bundle.project_resolved,
+            force=force,
+            source_mtime=bundle.policy_mtime(),
+            keep_unanswered=True,
+            kind="project",
         )
 
     def _resolve_security_deny(self, sd: Path, *, force: bool) -> None:
@@ -694,6 +1016,7 @@ class HookMode:
         denied_ips = list(bundle.read_denied_ips())
         ruleset = ruleset_builder.build_up()
         ruleset += ruleset_builder.add_elements_dual(ips)
+        ruleset += _pinned_elements(bundle.read_pinned_allows())
         if permanent:
             ruleset += add_override_elements_dual(permanent)
         if denied_ips:
@@ -707,7 +1030,7 @@ class HookMode:
             )
         )
 
-    def _write_dns_artifacts(self, sd: Path, tier: DnsTier, upstream_dns: str) -> None:
+    def _write_dns_artifacts(self, sd: Path, tier: DnsTier, upstream_dns: str, bind: str) -> None:
         """Write the container's ``resolv.conf`` on every tier, and its
         ``dnsmasq.conf`` on the tiers that run dnsmasq.
 
@@ -719,9 +1042,11 @@ class HookMode:
         bind-mounted read-only over the container's ``/etc/resolv.conf`` — see
         ``WORKAROUND(pasta-dns-bind)`` in ``pre_start``.
 
-        - **dnsmasq tiers**: point ``resolv.conf`` at the per-container dnsmasq
-          bind address. dnsmasq forwards to *upstream_dns*; the live tier
-          also adds each resolved address to the allow sets.
+        - **dnsmasq tiers**: point ``resolv.conf`` at *bind*, the per-container
+          dnsmasq listen address: the caller's runtime chooses it at a launch,
+          and the container keeps it from then on. dnsmasq forwards to
+          *upstream_dns*; the live tier also adds each resolved address to
+          the allow sets.
         - **lookup / getent tiers**: no per-container dnsmasq runs, so point
           ``resolv.conf`` straight at *upstream_dns*, the forwarder the
           firewall allows. Name resolution then uses the forwarder. The nft
@@ -730,7 +1055,6 @@ class HookMode:
         """
         bundle = StateBundle(sd)
         if tier.runs_dnsmasq:
-            bind = _dnsmasq_bind(self._config.runtime)
             domains = dnsmasq.read_merged_domains(sd)
             conf = dnsmasq.generate_config(
                 upstream_dns,
@@ -739,16 +1063,16 @@ class HookMode:
                 listen_address=bind,
                 log_path=bundle.dnsmasq_log,
                 deny_domains=dnsmasq.read_denied_domains(sd),
-                override_domains=dnsmasq.read_override_domains(sd),
+                resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
                 populate=tier.live,
             )
-            bundle.dnsmasq_conf.write_text(conf)
-            bundle.resolv_conf.write_text(f"nameserver {bind}\noptions ndots:0\n")
+            bundle.write_dnsmasq_conf(conf)
+            _write_in_place(bundle.resolv_conf, f"nameserver {bind}\noptions ndots:0\n")
             return
         bundle.dnsmasq_conf.unlink(missing_ok=True)
         bundle.dnsmasq_pid.unlink(missing_ok=True)
         bundle.dnsmasq_log.unlink(missing_ok=True)
-        bundle.resolv_conf.write_text(f"nameserver {upstream_dns}\noptions ndots:0\n")
+        _write_in_place(bundle.resolv_conf, f"nameserver {upstream_dns}\noptions ndots:0\n")
 
     def _build_network_args(self, mode: str, gateway_v4: str) -> list[str]:
         """Build rootless network arguments (pasta, or slirp4netns at its recorded *gateway_v4*)."""
@@ -807,15 +1131,18 @@ class HookMode:
         survives reloads; the dnsmasq restart picks up the new ``nftset=``
         line so future IP rotations of *domain* are auto-populated.  The
         IP-level allow (nft set update) is handled separately by ``allow_ip()``.
+        A deny that is flipped gives a project allow of the name its pinned
+        allow back (``_set_name``).
 
-        No-op when the container runs no dnsmasq (the static IP-level allow
+        No-op on a tier that runs no dnsmasq (the static IP-level allow
         already happened via ``allow_ip()``).
+
+        Raises:
+            RuntimeError: With the overlay written, when dnsmasq does not
+                restart on it or none runs to take it, and, with dnsmasq
+                reloaded, when nft cannot swap the running pinned sets.
         """
-        sd = self._config.state_dir.resolve()
-        if not _runs_dnsmasq(sd):
-            return
-        StateBundle(sd).overlay_set("+", domain)
-        self._reload_dnsmasq(container, sd)
+        self._set_name(container, "+", domain)
 
     def deny_domain(self, container: str, domain: str) -> None:
         """Record ``-domain`` in the runtime overlay and reload dnsmasq.
@@ -823,21 +1150,71 @@ class HookMode:
         Counterpart of ``allow_domain()``: the dnsmasq restart picks up the
         ``local=`` sinkhole, so *domain* stops resolving (NXDOMAIN) and the
         deny fails fast in the DNS plane instead of timing out against the
-        filter.
+        filter.  A deny wins by name: a project allow of *domain* loses its
+        pinned allow, in the bundle, in the ruleset that a start replays and
+        in the running ruleset (``_set_name``).
 
-        No-op when the container runs no dnsmasq.
+        No-op on a tier that runs no dnsmasq.
+
+        Raises:
+            RuntimeError: With the overlay written, when dnsmasq does not
+                restart on it or none runs to take it, and, with dnsmasq
+                reloaded, when nft cannot swap the running pinned sets.
+        """
+        self._set_name(container, "-", domain)
+
+    def _set_name(self, container: str, action: Action, domain: str) -> None:
+        """Record ``{action}domain`` in the overlay, then bring the pinned allow and dnsmasq in line.
+
+        The overlay entry and the pinned allow are one change.  A deny of a
+        name that the project tier allows takes its pins out of the bundle,
+        and an allow that flips the deny puts them back
+        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]).
+        So, for a name with pins to move
+        ([`pins_of`][terok_shield.state.StateBundle.pins_of]), the ruleset
+        that a plain start replays is written again, and the running pinned
+        sets are seeded with the bundle's (``_repin``).  Both are done every
+        time, also when the overlay held the entry already: the bundle does
+        not say what the running sets hold, so the verb that is repeated
+        after a failed swap sends the swap again.  dnsmasq is restarted
+        after the lock is released.  It is restarted even when the swap
+        failed, so a deny always gets its sinkhole, and the failure of the
+        swap is raised last.  A running container whose dnsmasq is gone
+        fails the verb the same way: the entry is on record, and no resolver
+        serves it.  A stopped one runs none by nature, and its next start
+        reads the config.
         """
         sd = self._config.state_dir.resolve()
         if not _runs_dnsmasq(sd):
             return
-        StateBundle(sd).overlay_set("-", domain)
-        self._reload_dnsmasq(container, sd)
+        bundle = StateBundle(sd)
+        unswapped: RuntimeError | None = None
+        with bundle.change():
+            bundle.overlay_set(action, domain)
+            if bundle.pins_of(domain):
+                self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
+                try:
+                    self._repin(container, bundle, domain)
+                except RuntimeError as exc:
+                    unswapped = exc
+        try:
+            if not (self._reload_dnsmasq(container, sd) or self._is_stopped(container)):
+                raise RuntimeError(_NO_DNSMASQ.format(container=container))
+        except (RuntimeError, ExecError, OSError) as exc:
+            if unswapped is None:
+                raise
+            raise RuntimeError(f"{unswapped}; and dnsmasq could not reload: {exc}") from exc
+        if unswapped is not None:
+            raise unswapped
 
     def _reload_dnsmasq(self, container: str, state_dir: Path) -> bool:
         """Regenerate the dnsmasq config and restart dnsmasq to load it.
 
         The config is rewritten either way; with no dnsmasq running (PID file
-        absent) nothing is relaunched, and the result is ``False``.
+        absent) nothing is relaunched, and the result is ``False``.  That is
+        the normal state of a stopped container, whose next start reads the
+        config.  On a running one nothing serves the config, and the caller
+        must say so (``_NO_DNSMASQ``).
         Raises RuntimeError if dnsmasq is dead (stale PID) or fails to restart.
         """
         upstream = self._read_upstream_dns()
@@ -850,7 +1227,7 @@ class HookMode:
             upstream,
             domains,
             deny_domains=dnsmasq.read_denied_domains(state_dir),
-            override_domains=dnsmasq.read_override_domains(state_dir),
+            resolve_only_domains=dnsmasq.read_resolve_only_domains(state_dir),
             container=container,
             runner=self._runner,
         )
@@ -897,6 +1274,7 @@ class HookMode:
 
     # ── Live operations (IP) ────────────────────────────
 
+    @_one_change
     def allow_ip(self, container: str, ip: str) -> None:
         """Live-allow an IP for a running container via nsenter.
 
@@ -924,10 +1302,11 @@ class HookMode:
             if nft_cmd:
                 self._nft_apply_best_effort(container, nft_cmd)
 
-        # When the live set has a default timeout (30 m), permanent IPs must use
-        # 'timeout 0s' so they are never evicted by the set's per-element expiry clock.
+        # The live set has a default timeout (30 m), which an element without a
+        # timeout of its own takes: WORKAROUND(nft-no-never-timeout).
         tier = bundle.read_dns_tier()
-        element = f"{{ {ip} timeout 0s }}" if tier is not None and tier.live else f"{{ {ip} }}"
+        live = tier is not None and tier.live
+        element = f"{{ {ip} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}" if live else f"{{ {ip} }}"
 
         self._runner.nft_via_nsenter(
             container,
@@ -975,10 +1354,164 @@ class HookMode:
                 f"no shield bundle was prepared in {sd} — pre_start never completed there, "
                 "so no start would apply the allow"
             )
-        if (refusal := bundle.read_security_tier().refusal(target)) is not None:
-            raise refusal
-        bundle.overlay_set("+", target)
+        with bundle.change():
+            if (refusal := bundle.read_security_tier().refusal(target)) is not None:
+                raise refusal
+            bundle.overlay_set("+", target)
         self._rederive_start_artifacts(sd, tier, upstream_dns)
+
+    # ── Live operations (lift) ──────────────────────────
+
+    def lift_deny(self, container: str, target: str, ips: Sequence[str]) -> ShieldState | None:
+        """Lift the operator's own runtime deny of *target*, and grant nothing.
+
+        For a target that no live allow opens: one in a private range, which
+        only a project allow or an override reaches.  The operator's deny of
+        it is still theirs to take back, so an allow of such a target lifts
+        it.  The deny is the ``-`` entries of the runtime overlay for
+        *target* and for each of *ips*, the addresses it has now
+        ([`lift_live_denies`][terok_shield.state.StateBundle.lift_live_denies]).
+
+        The order is the order of a revoke.  The bundle lets go first, and
+        the lift is audited as ``deny_lifted`` at once: from then on no
+        rebuild seeds the deny.  The files that a plain start replays are
+        written again.  On a running container each address that no other
+        deny holds then leaves the deny set, and dnsmasq reloads without the
+        sinkhole of a name.  The deny seed is read before the lift and after
+        it, and only what left it is deleted: an address of the security
+        tier, or of another runtime deny, is in both readings and stays.
+
+        A project allow that the deny named gets its pinned allow back.  The
+        deny took it out of the bundle's pins by name
+        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]),
+        and the deny itself or a rebuild since then took it out of the
+        running sets.  So the running pinned sets are seeded with the
+        bundle's (``_repin``).
+
+        Returns:
+            The posture the container held, OFFLINE for a stopped one, whose
+            next start applies the lift.  ``None`` when the overlay holds no
+            deny of the target: nothing was changed, and podman was not asked.
+
+        Raises:
+            RuntimeError: When neither the ruleset nor podman says whether the
+                container runs, before anything changes.  Also, with the deny
+                already out of the bundle, when nft cannot delete an address
+                from the running deny set or swap the pinned sets, or dnsmasq
+                cannot reload to resolve the name again — each message saying
+                what still holds.
+        """
+        sd = self._config.state_dir.resolve()
+        bundle = StateBundle(sd)
+        with bundle.change():
+            if not bundle.live_denies_of(target, ips):
+                return None
+            posture = self.confirmed_posture(container)
+            live = posture is not ShieldState.OFFLINE
+            denied = bundle.read_denied_ips()
+            dropped = bundle.lift_live_denies(target, ips)
+            self._audit.log_event(
+                container,
+                "deny_lifted",
+                dest=target,
+                detail=", ".join(entry.target for entry in dropped)
+                + ("" if live else "; at next start"),
+            )
+            self._rewrite_replayed_artifacts(sd, dnsmasq_conf=not live)
+            if live:
+                self._delete_from_deny_set(
+                    container, target, sorted(denied - bundle.read_denied_ips())
+                )
+                if any(bundle.pins_of(entry.target) for entry in dropped):
+                    self._repin(container, bundle, target)
+        if live and not is_ip(target):
+            try:
+                self._sync_dns_plane(container, sd, strict=True)
+            except (RuntimeError, ExecError, OSError) as exc:
+                raise RuntimeError(
+                    f"the deny of {target} is lifted by address, but dnsmasq could not reload "
+                    f"to resolve the name again: {exc}"
+                ) from exc
+        return posture
+
+    def _delete_from_deny_set(self, container: str, target: str, addresses: Sequence[str]) -> None:
+        """Delete *addresses* from the running deny set, one command each — a lift's kernel step.
+
+        One command each, because nft fails a whole command for one element
+        that the set does not hold.  That failure is no error here: the
+        DISENGAGED posture leaves the deny set empty, and a ruleset without
+        the set refuses nothing by it.
+
+        Raises:
+            RuntimeError: When nft cannot.  The deny is already out of the
+                bundle, so the next ``shield up`` or ``down`` drops the
+                address; the running ruleset refuses it until then, and the
+                message says so.
+        """
+        for address in addresses:
+            for command in delete_deny_elements_dual([address]).splitlines():
+                try:
+                    self._runner.nft_via_nsenter(container, *command.split())
+                except (ExecError, OSError) as exc:
+                    if isinstance(exc, ExecError) and _nothing_to_delete(exc):
+                        continue
+                    raise RuntimeError(
+                        f"the deny of {target} is out of the bundle, so the next shield up or "
+                        f"down drops it, but nft could not remove {address} from {container}'s "
+                        f"running ruleset, which refuses it until then: {exc}"
+                    ) from exc
+
+    def _repin(self, container: str, bundle: StateBundle, target: str) -> None:
+        """Seed the running pinned sets with the bundle's, after a change of a deny of *target*.
+
+        For a deny with pins to move
+        ([`pins_of`][terok_shield.state.StateBundle.pins_of]).  The pinned
+        sets are flushed and seeded again in one nft transaction, so an
+        address that another entry still pins never leaves its set.  The
+        transaction does not depend on what the sets held, so a second one
+        repairs what a failed one left.  A container without pinned sets has
+        nothing to swap (``_has_no_pinned_sets``).
+
+        Raises:
+            RuntimeError: When nft cannot.  The bundle holds the change, so
+                the next ``shield up`` or ``down`` applies it.  The running
+                ruleset keeps the earlier pins until then, and the message
+                says so.
+        """
+        try:
+            self._runner.nft_via_nsenter(
+                container,
+                stdin=flush_pinned_sets() + _pinned_elements(bundle.read_pinned_allows()),
+            )
+        except (ExecError, OSError) as exc:
+            if self._has_no_pinned_sets(container, exc):
+                return
+            raise RuntimeError(
+                f"the pinned allow of {target} changed in the bundle, so the next shield up or "
+                f"down applies it, but nft could not swap the pinned sets of {container}'s "
+                f"running ruleset, which holds the earlier ones until then: {exc}"
+            ) from exc
+
+    def _has_no_pinned_sets(self, container: str, failure: ExecError | OSError) -> bool:
+        """Whether a swap of the pinned sets failed because *container* has none.
+
+        nft says so itself for a quarantine and for a table from before the
+        pinned allow.  A container that does not run has no ruleset at all:
+        nsenter fails there before nft runs, so podman's record decides
+        ([`confirmed_posture`][terok_shield.hooks.mode.HookMode.confirmed_posture]),
+        and the next start seeds the bundle's pins.  When podman cannot say,
+        the failure stands.
+        """
+        if isinstance(failure, ExecError) and _nothing_to_delete(failure):
+            return True
+        return self._is_stopped(container)
+
+    def _is_stopped(self, container: str) -> bool:
+        """Whether podman's record says that *container* runs no process; ``False`` when it cannot say."""
+        try:
+            return self.confirmed_posture(container) is ShieldState.OFFLINE
+        except (RuntimeError, OSError):
+            return False
 
     def _rederive_start_artifacts(self, sd: Path, tier: DnsTier, upstream_dns: str) -> None:
         """Rewrite what the OCI hook applies at the next start from the bundle as it stands.
@@ -990,18 +1523,21 @@ class HookMode:
         bundle — DNS tier, upstream DNS, the gateways, and the dnsmasq config's
         own listen address — so a caller holding a default config (the CLI)
         never moves a krun container's bind to ``127.0.0.1``.  ``resolv.conf``
-        names the same resolver as before and stays as it is.
+        names the same resolver as before and stays as it is.  The files are
+        written as one change, after the lookups.
         """
         self._resolve_policy(sd, tier)
-        self._write_ruleset(sd, tier, upstream_dns, *StateBundle(sd).read_gateways())
-        if StateBundle(sd).dnsmasq_conf.is_file():
-            dnsmasq.rewrite_config(
-                sd,
-                upstream_dns,
-                dnsmasq.read_merged_domains(sd),
-                deny_domains=dnsmasq.read_denied_domains(sd),
-                override_domains=dnsmasq.read_override_domains(sd),
-            )
+        bundle = StateBundle(sd)
+        with bundle.change():
+            self._write_ruleset(sd, tier, upstream_dns, *bundle.read_gateways())
+            if bundle.dnsmasq_conf.is_file():
+                dnsmasq.rewrite_config(
+                    sd,
+                    upstream_dns,
+                    dnsmasq.read_merged_domains(sd),
+                    deny_domains=dnsmasq.read_denied_domains(sd),
+                    resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
+                )
 
     def _rewrite_replayed_artifacts(self, sd: Path, *, dnsmasq_conf: bool) -> None:
         """Re-derive what the OCI hook replays at the next start, from the bundle alone.
@@ -1028,7 +1564,7 @@ class HookMode:
                 upstream_dns,
                 dnsmasq.read_merged_domains(sd),
                 deny_domains=dnsmasq.read_denied_domains(sd),
-                override_domains=dnsmasq.read_override_domains(sd),
+                resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
             )
 
     # ── Break-glass (t10) ───────────────────────────────
@@ -1056,8 +1592,8 @@ class HookMode:
 
         The tier follows the kernel, never the other way round.  The override
         names resolve first, held in memory (``_resolve_grant``).  The rest
-        holds the t10 lock
-        ([`override_change`][terok_shield.state.StateBundle.override_change]),
+        holds the container's lock
+        ([`change`][terok_shield.state.StateBundle.change]),
         so no revoke or other grant interleaves: the swap is computed from
         the tier as it stands then — whatever a revoke or a grant changed
         while the names resolved — with this grant in place of any earlier
@@ -1125,7 +1661,7 @@ class HookMode:
         bundle = StateBundle(sd)
         entry = override_entry(target, expires, reason=reason)
         answers = self._resolve_grant(bundle, entry)
-        with bundle.override_change():
+        with bundle.change():
             # The tier as it stands now, with the grant in it: a revoke that
             # landed while the names resolved stays revoked, a grant stays granted.
             recorded = bundle.read_effective()
@@ -1173,7 +1709,8 @@ class HookMode:
         """
         if not is_ip(target) and _runs_dnsmasq(sd):
             try:
-                self._reload_dnsmasq(container, sd)
+                if not self._reload_dnsmasq(container, sd):
+                    raise RuntimeError(_NO_DNSMASQ.format(container=container))
             except (RuntimeError, ExecError, OSError) as exc:
                 held = f"{unrecorded}; and " if unrecorded is not None else ""
                 raise RuntimeError(
@@ -1188,7 +1725,7 @@ class HookMode:
     ) -> dict[str, list[str]] | None:
         """Resolve the override names of the tier a grant of *entry* leaves — writing nothing.
 
-        Runs before the grant takes the t10 lock, so a revoke never waits on
+        Runs before the grant takes the container's lock, so a revoke never waits on
         a resolver.  Every name of the recorded tier with *entry* in it
         ([`with_override`][terok_shield.state.EffectivePolicy.with_override])
         resolves once, the target's own among them, so the addresses checked
@@ -1253,8 +1790,8 @@ class HookMode:
         flushed and re-seeded with the overrides still in force.  The target's elements go, and every other
         element stays, timed to its own deadline.  No DNS lookup takes part:
         a revoke must not wait on, or fail with, a resolver.  From the read of
-        the tier through the swap it holds the t10 lock
-        ([`override_change`][terok_shield.state.StateBundle.override_change]),
+        the tier through the swap it holds the container's lock
+        ([`change`][terok_shield.state.StateBundle.change]),
         so a grant whose names resolved meanwhile swaps from the tier as the
         revoke left it and never re-opens the target.  A grant resolves
         before it takes the lock, so the wait is never on a resolver.
@@ -1301,7 +1838,7 @@ class HookMode:
         bundle = StateBundle(sd)
         # From the read of the tier through the swap, no grant interleaves:
         # one that resolved its names meanwhile swaps from the tier as this leaves it.
-        with bundle.override_change():
+        with bundle.change():
             in_force = _overrides_in_force(container, bundle, target, time.time())
             shown = in_force[0].target
             posture = self.confirmed_posture(container)
@@ -1400,7 +1937,7 @@ class HookMode:
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
 
-        with bundle.override_change():
+        with bundle.change():
             # Best-effort nft delete (IP may not be in the set)
             try:
                 self._runner.nft_via_nsenter(
@@ -1413,11 +1950,7 @@ class HookMode:
                     f"{{ {ip} }}",
                 )
             except ExecError as e:
-                stderr = str(e).lower()
-                if not any(
-                    pat in stderr
-                    for pat in ("no such file", "element does not exist", "not in set")
-                ):
+                if not _nothing_to_delete(e):
                     logger.warning("nft delete element failed for %s: %s", ip, e)
 
             # Add to nft deny set (prevents dnsmasq from re-allowing)
@@ -1444,39 +1977,65 @@ class HookMode:
 
     # ── State transitions ───────────────────────────────
 
-    def shield_down(self, container: str, *, disengaged: bool = False) -> None:
+    def shield_down(
+        self, container: str, *, disengaged: bool = False, reloading: bool = False
+    ) -> None:
         """Switch a running container to the DOWN posture (DISENGAGED when *disengaged*).
 
         Plain DOWN accepts by default but keeps the deny set and both range
         floors; DISENGAGED enforces nothing, so its deny sets are left empty —
         the next ``shield up`` repopulates them from the composed policy.
-        Both postures re-seed the t10 override set: it tags break-glass
-        traffic ``ALLOWED`` ahead of the ``DOWN`` catch-all in DISENGAGED
-        too, so that traffic is never recorded as accepted only because the
+        Both postures re-seed the t10 override set and the pinned allow:
+        they tag that traffic ``ALLOWED`` ahead of the ``DOWN`` catch-all in
+        DISENGAGED too, so it is never recorded as accepted only because the
         shield is down.
 
         On a tier that pins names, caches older than an hour are re-resolved
         first (``_refresh_pinned_names``), so the deny set the down posture keeps enforcing holds the vault
         hosts' current addresses; and plain DOWN notes the denied names a
         rotation would carry past it.
+
+        The rebuild is one change.  The ruleset, its seeds and the posture
+        it replaces are all read under the container's lock, so no other
+        change lands between a reading and the publication.
+
+        With *reloading* the rebuild is a reload's, made under the reload's
+        lock.  Its names are resolved and its dnsmasq is restarted already,
+        so neither is done here, where the lock would wait on it.  It carries
+        no learned address across: an address learned under an entry that the
+        new policy dropped must not come back.  So the allow sets are seeded
+        from the bundle, with the table, where every other rebuild copies
+        them from the table it replaces.  And it replaces a policy ruleset
+        only: a quarantine that landed after the reload read the posture
+        stays, and the transaction fails (``_KEEP_QUARANTINE``).
         """
         sd = self._config.state_dir.resolve()
-        self._refresh_pinned_names(sd)
-        ruleset = self._container_ruleset(container)
-        rs = ruleset.build_down(disengaged=disengaged)
-        current = self.shield_state(container)
-        if current == ShieldState.OFFLINE:
-            stdin = rs
-        else:
-            stdin = f"delete table {NFT_TABLE}\n{rs}"
-        snapshot = [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
+        if not reloading:
+            self._refresh_pinned_names(sd)
         # Publish the accepting table and its mandatory deny entries together.
         # A later seed would leave a window in which a denied connection could
         # become established and survive the restored deny policy.
         bundle = StateBundle(sd)
-        with bundle.override_change():
+        with bundle.change():
+            ruleset = self._container_ruleset(container)
+            rs = ruleset.build_down(disengaged=disengaged)
+            current = self.shield_state(container)
+            if current == ShieldState.OFFLINE:
+                stdin = rs
+            else:
+                stdin = f"delete table {NFT_TABLE}\n{rs}"
+            if reloading:
+                stdin = _KEEP_QUARANTINE + stdin
+            snapshot = (
+                []
+                if reloading or current == ShieldState.OFFLINE
+                else self._snapshot_allow_sets(container)
+            )
             seeds = "" if disengaged else add_deny_elements_dual(sorted(bundle.read_denied_ips()))
             seeds += _override_elements(bundle.read_override_seeds(), time.time())
+            seeds += _pinned_elements(bundle.read_pinned_allows())
+            if reloading:
+                seeds += ruleset.add_elements_dual(bundle.read_effective_ips())
             if seeds:
                 stdin += f"\n{seeds}"
             self._runner.nft_via_nsenter(container, stdin=stdin)
@@ -1487,8 +2046,10 @@ class HookMode:
 
         # The nft plane is already complete. Synchronize its DNS companion
         # without reopening the transaction or duplicating interval elements.
+        self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
-        self._sync_dns_plane(container, sd)
+        if not reloading:
+            self._sync_dns_plane(container, sd)
 
         output = self._runner.nft_via_nsenter(
             container,
@@ -1527,7 +2088,7 @@ class HookMode:
         if errors:
             raise RuntimeError(f"Quarantine ruleset verification failed: {'; '.join(errors)}")
 
-    def shield_up(self, container: str) -> None:
+    def shield_up(self, container: str, *, reloading: bool = False) -> None:
         """Restore normal deny-all mode for a running container.
 
         The rebuild is ``delete table`` + re-apply, which would forget every
@@ -1539,21 +2100,48 @@ class HookMode:
         On a tier that pins names, caches older than an hour are re-resolved
         before anything changes (``_refresh_pinned_names``): a container raised after hours down would otherwise come up seeded
         with its launch-time addresses.  The names the tier still pins are
-        noted once the posture holds.
+        noted once the posture holds.  The pinned allow holds no learned
+        state, so it is seeded again from the bundle, with the table — and
+        with the deny set, which sits above it: a table that held the pins
+        first would accept an address both name until the denies arrived,
+        and the connection would outlive them.
+
+        The rebuild is one change.  The ruleset, its seeds and the posture
+        it replaces are all read under the container's lock, so no other
+        change lands between a reading and the publication.
+
+        With *reloading* the rebuild is a reload's, made under the reload's
+        lock.  Its names are resolved and its dnsmasq is restarted already,
+        so neither is done here, where the lock would wait on it.  It carries
+        no learned address across: an address learned under an entry that the
+        new policy dropped must not come back, so the allow sets hold the
+        seeds of the new policy alone.  And it replaces a policy ruleset
+        only: a quarantine that landed after the reload read the posture
+        stays, and the transaction fails (``_KEEP_QUARANTINE``).
         """
         sd = self._config.state_dir.resolve()
-        self._refresh_pinned_names(sd)
+        if not reloading:
+            self._refresh_pinned_names(sd)
 
-        ruleset = self._container_ruleset(container)
-        rs = ruleset.build_up()
-        current = self.shield_state(container)
-        if current == ShieldState.OFFLINE:
-            stdin = rs
-        else:
-            stdin = f"delete table {NFT_TABLE}\n{rs}"
-        snapshot = [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
-        with StateBundle(sd).override_change():
-            self._runner.nft_via_nsenter(container, stdin=stdin)
+        with StateBundle(sd).change():
+            ruleset = self._container_ruleset(container)
+            rs = ruleset.build_up()
+            current = self.shield_state(container)
+            if current == ShieldState.OFFLINE:
+                stdin = rs
+            else:
+                stdin = f"delete table {NFT_TABLE}\n{rs}"
+            if reloading:
+                stdin = _KEEP_QUARANTINE + stdin
+            snapshot = (
+                []
+                if reloading or current == ShieldState.OFFLINE
+                else self._snapshot_allow_sets(container)
+            )
+            denied_ips = sorted(StateBundle(sd).read_denied_ips())
+            seeds = add_deny_elements_dual(denied_ips)
+            seeds += _pinned_elements(StateBundle(sd).read_pinned_allows())
+            self._runner.nft_via_nsenter(container, stdin=stdin + seeds)
 
             # Re-add effective IPs (allowed minus denied)
             unique_ips = StateBundle(sd).read_effective_ips()
@@ -1562,8 +2150,8 @@ class HookMode:
                 if elements_cmd:
                     self._runner.nft_via_nsenter(container, stdin=elements_cmd)
 
-            # Repopulate the deny sets and the t10 override set from the bundle
-            denied_ips = self._reseed_deny_and_override(container, sd)
+            # Repopulate the t10 override set from the bundle
+            self._reseed_override(container, sd)
 
             # Restore the snapshot, minus everything the rebuild already re-added
             # (a duplicate/overlapping element would abort the nft transaction)
@@ -1572,8 +2160,10 @@ class HookMode:
             self._restore_allow_sets(container, snapshot, skip=[*unique_ips, *denied_ips])
 
         # Gateway addresses are baked into the ruleset — no repopulation needed.
+        self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
-        self._sync_dns_plane(container, sd)
+        if not reloading:
+            self._sync_dns_plane(container, sd)
 
         output = self._runner.nft_via_nsenter(
             container,
@@ -1587,6 +2177,7 @@ class HookMode:
             raise RuntimeError(f"Ruleset verification failed: {'; '.join(errors)}")
         self._note_rotation_risk(container, sd, posture=ShieldState.UP)
 
+    @_one_change
     def shield_reset(self, container: str) -> None:
         """Forget learned allow-set state — back to the just-launched contents.
 
@@ -1604,22 +2195,6 @@ class HookMode:
         )
         stdin += ruleset.add_elements_dual(StateBundle(sd).read_effective_ips())
         self._runner.nft_via_nsenter(container, stdin=stdin)
-
-    def _reseed_deny_and_override(self, container: str, sd: Path) -> list[str]:
-        """Repopulate the t20 deny and t10 override sets after a table rebuild.
-
-        Both sets seed purely from the bundle (literals + static-resolution
-        caches), so unlike the dnsmasq-learned t40 they need no snapshot —
-        every ``shield down``/``up`` rebuild re-derives them.  The override
-        is re-seeded in *both* postures: it sits above the deny, and the
-        deny is enforced even when the shield is down.  Returns the denied
-        IPs so ``shield_up`` can exclude them from the snapshot restore.
-        """
-        denied_ips = list(StateBundle(sd).read_denied_ips())
-        if denied_ips and (deny_cmd := add_deny_elements_dual(denied_ips)):
-            self._runner.nft_via_nsenter(container, stdin=deny_cmd)
-        self._reseed_override(container, sd)
-        return denied_ips
 
     def _reseed_override(self, container: str, sd: Path) -> None:
         """Repopulate the kernel's t10 override set from the bundle after a table rebuild.
@@ -1665,7 +2240,7 @@ class HookMode:
             upstream,
             dnsmasq.read_merged_domains(sd),
             deny_domains=dnsmasq.read_denied_domains(sd),
-            override_domains=dnsmasq.read_override_domains(sd),
+            resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
         ):
             return
         try:
@@ -1678,10 +2253,7 @@ class HookMode:
             )
             return
         if not reloaded:
-            idle = (
-                f"no dnsmasq runs for {container} (no PID file), so nothing serves the new "
-                "config until its next start, which reads it from disk"
-            )
+            idle = f"{_NO_DNSMASQ.format(container=container)}, which reads it from disk"
             if strict:
                 raise RuntimeError(idle)
             logger.warning(idle)
@@ -1693,8 +2265,8 @@ class HookMode:
 
         Captures seeds and dnsmasq-learned elements right before a table
         rebuild.  A missing table or set yields no rows — there was nothing
-        to keep.  (Tiers 10/20 are re-seeded from the bundle by
-        ``_reseed_deny_and_override`` instead — they have no *learned*
+        to keep.  (Tiers 10/20 are re-seeded from the bundle by the
+        rebuild instead — they have no *learned*
         state to preserve.  Tier 30 has no runtime population yet; extend
         this snapshot when it gains one.)
         """
@@ -1808,6 +2380,7 @@ class HookMode:
 
     # ── Timed allow-all window ──────────────────────────
 
+    @_one_change
     def arm_window(self, container: str, timeout: str) -> None:
         """Open the timed allow-all window for *timeout* — in the UP posture only.
 
@@ -1830,6 +2403,7 @@ class HookMode:
             raise RuntimeError(WINDOW_NEEDS_UP.format(container=container, posture=posture.value))
         self._runner.nft_via_nsenter(container, stdin=stdin)
 
+    @_one_change
     def disarm_window(self, container: str) -> None:
         """Close the timed allow-all window now, before its timeout runs out."""
         self._runner.nft_via_nsenter(container, stdin=disarm_bypass_window())
@@ -1854,7 +2428,7 @@ class HookMode:
         """Query the live nft ruleset to determine the container's shield state."""
         return self.inspect(container).state
 
-    def confirmed_posture(self, container: str) -> ShieldState:
+    def confirmed_posture(self, container: str, *, changed: str | None = None) -> ShieldState:
         """The posture allow and revoke route on: OFFLINE only when podman says no process runs.
 
         An empty listing reads as OFFLINE, and so does one that failed:
@@ -1876,8 +2450,9 @@ class HookMode:
 
         Raises:
             RuntimeError: When podman cannot say whether the container runs
-                either — before the caller changes anything, so the change
-                can simply be tried again.
+                either.  *changed* ends the message: what the caller had
+                changed by then.  ``None`` is nothing, so the change can
+                simply be tried again.
         """
         posture = self.shield_state(container)
         if posture is not ShieldState.OFFLINE:
@@ -1889,7 +2464,7 @@ class HookMode:
                 return ShieldState.OFFLINE
             raise RuntimeError(
                 f"{container}'s ruleset could not be read, and podman cannot say whether it "
-                f"is running ({exc}): nothing was changed, so try again"
+                f"is running ({exc}): {changed or 'nothing was changed, so try again'}"
             ) from exc
         return ShieldState.OFFLINE if pid.strip() in ("", "0") else ShieldState.ERROR
 
@@ -1956,21 +2531,30 @@ class HookMode:
 
         With *profiles*, the ruleset the hook applies on the live tier at
         ``createRuntime``: their ``+localhost:PORT`` grants join the
-        preamble and their literal IPs seed the t40 project-allow set.
-        Domains are left out on purpose — the live tier never resolves
-        them at apply time (dnsmasq learns them per query), so nothing is
+        preamble, their literal IPs seed the t40 project-allow set, and the
+        literals the project tier pins — a private address, an address with
+        a port — seed the pinned-allow sets.  Domains are left out on purpose:
+        the live tier never resolves them at apply time (dnsmasq learns them
+        per query) and a pinned name needs the host's answer, so nothing is
         approximated.  Touches no setup, podman, DNS or state dir, which
         makes it the generator for applying a ruleset by hand.
+
+        Raises:
+            ValueError: When a profile carries a port the ruleset would not
+                enforce — the launch refuses that policy too.
         """
-        entries = parse_policy(
-            "".join(f"+{e}\n" for e in self._profiles.compose_profiles(list(profiles)))
-        )
+        composed = self._profiles.compose_profiles(list(profiles))
+        _refuse_unenforced_ports(project=composed, others=())
+        entries = parse_policy("".join(f"+{e}\n" for e in composed))
         builder = self._ruleset
         if grants := localhost_ports(entries):
             ports = (*self._config.loopback_ports, *grants)
             builder = RulesetBuilder(loopback_ports=tuple(dict.fromkeys(ports)))
         ruleset = builder.build_down(disengaged=disengaged) if down else builder.build_up()
-        return ruleset + add_elements_dual(ip_targets(entries))
+        whole_hosts = ip_targets([entry for entry in entries if entry.port is None])
+        return (
+            ruleset + add_elements_dual(whole_hosts) + _pinned_elements(pinned_allows(entries, {}))
+        )
 
 
 # ── Module-level helpers ────────────────────────────────
@@ -2038,12 +2622,39 @@ def _covered(ip: str, skip: Iterable[str]) -> bool:
     return False
 
 
+def _refuse_unenforced_ports(*, project: Iterable[str], others: Iterable[str]) -> None:
+    """Refuse a policy that carries a port the ruleset would not enforce, before any of it is written.
+
+    A port is held on a project allow that names one host
+    ([`unenforced_port`][terok_shield.policy.unenforced_port]).  Anywhere
+    else it would be dropped and its entry would open — or deny — the whole
+    host, which is not what its author wrote.  So such a policy is refused
+    outright, never applied without the port.  *project* holds the t40
+    entries, *others* the entries of every other authored tier.
+
+    Raises:
+        ValueError: Naming the first such entry and why its port cannot hold.
+    """
+    for lines, pins in ((project, True), (others, False)):
+        for entry in parse_policy("".join(f"+{line}\n" for line in lines)):
+            if (reason := unenforced_port(entry, pins=pins)) is not None:
+                raise ValueError(f"{render_target(entry)}: {reason}")
+
+
+def _pinned_elements(pins: Iterable[PinnedAllow]) -> str:
+    """nft commands seeding the pinned-allow sets with what each of *pins* is held to."""
+    return add_pinned_elements_dual(
+        (address, pin.port) for pin in pins for address in pin.addresses
+    )
+
+
 def _override_elements(seeds: Sequence[OverrideSeed], now: float) -> str:
     """nft commands adding *seeds* to the t10 sets, each expiring one timed to its deadline.
 
-    The seconds left are rounded down, and never below one: nft reads
-    ``timeout 0s`` as *never*, so an override in its last second must still
-    carry a timeout.  A deadline further out than nft takes is cut to the
+    The seconds left are rounded down, and never below one: nft sends
+    ``timeout 0s`` as no timeout at all, and an element without one never
+    leaves the t10 set, so an override in its last second must still carry
+    a timeout.  A deadline further out than nft takes is cut to the
     longest timeout it does — the element runs out early, never late, and
     the next rebuild re-times it.
     """
@@ -2057,6 +2668,9 @@ def _override_elements(seeds: Sequence[OverrideSeed], now: float) -> str:
 
 def _override_target(target: str) -> str:
     """*target* as a live override records it — or a refusal saying why no override can carry it.
+
+    A name comes back in lowercase: the tier files it so, and the resolver
+    keys its answer so.
 
     Raises:
         ValueError: For ``localhost`` and the container's host aliases (all
@@ -2076,7 +2690,7 @@ def _override_target(target: str) -> str:
         raise ValueError(
             f"{target} is a wildcard: an override opens addresses, and a wildcard names none"
         )
-    return safe_ip(target) if is_ip(target) else target
+    return safe_ip(target) if is_ip(target) else target.lower()
 
 
 def _check_override_addresses(
@@ -2331,6 +2945,24 @@ def _revocation_detail(entry: PolicyEntry, *, live: bool) -> str | None:
     if not live:
         parts.append("at next start")
     return "; ".join(parts) or None
+
+
+def _write_in_place(path: Path, text: str) -> None:
+    """Write *text* into *path* itself, and only when the file does not hold it already.
+
+    For a file a running container has bind-mounted — its ``resolv.conf``,
+    which a reload authors again while the workload reads it.  An unchanged
+    file is never truncated under a reader, and a changed one keeps its
+    inode: a rename would leave the mount on the old file.
+    """
+    if not path.is_file() or path.read_text() != text:
+        path.write_text(text)
+
+
+def _nothing_to_delete(error: ExecError) -> bool:
+    """Whether nft failed a delete or a flush only because the element, or its set, is not there."""
+    stderr = str(error).lower()
+    return any(said in stderr for said in ("no such file", "element does not exist", "not in set"))
 
 
 def _runs_dnsmasq(state_dir: Path) -> bool:

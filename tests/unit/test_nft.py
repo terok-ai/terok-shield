@@ -23,6 +23,7 @@ from terok_shield.nft.constants import (
     DOWN_LOG_PREFIX,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_HOST_LOOPBACK_MAP,
     PRIVATE_RANGES,
@@ -35,10 +36,12 @@ from terok_shield.nft.rules import (
     add_elements,
     add_elements_dual,
     add_override_elements_dual,
+    add_pinned_elements_dual,
     arm_bypass_window,
     delete_deny_elements_dual,
     disarm_bypass_window,
     flush_override_sets,
+    flush_pinned_sets,
     parse_set_elements,
     parse_window_expiry,
     restore_elements,
@@ -53,10 +56,16 @@ from ..testnet import (
     IPV4_CIDR_HOST_BITS_CANONICAL,
     IPV6_CLOUDFLARE,
     IPV6_NET1,
+    IPV6_ULA,
     IPV6_VERBOSE,
     IPV6_VERBOSE_CANONICAL,
+    LAN_HOST,
     LINK_LOCAL_DNS,
     LOCALHOST_GRANT_PORT,
+    PINNED_PORT,
+    PINNED_PORT2,
+    RFC1918_CIDR_192,
+    RFC1918_HOST,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
@@ -194,9 +203,15 @@ def test_hook_ruleset_accepts_dns_to_the_configured_forwarder() -> None:
 
 
 def test_hook_ruleset_default_tcp_rules_are_dns_only() -> None:
-    """Without loopback ports, TCP port rules must be limited to DNS."""
+    """Without loopback ports, TCP port rules must be limited to DNS.
+
+    The pinned-allow pair rules match a port too, but against a set: they
+    open what the set holds, and a default ruleset seeds none.
+    """
     tcp_rules = [
-        line.strip() for line in RulesetBuilder().build_up().splitlines() if "tcp dport" in line
+        line.strip()
+        for line in RulesetBuilder().build_up().splitlines()
+        if line.strip().startswith("tcp dport")
     ]
     assert tcp_rules
     assert all(line.startswith("tcp dport 53 ") for line in tcp_rules)
@@ -390,6 +405,23 @@ def test_add_elements_returns_empty_when_no_ips_survive_validation(ips: list[str
     assert add_elements("t40_project_allow_v4", ips) == ""
 
 
+def test_add_elements_gives_a_permanent_element_a_timeout_of_its_own() -> None:
+    """A permanent element never carries ``timeout 0s``: nft sends that as no timeout at all.
+
+    The kernel then gives the element the default of its set, and the
+    address would run out with those that dnsmasq learned.  So the timeout
+    is one that nft takes, with a count above zero.
+    """
+    cmd = add_elements("t40_project_allow_v4", [TEST_IP1, TEST_NET1], permanent=True)
+
+    assert cmd == (
+        f"add element {NFT_TABLE} t40_project_allow_v4 {{ "
+        f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}, "
+        f"{TEST_NET1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}\n"
+    )
+    assert int(_safe_timeout(NFT_ELEMENT_TIMEOUT_PERMANENT)[:-1]) > 0
+
+
 @pytest.mark.parametrize(
     ("set_name", "table"),
     [
@@ -573,7 +605,7 @@ def test_override_elements_carry_the_seconds_their_override_has_left() -> None:
     ],
 )
 def test_override_element_timeouts_are_validated(seconds: object) -> None:
-    """``timeout 0s`` would mean *never* — the opposite of an override about to run out."""
+    """``timeout 0s`` is no timeout at all — the opposite of an override about to run out."""
     with pytest.raises(ValueError):
         add_override_elements_dual([TEST_IP1], timeouts={TEST_IP1: seconds})  # type: ignore[dict-item]
 
@@ -589,6 +621,14 @@ def test_flush_override_sets_empties_both_families() -> None:
     """The head of an atomic t10 reseed."""
     assert flush_override_sets() == (
         f"flush set {NFT_TABLE} t10_override_v4\nflush set {NFT_TABLE} t10_override_v6\n"
+    )
+
+
+def test_flush_pinned_sets_empties_the_address_sets_and_the_pair_sets() -> None:
+    """The head of a swap of the pinned allow: all four sets, so no pin of the old state stays."""
+    assert flush_pinned_sets() == (
+        f"flush set {NFT_TABLE} pinned_allow_v4\nflush set {NFT_TABLE} pinned_allow_v6\n"
+        f"flush set {NFT_TABLE} pinned_port_allow_v4\nflush set {NFT_TABLE} pinned_port_allow_v6\n"
     )
 
 
@@ -614,7 +654,7 @@ def test_arm_bypass_window_rejects_bad_timeout() -> None:
 
 @pytest.mark.parametrize("duration", ["0s", "0m", "0h", "00d"])
 def test_arm_bypass_window_refuses_a_zero_duration(duration: str) -> None:
-    """nft reads ``timeout 0s`` as *never*: a zero-length window would be a permanent allow-all."""
+    """``timeout 0s`` is no timeout at all: a zero-length window would be a permanent allow-all."""
     with pytest.raises(ValueError, match="never expires"):
         arm_bypass_window(duration)
 
@@ -1101,6 +1141,170 @@ def test_verify_down_reports_errors_for_empty_input() -> None:
     assert _builder.verify_down("")
 
 
+# ── The pinned allow: exact addresses, above the private ranges ──
+
+_PINNED_RULES = (
+    "ip daddr @pinned_allow_v4",
+    "ip6 daddr @pinned_allow_v6",
+    "ip daddr . tcp dport @pinned_port_allow_v4",
+    "ip6 daddr . tcp dport @pinned_port_allow_v6",
+    "ip daddr . udp dport @pinned_port_allow_v4",
+    "ip6 daddr . udp dport @pinned_port_allow_v6",
+)
+
+_POSTURES = [
+    pytest.param(_builder.build_up(), id="up"),
+    pytest.param(_builder.build_down(), id="down"),
+    pytest.param(_builder.build_down(disengaged=True), id="disengaged"),
+]
+
+
+def _pinned_rule(ruleset: str, selector: str) -> str:
+    """The single rule line of *ruleset* that looks *selector* up in its pinned set."""
+    (rule,) = (ln.strip() for ln in ruleset.splitlines() if ln.strip().startswith(f"{selector} "))
+    return rule
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES[:2])
+def test_the_pinned_allow_sits_between_the_deny_and_the_private_ranges(ruleset: str) -> None:
+    """A deny still wins over a pinned allow, and the private ranges no longer refuse it.
+
+    That place is the whole mechanism: below the deny set, so a vault host
+    or the operator's own deny stays refused; above the private-range
+    reject, so a LAN host the project allows is reached.  Plain DOWN keeps
+    the private ranges, so it keeps the pinned allow above them too.
+    """
+    deny = ruleset.index("@t20_security_deny_v6")
+    private = ruleset.index(PRIVATE_RANGES[0])
+    for selector in _PINNED_RULES:
+        assert deny < ruleset.index(_pinned_rule(ruleset, selector)) < private, selector
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES)
+def test_the_pinned_allow_stays_below_the_floor_and_the_override(ruleset: str) -> None:
+    """Nothing pinned outranks t00 or t10: the floor is absolute in every posture that has one."""
+    first_pinned = min(ruleset.index(_pinned_rule(ruleset, selector)) for selector in _PINNED_RULES)
+    assert ruleset.index("@t10_override_v6") < first_pinned
+    if HARD_DENY_RANGES[0] in ruleset:
+        assert ruleset.index(HARD_DENY_RANGES[0]) < first_pinned
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES)
+def test_a_pinned_accept_is_audited_as_allowed_in_every_posture(ruleset: str) -> None:
+    """A pinned accept is terminal, so it carries the ``ALLOWED`` tag itself.
+
+    In the down postures it stands ahead of the catch-all: a LAN host the
+    project allows is no ``DOWN`` line, so a harvest never offers it again.
+    """
+    for selector in _PINNED_RULES:
+        rule = _pinned_rule(ruleset, selector)
+        assert f'prefix "{_ALLOWED_LOG_PREFIX}: "' in rule, selector
+        assert rule.endswith(" accept"), selector
+        if "ct state new log" in ruleset:
+            assert ruleset.index(rule) < ruleset.index("ct state new log"), selector
+
+
+@pytest.mark.parametrize("ruleset", _POSTURES)
+def test_the_pinned_sets_are_declared_in_every_posture(ruleset: str) -> None:
+    """Address sets take subnets; a port set holds address·port pairs of single addresses."""
+    assert "set pinned_allow_v4 { type ipv4_addr; flags interval; }" in ruleset
+    assert "set pinned_allow_v6 { type ipv6_addr; flags interval; }" in ruleset
+    assert "set pinned_port_allow_v4 { type ipv4_addr . inet_service; }" in ruleset
+    assert "set pinned_port_allow_v6 { type ipv6_addr . inet_service; }" in ruleset
+
+
+def test_the_dnsmasq_timeout_stays_off_the_pinned_sets() -> None:
+    """A pinned element never expires: only the t40 set carries the learned-address timeout."""
+    ruleset = RulesetBuilder(set_timeout="30m").build_up()
+    assert "set pinned_allow_v4 { type ipv4_addr; flags interval; }" in ruleset
+    assert "set pinned_port_allow_v4 { type ipv4_addr . inet_service; }" in ruleset
+
+
+def test_add_pinned_elements_dual_routes_by_port_and_family() -> None:
+    """An address without a port opens whole; one with a port joins the pair set of its family."""
+    cmd = add_pinned_elements_dual(
+        [(LAN_HOST, None), (IPV6_ULA, None), (LAN_HOST, PINNED_PORT), (IPV6_ULA, PINNED_PORT)]
+    )
+    assert cmd == (
+        _add_element_command("pinned_allow_v4", LAN_HOST)
+        + _add_element_command("pinned_allow_v6", IPV6_ULA)
+        + _add_element_command("pinned_port_allow_v4", f"{LAN_HOST} . {PINNED_PORT}")
+        + _add_element_command("pinned_port_allow_v6", f"{IPV6_ULA} . {PINNED_PORT}")
+    )
+
+
+def test_one_host_takes_several_pinned_ports() -> None:
+    """Each port of a host is its own pair; a pair named twice is added once."""
+    cmd = add_pinned_elements_dual(
+        [(LAN_HOST, PINNED_PORT), (LAN_HOST, PINNED_PORT2), (LAN_HOST, PINNED_PORT)]
+    )
+    assert cmd == _add_element_command(
+        "pinned_port_allow_v4", f"{LAN_HOST} . {PINNED_PORT}", f"{LAN_HOST} . {PINNED_PORT2}"
+    )
+
+
+def test_a_port_pin_leaves_the_rest_of_the_host_closed() -> None:
+    """``host:port`` puts nothing into the address set: only the pair opens."""
+    assert "pinned_allow_v" not in add_pinned_elements_dual([(LAN_HOST, PINNED_PORT)])
+
+
+def test_pinned_addresses_are_collapsed_before_they_seed_an_interval_set() -> None:
+    """nft refuses a transaction with overlapping interval elements: a subnet stands for its hosts."""
+    cmd = add_pinned_elements_dual(
+        [(LAN_HOST, None), (RFC1918_CIDR_192, None), (RFC1918_HOST, None)]
+    )
+    assert cmd == _add_element_command("pinned_allow_v4", RFC1918_HOST, RFC1918_CIDR_192)
+
+
+def test_add_pinned_elements_dual_returns_empty_without_pins() -> None:
+    """No pin, no command: the rebuild paths append the result as it is."""
+    assert add_pinned_elements_dual([]) == ""
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [
+        pytest.param((RFC1918_CIDR_192, PINNED_PORT), id="subnet-with-port"),
+        pytest.param((LAN_HOST, 0), id="port-zero"),
+        pytest.param((LAN_HOST, 65536), id="port-past-range"),
+        pytest.param((LAN_HOST, True), id="bool-port"),
+        pytest.param((TEST_DOMAIN, PINNED_PORT), id="name-with-port"),
+        pytest.param((TEST_DOMAIN, None), id="name"),
+        pytest.param((f"{LAN_HOST}; drop", None), id="injection"),
+    ],
+)
+def test_add_pinned_elements_dual_refuses_what_it_cannot_hold(pin: tuple[str, int | None]) -> None:
+    """A pin is validated before it is interpolated, and a refused one adds nothing."""
+    with pytest.raises(ValueError):
+        add_pinned_elements_dual([pin])
+
+
+@pytest.mark.parametrize(
+    ("ruleset", "verify"),
+    [
+        pytest.param(_builder.build_up(), _builder.verify_up, id="up"),
+        pytest.param(_builder.build_down(), _builder.verify_down, id="down"),
+        pytest.param(
+            _builder.build_down(disengaged=True),
+            lambda output: _builder.verify_down(output, disengaged=True),
+            id="disengaged",
+        ),
+    ],
+)
+def test_a_table_applied_before_the_pinned_allow_existed_still_verifies(
+    ruleset: str, verify: Callable[[str], list[str]]
+) -> None:
+    """A running container keeps the table it was given: no pinned set, no pinned rule.
+
+    The pinned allow only ever opens, so a table without it enforces all
+    the posture promises — ``shield_state`` must keep naming it, not report
+    an error.
+    """
+    older = "\n".join(ln for ln in ruleset.splitlines() if "pinned_" not in ln)
+    assert "pinned" not in older
+    assert verify(older) == []
+
+
 # ── build_quarantine() ─────────────────────────────────────────
 
 
@@ -1411,6 +1615,10 @@ class TestSetTimeout:
 # ── Set-element snapshot parsing / restore ──────────────
 
 
+_PERMANENT_AS_LISTED = f"timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} expires 3649d23h59m58s112ms"
+"""How ``nft list set`` prints the timeout of an element the shield seeded to stay."""
+
+
 def _list_set_output(elements: str) -> str:
     """Wrap an elements block in realistic ``nft list set`` output."""
     return (
@@ -1429,15 +1637,15 @@ class TestParseSetElements:
     """parse_set_elements() — snapshotting a live allow set."""
 
     def test_parses_timed_permanent_and_bare_elements(self) -> None:
-        """Learned (timed), seeded (0s), and untimed elements all round out."""
+        """Learned (timed), seeded (permanent), and untimed elements all round out."""
         out = _list_set_output(
             f"{TEST_IP1} timeout 30m expires 22m10s,\n"
-            f"\t\t\t     {TEST_IP2} timeout 0s,\n"
+            f"\t\t\t     {TEST_IP2} {_PERMANENT_AS_LISTED},\n"
             f"\t\t\t     {TEST_NET1} }}"
         )
         assert parse_set_elements(out) == [
             (TEST_IP1, "30m"),
-            (TEST_IP2, "0s"),
+            (TEST_IP2, NFT_ELEMENT_TIMEOUT_PERMANENT),
             (TEST_NET1, ""),
         ]
 
@@ -1468,19 +1676,22 @@ class TestRestoreElements:
     def test_emits_single_grouped_add(self) -> None:
         """All elements of one set land in one add command, timeouts intact."""
         cmd = restore_elements(
-            "t40_project_allow_v4", [(TEST_IP1, "30m"), (TEST_IP2, "0s"), (TEST_NET1, "")]
+            "t40_project_allow_v4",
+            [(TEST_IP1, "30m"), (TEST_IP2, NFT_ELEMENT_TIMEOUT_PERMANENT), (TEST_NET1, "")],
         )
         assert cmd == (
-            f"add element inet terok_shield t40_project_allow_v4 "
-            f"{{ {TEST_IP1} timeout 30m, {TEST_IP2} timeout 0s, {TEST_NET1} }}\n"
+            f"add element inet terok_shield t40_project_allow_v4 {{ {TEST_IP1} timeout 30m, "
+            f"{TEST_IP2} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}, {TEST_NET1} }}\n"
         )
 
     def test_round_trips_a_parsed_snapshot(self) -> None:
         """parse → restore reproduces every element with its timeout."""
-        out = _list_set_output(f"{TEST_IP1} timeout 30m expires 2m, {TEST_IP2} timeout 0s")
+        out = _list_set_output(
+            f"{TEST_IP1} timeout 30m expires 2m, {TEST_IP2} {_PERMANENT_AS_LISTED}"
+        )
         cmd = restore_elements("t40_project_allow_v4", parse_set_elements(out))
         assert f"{TEST_IP1} timeout 30m" in cmd
-        assert f"{TEST_IP2} timeout 0s" in cmd
+        assert f"{TEST_IP2} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in cmd
         assert "expires" not in cmd  # a restore re-grants the full timeout
 
     def test_empty_snapshot_restores_nothing(self) -> None:

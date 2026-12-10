@@ -5,7 +5,11 @@
 
 import pytest
 
-from terok_shield.nft.constants import BLOCKED_LOG_PREFIX, DOWN_LOG_PREFIX
+from terok_shield.nft.constants import (
+    BLOCKED_LOG_PREFIX,
+    DOWN_LOG_PREFIX,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
+)
 from terok_shield.nft.rules import RulesetBuilder
 
 from ..testnet import EXPECTED_PRIVATE_RANGES, IPV6_CLOUDFLARE, LINK_LOCAL_DNS, TEST_IP1, TEST_IP2
@@ -173,19 +177,20 @@ class TestRulesetBuilderAddElementsDual:
         result = RulesetBuilder().add_elements_dual([])
         assert result == ""
 
-    def test_add_elements_dual_without_timeout_has_no_timeout_zero(self) -> None:
+    def test_add_elements_dual_without_set_timeout_writes_no_timeout(self) -> None:
         """add_elements_dual on a builder without set_timeout emits plain IPs."""
         builder = RulesetBuilder()  # no set_timeout
         result = builder.add_elements_dual([TEST_IP1])
-        assert "timeout 0s" not in result
+        assert "timeout" not in result
         assert TEST_IP1 in result
 
-    def test_add_elements_dual_with_set_timeout_adds_timeout_zero(self) -> None:
-        """add_elements_dual on a dnsmasq-tier builder emits 'timeout 0s' per element.
+    def test_add_elements_dual_with_set_timeout_adds_the_permanent_timeout(self) -> None:
+        """add_elements_dual on a dnsmasq-tier builder gives each element the permanent timeout.
 
         Permanent IPs must not expire with the 30-minute set default timeout
-        that dnsmasq-learned entries use.
+        that dnsmasq-learned entries use, and ``timeout 0s`` would leave them
+        on that default.
         """
         builder = RulesetBuilder(set_timeout="30m")
         result = builder.add_elements_dual([TEST_IP1])
-        assert f"{TEST_IP1} timeout 0s" in result
+        assert f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in result

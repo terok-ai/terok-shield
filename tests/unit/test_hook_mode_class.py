@@ -4,6 +4,7 @@
 """Tests for the HookMode class."""
 
 import fcntl
+import itertools
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Event, get_ident
+from typing import Any
 from unittest import mock
 from urllib.parse import unquote
 
@@ -34,14 +36,23 @@ from terok_shield.config import (
 )
 from terok_shield.dns import dnsmasq
 from terok_shield.dns.resolver import DnsResolver
-from terok_shield.hooks.mode import OVERRIDE_NEEDS_RULESET, WINDOW_NEEDS_UP, HookMode, _covered
+from terok_shield.hooks.mode import (
+    _BUNDLE_ALONE_CHANGED,
+    OVERRIDE_NEEDS_RULESET,
+    WINDOW_NEEDS_UP,
+    HookMode,
+    _covered,
+)
 from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
+    DNSMASQ_BIND_DEFAULT,
     DNSMASQ_BIND_KRUN,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
+    NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
 )
-from terok_shield.nft.rules import RulesetBuilder
+from terok_shield.nft.rules import RulesetBuilder, add_elements_dual, flush_pinned_sets
 from terok_shield.policy import LOCALHOST, expiry_deadline
 from terok_shield.run import ExecError, ShieldNeedsSetup
 from terok_shield.state import SecurityTierRefusal, StateBundle, read_name_resolution
@@ -58,9 +69,14 @@ from ..testnet import (
     IPV6_VERBOSE,
     IPV6_VERBOSE_CANONICAL,
     KRUN_DNSMASQ_BIND,
+    LAN_DOMAIN,
+    LAN_HOST,
     LOCALHOST_GRANT,
     LOCALHOST_GRANT_PORT,
+    PINNED_PORT,
     RFC1918_CIDR_10,
+    RFC1918_CIDR_192,
+    RFC1918_HOST,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
@@ -72,6 +88,7 @@ from ..testnet import (
     TEST_IP2,
     TEST_IP3,
     TEST_IP4,
+    TEST_IP99,
     TEST_NET1,
     TEST_NET1_HOST,
     VAULT_HOST,
@@ -343,11 +360,16 @@ def test_allow_persists_and_deduplicates_overlay(
     assert lines.count(f"+{TEST_IP1}") == 1
 
 
-def test_allow_ip_uses_timeout_zero_in_dnsmasq_tier(
+def test_allow_ip_gives_the_element_the_permanent_timeout_in_dnsmasq_tier(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
 ) -> None:
-    """allow_ip() adds 'timeout 0s' when dnsmasq tier is active so the element never expires."""
+    """allow_ip() keeps the address past the default timeout of the live set.
+
+    An element with no timeout of its own takes that default, and nft sends
+    ``timeout 0s`` as none at all: the allow would run out with the
+    addresses that dnsmasq learned.
+    """
     harness = make_hook_mode(config=make_config())
     sd = harness.config.state_dir.resolve()
     StateBundle(sd).dns_tier.write_text(f"{DnsTier.DNSMASQ_LIVE.value}\n")
@@ -355,14 +377,14 @@ def test_allow_ip_uses_timeout_zero_in_dnsmasq_tier(
     harness.mode.allow_ip("test-ctr", TEST_IP1)
 
     element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
-    assert "timeout 0s" in element_arg
+    assert element_arg == f"{{ {TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}"
 
 
-def test_allow_ip_no_timeout_zero_without_dnsmasq_tier(
+def test_allow_ip_writes_no_timeout_without_dnsmasq_tier(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
 ) -> None:
-    """allow_ip() omits 'timeout 0s' when dnsmasq tier is not active."""
+    """allow_ip() writes a plain element where the set has no timeout to outlast."""
     harness = make_hook_mode(config=make_config())
     sd = harness.config.state_dir.resolve()
     StateBundle(sd).dns_tier.write_text(f"{DnsTier.LOOKUP.value}\n")
@@ -370,7 +392,7 @@ def test_allow_ip_no_timeout_zero_without_dnsmasq_tier(
     harness.mode.allow_ip("test-ctr", TEST_IP1)
 
     element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
-    assert "timeout 0s" not in element_arg
+    assert element_arg == f"{{ {TEST_IP1} }}"
 
 
 @pytest.mark.parametrize(
@@ -499,6 +521,315 @@ def test_allow_ip_leaves_the_deny_set_alone_for_an_address_nobody_denied(
     harness.mode.allow_ip("test-ctr", TEST_IP3)
 
     assert _deny_set_deletes(harness.runner) == []
+
+
+# ── the lift of a runtime deny ──────────────────────────
+
+
+def _replayed(harness: HookModeHarness, bundle: StateBundle) -> None:
+    """Write what a start replays from *bundle* as it stands: its ruleset and its dnsmasq config."""
+    sd = bundle.state_dir
+    harness.mode._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
+    dnsmasq.rewrite_config(sd, PASTA_DNS, [], deny_domains=dnsmasq.read_denied_domains(sd))
+
+
+def _sinkhole(name: str) -> str:
+    """The dnsmasq line that stops *name* from resolving."""
+    return f"local=/{name}/"
+
+
+def _nft_calls(harness: HookModeHarness) -> list[tuple[str, ...]]:
+    """Every nft command the harness's runner was handed, in order."""
+    return [c.args for c in harness.runner.nft_via_nsenter.call_args_list]
+
+
+def test_lift_deny_takes_the_operators_deny_out_of_the_bundle_and_the_running_set(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny leaves the overlay and the deny set, and nothing joins an allow set."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", RFC1918_HOST)
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        posture = harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert posture is ShieldState.UP
+    assert bundle.policy_live.read_text() == f"-{RFC1918_HOST}\n"
+    assert _nft_calls(harness) == [
+        (
+            "test-ctr",
+            "delete",
+            "element",
+            *NFT_TABLE.split(),
+            "t20_security_deny_v4",
+            "{",
+            LAN_HOST,
+            "}",
+        )
+    ]
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr", "deny_lifted", dest=LAN_HOST, detail=LAN_HOST
+    )
+
+
+def test_lift_deny_of_a_target_no_deny_holds_changes_nothing_and_asks_no_posture(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing to take back: the caller's refusal stands, and podman is not asked."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", RFC1918_HOST)
+
+    with mock.patch.object(HookMode, "confirmed_posture") as confirmed_posture:
+        assert harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST]) is None
+
+    confirmed_posture.assert_not_called()
+    assert bundle.policy_live.read_text() == f"-{RFC1918_HOST}\n"
+    harness.runner.nft_via_nsenter.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+def test_lift_deny_changes_nothing_when_nobody_says_whether_the_container_runs(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The posture is asked before the bundle lets go, so the lift can be tried again."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", side_effect=RuntimeError("try again")),
+        pytest.raises(RuntimeError, match="try again"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == f"-{LAN_HOST}\n"
+    harness.runner.nft_via_nsenter.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "also_held_by",
+    [pytest.param("security-tier", id="security-tier"), pytest.param("name", id="denied-name")],
+)
+def test_lift_deny_leaves_an_address_another_deny_still_holds_in_the_running_set(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, also_held_by: str
+) -> None:
+    """The set says an address once, whoever denied it: only what no deny holds leaves it."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    if also_held_by == "security-tier":
+        bundle.write_tier("security_deny", f"-{LAN_HOST}\n")
+    else:
+        bundle.overlay_set("-", TEST_DOMAIN2)
+        bundle.live_deny_resolved.write_text(f"{TEST_DOMAIN2} {LAN_HOST}\n")
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        assert harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST]) is ShieldState.UP
+
+    assert f"-{LAN_HOST}\n" not in bundle.policy_live.read_text()
+    harness.runner.nft_via_nsenter.assert_not_called()
+    assert LAN_HOST in bundle.read_denied_ips()
+
+
+def test_lift_deny_of_a_name_lifts_every_address_it_held_and_reloads_dnsmasq(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The name's cache line goes with its deny, and dnsmasq stops sinkholing the name."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST} {RFC1918_HOST}\n")
+    _replayed(harness, bundle)
+    assert _sinkhole(LAN_DOMAIN) in bundle.dnsmasq_conf.read_text()
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq") as reload_dnsmasq,
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    assert [(call[-4], call[-2]) for call in _nft_calls(harness)] == [
+        ("t20_security_deny_v4", RFC1918_HOST),
+        ("t20_security_deny_v4", LAN_HOST),
+    ]
+    reload_dnsmasq.assert_called_once()
+    assert reload_dnsmasq.call_args.args[0] == "test-ctr"
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr", "deny_lifted", dest=LAN_DOMAIN, detail=f"{LAN_HOST}, {LAN_DOMAIN}"
+    )
+
+
+def test_lift_deny_of_an_address_leaves_dnsmasq_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny of an address put no name in the sinkhole, so there is none to take out."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane") as sync,
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    sync.assert_not_called()
+
+
+def test_lift_deny_says_when_dnsmasq_cannot_resolve_the_name_again(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny is gone by address and on record as lifted; the caller hears the name is not back."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    _replayed(harness, bundle)
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=RuntimeError("dnsmasq dead")),
+        pytest.raises(
+            RuntimeError, match="lifted by address.*resolve the name again.*dnsmasq dead"
+        ),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    harness.audit.log_event.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(ExecError(["nft"], 1, "netns gone"), id="nft-fails"),
+        pytest.param(OSError("No such file or directory: netns gone"), id="nft-does-not-run"),
+    ],
+)
+def test_lift_deny_says_when_nft_cannot_delete_an_address(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, failure: Exception
+) -> None:
+    """The bundle let go first, so the message names what refuses the address, and until when.
+
+    Only nft's own answer says that an element is not there: a command
+    that did not run says nothing about the set, whatever its error reads.
+    """
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    _replayed(harness, bundle)
+    harness.runner.nft_via_nsenter.side_effect = failure
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        pytest.raises(
+            RuntimeError,
+            match=f"out of the bundle.*next shield up or down.*could not remove {LAN_HOST} "
+            "from test-ctr's running ruleset.*netns gone",
+        ),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    assert LAN_HOST not in bundle.ruleset.read_text()
+    harness.audit.log_event.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        pytest.param("Error: Could not process rule: No such file or directory", id="no-element"),
+        pytest.param("Error: element does not exist", id="does-not-exist"),
+        pytest.param("Error: not in set", id="not-in-set"),
+    ],
+)
+def test_lift_deny_takes_an_element_the_set_does_not_hold_for_no_error(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, said: str
+) -> None:
+    """DISENGAGED leaves the deny set empty: one missing element fails neither the lift nor the next."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {RFC1918_HOST}\n")
+    harness.runner.nft_via_nsenter.side_effect = [ExecError(["nft"], 1, said), ""]
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.DISENGAGED):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert posture is ShieldState.DISENGAGED
+    assert [call[-2] for call in _nft_calls(harness)] == [RFC1918_HOST, LAN_HOST]
+
+
+def test_lift_deny_on_a_running_container_rewrites_the_ruleset_a_plain_start_replays(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A plain podman start replays ruleset.nft, which must not bring the deny back.
+
+    The dnsmasq config on disk stays as it is: the reload decides by
+    comparing it with the policy, so it is the reload that writes it.
+    """
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    _replayed(harness, bundle)
+    assert LAN_HOST in bundle.ruleset.read_text()
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane") as sync,
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert LAN_HOST not in bundle.ruleset.read_text()
+    assert _sinkhole(LAN_DOMAIN) in bundle.dnsmasq_conf.read_text()
+    sync.assert_called_once_with("test-ctr", config.state_dir.resolve(), strict=True)
+
+
+def test_lift_deny_on_a_stopped_container_rewrites_what_its_next_start_replays(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No ruleset runs, so the lift goes to the files the next start applies, and is audited so."""
+    config = make_config()
+    harness = _stopped(make_hook_mode(config=config))
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    _replayed(harness, bundle)
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.OFFLINE),
+        mock.patch.object(HookMode, "_reload_dnsmasq") as reload_dnsmasq,
+    ):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert posture is ShieldState.OFFLINE
+    assert LAN_HOST not in bundle.ruleset.read_text()
+    assert _sinkhole(LAN_DOMAIN) not in bundle.dnsmasq_conf.read_text()
+    harness.runner.nft_via_nsenter.assert_not_called()
+    reload_dnsmasq.assert_not_called()
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr",
+        "deny_lifted",
+        dest=LAN_DOMAIN,
+        detail=f"{LAN_HOST}, {LAN_DOMAIN}; at next start",
+    )
 
 
 @pytest.mark.parametrize(
@@ -801,6 +1132,10 @@ def _snapshot_output(elements: str) -> str:
     )
 
 
+_PERMANENT_AS_LISTED = f"timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} expires 3649d23h59m58s112ms"
+"""How ``nft list set`` prints the timeout of an element the shield seeded to stay."""
+
+
 def _restore_stdins(runner_mock: mock.Mock) -> list[str]:
     """Every non-empty stdin batch passed to nft_via_nsenter."""
     calls = runner_mock.nft_via_nsenter.call_args_list
@@ -825,7 +1160,8 @@ def test_shield_up_restores_learned_elements(
     harness.runner.nft_via_nsenter.side_effect = [
         "table inet terok_shield {}",  # shield_state()
         _snapshot_output(
-            f"{TEST_IP1} timeout 0s, {TEST_IP3} timeout 30m expires 2m, {TEST_IP4} timeout 30m"
+            f"{TEST_IP1} {_PERMANENT_AS_LISTED}, {TEST_IP3} timeout 30m expires 2m, "
+            f"{TEST_IP4} timeout 30m"
         ),  # snapshot v4
         "",  # snapshot v6
         "",  # apply hook ruleset
@@ -861,7 +1197,9 @@ def test_shield_down_carries_allow_sets_into_down_table(
     harness.mode._container_ruleset = lambda _c: harness.ruleset
     harness.runner.nft_via_nsenter.side_effect = [
         "table inet terok_shield {}",  # shield_state()
-        _snapshot_output(f"{TEST_IP1} timeout 0s, {TEST_IP3} timeout 30m"),  # snapshot v4
+        _snapshot_output(
+            f"{TEST_IP1} {_PERMANENT_AS_LISTED}, {TEST_IP3} timeout 30m"
+        ),  # snapshot v4
         "",  # snapshot v6
         "",  # apply down ruleset
         "",  # restore allow sets
@@ -874,7 +1212,7 @@ def test_shield_down_carries_allow_sets_into_down_table(
     harness.mode.shield_down("test-ctr")
 
     restore = next(s for s in _restore_stdins(harness.runner) if "t40_project_allow_v4" in s)
-    assert f"{TEST_IP1} timeout 0s" in restore
+    assert f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in restore
     assert f"{TEST_IP3} timeout 30m" in restore
 
 
@@ -1845,6 +2183,69 @@ class TestPreStartDnsTierBranches:
         assert f"listen-address={DNSMASQ_BIND_KRUN}" in conf
 
     @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+    def test_a_launch_takes_its_listen_address_from_the_callers_runtime(
+        self,
+        _has_hooks: mock.Mock,
+        monkeypatch: pytest.MonkeyPatch,
+        make_hook_mode: HookModeHarnessFactory,
+        make_config: ConfigFactory,
+    ) -> None:
+        """A launch starts a new container, so the address an earlier one left does not decide.
+
+        Only a refresh keeps the address on record: there the container is
+        the one that was launched with it.
+        """
+        _set_euid(monkeypatch, 0)
+        harness = make_hook_mode(config=make_config(runtime=ShieldRuntime.KRUN))
+        harness.runner.run.side_effect = lambda cmd, **_kw: (
+            _DNSMASQ_VERSION_NFTSET if Path(cmd[0]).name == "dnsmasq" else _MODERN_PODMAN_INFO
+        )
+        harness.runner.has.return_value = True
+        harness.profiles.compose_profiles.return_value = [TEST_DOMAIN]
+        bundle = StateBundle(harness.config.state_dir.resolve())
+        bundle.ensure_dirs()
+        bundle.dnsmasq_conf.write_text(f"listen-address={DNSMASQ_BIND_DEFAULT}\n")
+
+        harness.mode.pre_start("test", ["dev-standard"])
+
+        assert dnsmasq.listen_address(bundle.state_dir) == DNSMASQ_BIND_KRUN
+        assert bundle.resolv_conf.read_text().startswith(f"nameserver {DNSMASQ_BIND_KRUN}\n")
+
+    @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+    def test_a_launch_that_cannot_replace_the_dnsmasq_config_leaves_it_whole(
+        self,
+        _has_hooks: mock.Mock,
+        monkeypatch: pytest.MonkeyPatch,
+        make_hook_mode: HookModeHarnessFactory,
+        make_config: ConfigFactory,
+    ) -> None:
+        """A full disk at the config's replace fails the launch and keeps the earlier config."""
+        _set_euid(monkeypatch, 0)
+        harness = make_hook_mode(config=make_config(runtime=ShieldRuntime.KRUN))
+        harness.runner.run.side_effect = lambda cmd, **_kw: (
+            _DNSMASQ_VERSION_NFTSET if Path(cmd[0]).name == "dnsmasq" else _MODERN_PODMAN_INFO
+        )
+        harness.runner.has.return_value = True
+        harness.profiles.compose_profiles.return_value = [TEST_DOMAIN]
+        bundle = StateBundle(harness.config.state_dir.resolve())
+        bundle.ensure_dirs()
+        before = f"listen-address={DNSMASQ_BIND_DEFAULT}\n"
+        bundle.dnsmasq_conf.write_text(before)
+        replace = os.replace
+
+        def full_at_the_config(source: str, destination: Path) -> None:
+            if Path(destination).name == bundle.dnsmasq_conf.name:
+                raise OSError("disk full")
+            replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", full_at_the_config)
+
+        with pytest.raises(OSError, match="disk full"):
+            harness.mode.pre_start("test", ["dev-standard"])
+
+        assert bundle.dnsmasq_conf.read_text() == before
+
+    @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
     def test_pre_start_getent_tier_resolves_all_entries(
         self,
         _has_hooks: mock.Mock,
@@ -2571,7 +2972,7 @@ def test_resolve_needs_a_launched_bundle(make_hook_mode: HookModeHarnessFactory)
 def test_resolve_refreshes_every_cache_and_rewrites_no_tier(
     make_hook_mode: HookModeHarnessFactory, force: bool
 ) -> None:
-    """On a static tier, resolve() re-resolves allow, override and deny; the authored tiers stay."""
+    """On a static tier, resolve() re-resolves allow, override, project and deny; the authored tiers stay."""
     harness = make_hook_mode()
     bundle = _authored_bundle(harness.config.state_dir.resolve(), DnsTier.GETENT)
     tiers = ("project_allow", "override", "security_deny")
@@ -2583,16 +2984,17 @@ def test_resolve_refreshes_every_cache_and_rewrites_no_tier(
     calls = harness.dns.resolve_and_cache.call_args_list
     assert [c.args[1] for c in calls] == [bundle.resolved_cache]
     assert {c.kwargs["force"] for c in calls} == {force}
-    # The override and deny names resolve one by one, into caches that keep
-    # them apart; both keep a name's addresses when it goes silent.
+    # The override, project and deny names resolve one by one, into caches
+    # that keep them apart; each keeps a name's addresses when it goes silent.
     named = harness.dns.resolve_names_and_cache.call_args_list
     assert [(c.args[0], c.args[1]) for c in named] == [
         ([TEST_DOMAIN2], bundle.override_resolved),
+        ([TEST_DOMAIN], bundle.project_resolved),
         ([CONTAINER_HOSTNAME], bundle.deny_resolved),
     ]
     assert {c.kwargs["force"] for c in named} == {force}
     assert {c.kwargs["source_mtime"] for c in named} == {bundle.policy_mtime()}
-    assert [c.kwargs.get("keep_unanswered", False) for c in named] == [True, True]
+    assert [c.kwargs.get("keep_unanswered", False) for c in named] == [True, True, True]
     assert {tier: bundle.tier_path(tier).read_text() for tier in tiers} == authored
 
 
@@ -2642,10 +3044,14 @@ def test_resolve_leaves_live_tier_allow_resolution_to_dnsmasq(
 
     assert not bundle.resolved_cache.exists()
     harness.dns.resolve_and_cache.assert_not_called()
-    # Overrides never ride dnsmasq, and dnsmasq never fills a deny: even the
-    # live tier resolves both itself.
+    # Overrides and pinned allows never ride dnsmasq, and dnsmasq never fills
+    # a deny: even the live tier resolves all three itself.
     named = harness.dns.resolve_names_and_cache.call_args_list
-    assert [c.args[1] for c in named] == [bundle.override_resolved, bundle.deny_resolved]
+    assert [c.args[1] for c in named] == [
+        bundle.override_resolved,
+        bundle.project_resolved,
+        bundle.deny_resolved,
+    ]
 
 
 # ── the timed allow-all window ───────────────────────────────────────────
@@ -2917,6 +3323,23 @@ def test_live_override_dnsmasq_reload_failure_says_the_address_grant_holds(
     )
 
 
+def test_live_override_says_when_no_dnsmasq_runs_to_open_the_name(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """An override is live only: a dnsmasq that is gone leaves the name sinkholed, and it says so."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    _override_cache_answers(harness, f"{VAULT_HOST} {TEST_IP3}\n")
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False),
+        pytest.raises(RuntimeError, match="holds by address.*no dnsmasq runs for test-ctr"),
+    ):
+        harness.mode.override("test-ctr", VAULT_HOST, _SOON_ISO, reason=_REASON)
+
+
 def test_authoring_drops_an_expired_override_and_says_why(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
@@ -3030,6 +3453,27 @@ def test_live_override_of_a_name_opens_its_sinkhole_on_a_dnsmasq_tier(
 
     reload_dnsmasq.assert_called_once()
     assert TEST_IP3 in _stdins(harness)[0]
+    assert bundle.read_effective().override_domains() == [VAULT_HOST]
+
+
+def test_live_override_takes_a_name_in_any_case(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The tier files a name in lowercase, and the grant finds the name's answer under that form."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    _override_cache_answers(harness, f"{VAULT_HOST} {TEST_IP3}\n")
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.DOWN),
+        mock.patch.object(HookMode, "_reload_dnsmasq"),
+    ):
+        granted = harness.mode.override(
+            "test-ctr", VAULT_HOST.upper(), _SOON.isoformat(), reason=_REASON
+        )
+
+    assert granted == [TEST_IP3]
     assert bundle.read_effective().override_domains() == [VAULT_HOST]
 
 
@@ -3548,10 +3992,10 @@ def test_a_grant_leaves_a_cache_the_next_rebuild_trusts(
     assert TEST_IP3 in reseed
 
 
-def _t10_lock_held(bundle: StateBundle) -> bool:
-    """Whether a grant or a revoke holds *bundle*'s t10 lock — probed without waiting for it."""
+def _flock_held(lock: Path) -> bool:
+    """Whether some descriptor holds *lock*'s ``flock`` — probed without waiting for it."""
     try:
-        fd = os.open(bundle.override_lock, os.O_RDONLY)
+        fd = os.open(lock, os.O_RDONLY)
     except FileNotFoundError:
         return False  # never taken
     try:
@@ -3561,6 +4005,16 @@ def _t10_lock_held(bundle: StateBundle) -> bool:
     finally:
         os.close(fd)
     return False
+
+
+def _lock_held(bundle: StateBundle) -> bool:
+    """Whether a change holds *bundle*'s lock."""
+    return _flock_held(bundle.change_lock)
+
+
+def _authoring(bundle: StateBundle) -> bool:
+    """Whether an authoring of *bundle* runs."""
+    return _flock_held(bundle.authoring_lock)
 
 
 def test_a_revoke_that_lands_while_a_grant_resolves_stays_revoked(
@@ -3579,7 +4033,7 @@ def test_a_revoke_that_lands_while_a_grant_resolves_stays_revoked(
     revoked: list[OverrideRevocation] = []
 
     def _revoke_meanwhile(names: list[str], _cache: Path, **_kwargs: object) -> dict:
-        assert not _t10_lock_held(bundle), "a revoke would wait on the grant's resolver"
+        assert not _lock_held(bundle), "a revoke would wait on the grant's resolver"
         revoked.append(harness.mode.revoke_override("test-ctr", TEST_IP2))
         return {name: [TEST_IP3] for name in names}
 
@@ -3605,7 +4059,7 @@ def test_a_grant_that_lands_while_another_resolves_keeps_its_element(
     bundle = _launched(config.state_dir, DnsTier.LOOKUP)
 
     def _grant_meanwhile(names: list[str], _cache: Path, **_kwargs: object) -> dict:
-        assert not _t10_lock_held(bundle), "a grant would wait on another's resolver"
+        assert not _lock_held(bundle), "a grant would wait on another's resolver"
         harness.mode.override("test-ctr", TEST_IP1, _SOON_ISO, reason=_REASON)
         return {name: [TEST_IP3] for name in names}
 
@@ -3622,7 +4076,7 @@ def test_a_grant_that_lands_while_another_resolves_keeps_its_element(
 
 
 @pytest.mark.parametrize("verb", ["grant", "revoke"])
-def test_a_grant_and_a_revoke_each_swap_holding_the_t10_lock(
+def test_a_grant_and_a_revoke_each_swap_holding_the_lock(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str
 ) -> None:
     """From the read of the tier through the swap, no other grant or revoke gets in — then it is free."""
@@ -3633,7 +4087,7 @@ def test_a_grant_and_a_revoke_each_swap_holding_the_t10_lock(
     held_at_swap: list[bool] = []
 
     def _swap(*_args: object, **_kwargs: object) -> str:
-        held_at_swap.append(_t10_lock_held(bundle))
+        held_at_swap.append(_lock_held(bundle))
         return ""
 
     harness.runner.nft_via_nsenter.side_effect = _swap
@@ -3644,7 +4098,7 @@ def test_a_grant_and_a_revoke_each_swap_holding_the_t10_lock(
             harness.mode.revoke_override("test-ctr", TEST_IP2)
 
     assert held_at_swap == [True]
-    assert not _t10_lock_held(bundle)
+    assert not _lock_held(bundle)
 
 
 @pytest.mark.parametrize("transition", ["up", "down"])
@@ -3669,12 +4123,12 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
     rebuilding_thread = get_ident()
     writes: list[str] = []
     read_seeds = StateBundle.read_override_seeds
-    take_lock = StateBundle.override_change
+    take_lock = StateBundle.change
 
     def _pause_after_snapshot(state: StateBundle, *args: object, **kwargs: object) -> list:
         seeds = read_seeds(state, *args, **kwargs)
         if not captured.is_set():
-            assert _t10_lock_held(bundle)
+            assert _lock_held(bundle)
             captured.set()
             assert attempting.wait(timeout=5), "policy mutation never reached the shared lock"
             assert not finished.is_set(), "mutation completed before its snapshot was published"
@@ -3690,7 +4144,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
     def _write(_container: str, *args: str, stdin: str | None = None) -> str:
         if stdin or (args and args[0] in ("add", "delete")):
             writes.append("rebuild" if get_ident() == rebuilding_thread else mutation)
-            assert _t10_lock_held(bundle)
+            assert _lock_held(bundle)
         return ""
 
     def _mutate() -> None:
@@ -3702,7 +4156,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
         finished.set()
 
     monkeypatch.setattr(StateBundle, "read_override_seeds", _pause_after_snapshot)
-    monkeypatch.setattr(StateBundle, "override_change", _observe_lock)
+    monkeypatch.setattr(StateBundle, "change", _observe_lock)
     harness.runner.nft_via_nsenter.side_effect = _write
     with (
         mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
@@ -3716,7 +4170,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
     assert writes[-1] == mutation
     assert writes == sorted(writes, key=lambda action: action != "rebuild")
     assert finished.is_set()
-    assert not _t10_lock_held(bundle)
+    assert not _lock_held(bundle)
     if mutation == "revoke":
         assert bundle.override_entries(TEST_IP2) == []
     else:
@@ -3742,9 +4196,7 @@ def test_dns_sync_leaves_the_rebuilt_firewall_available_for_policy_changes(
     def _sync(container: str, state_dir: Path) -> None:
         assert container == "test-ctr"
         assert state_dir == bundle.state_dir
-        assert not _t10_lock_held(bundle), (
-            "DNS synchronization must not block kernel policy changes"
-        )
+        assert not _lock_held(bundle), "DNS synchronization must not block kernel policy changes"
         restore.assert_called_once()
         assert any(
             "t10_override_v4" in command and TEST_IP2 in command for command in _stdins(harness)
@@ -3764,6 +4216,210 @@ def test_dns_sync_leaves_the_rebuilt_firewall_available_for_policy_changes(
     sync.assert_called_once_with("test-ctr", bundle.state_dir)
     assert bundle.override_entries(TEST_IP2) == []
     assert TEST_IP1 in bundle.read_denied_ips()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda mode: mode.allow_ip("test-ctr", TEST_IP1), id="allow-ip"),
+        pytest.param(lambda mode: mode.shield_reset("test-ctr"), id="reset"),
+        pytest.param(lambda mode: mode.arm_window("test-ctr", "5m"), id="arm-window"),
+        pytest.param(lambda mode: mode.disarm_window("test-ctr"), id="disarm-window"),
+    ],
+)
+def test_a_live_change_holds_the_lock_at_its_kernel_step(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    change: Callable[[HookMode], None],
+) -> None:
+    """Each verb that moves the ruleset is one change: no rebuild publishes between its steps."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    held: list[bool] = []
+    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: held.append(_lock_held(bundle))
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        change(harness.mode)
+
+    assert held
+    assert all(held)
+    assert not _lock_held(bundle)
+
+
+def test_a_window_opens_on_the_posture_read_under_the_lock(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The window opens in UP only: no ``shield down`` lands between that reading and the arming."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    read: list[bool] = []
+
+    def _posture(_container: str) -> ShieldState:
+        read.append(_lock_held(bundle))
+        return ShieldState.UP
+
+    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+        harness.mode.arm_window("test-ctr", "5m")
+
+    assert read == [True]
+
+
+def test_a_lift_reads_the_posture_and_empties_the_deny_set_as_one_change(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No rebuild lands between the lift's posture reading and its kernel step.
+
+    A rebuild in between would seed the deny set from a bundle that the lift
+    is still changing.
+    """
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    read: list[bool] = []
+    sent: list[bool] = []
+
+    def _posture(_container: str) -> ShieldState:
+        read.append(_lock_held(bundle))
+        return ShieldState.UP
+
+    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: sent.append(_lock_held(bundle))
+    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert read == [True]
+    assert sent == [True]
+    assert not _lock_held(bundle)
+
+
+@pytest.mark.parametrize("transition", ["up", "down"])
+def test_a_rebuild_reads_what_it_publishes_and_what_it_replaces_under_the_lock(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, transition: str
+) -> None:
+    """The ruleset and the posture are read where the table is published: no change lands between.
+
+    The ruleset carries the loopback ports the policy grants, and the
+    posture says whether there is a table to delete first.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    read: list[tuple[str, bool]] = []
+
+    def _ruleset(_container: str) -> object:
+        read.append(("ruleset", _lock_held(bundle)))
+        return harness.ruleset
+
+    def _posture(_container: str) -> ShieldState:
+        read.append(("posture", _lock_held(bundle)))
+        return ShieldState.UP
+
+    harness.mode._container_ruleset = _ruleset
+    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+        getattr(harness.mode, f"shield_{transition}")("test-ctr")
+
+    assert read == [("ruleset", True), ("posture", True)]
+
+
+@pytest.mark.parametrize(("verb", "action"), [("allow_domain", "+"), ("deny_domain", "-")])
+def test_a_name_is_recorded_under_the_lock_and_dnsmasq_restarts_outside_it(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, action: str
+) -> None:
+    """The overlay entry is one change.  The restart is slow, so the lock is free by then."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    seen: list[tuple[str, bool]] = []
+    record = StateBundle.overlay_set
+
+    def _record(state: StateBundle, *entry: str) -> None:
+        seen.append(("overlay", _lock_held(bundle)))
+        record(state, *entry)
+
+    def _restart(_container: str, _state_dir: Path) -> bool:
+        seen.append(("dnsmasq", _lock_held(bundle)))
+        return True
+
+    with (
+        mock.patch.object(StateBundle, "overlay_set", autospec=True, side_effect=_record),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_restart),
+    ):
+        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
+
+    assert seen == [("overlay", True), ("dnsmasq", False)]
+    assert bundle.policy_live.read_text() == f"{action}{TEST_DOMAIN}\n"
+
+
+def test_an_offline_allow_writes_under_the_lock_and_resolves_outside_it(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """The overlay entry is one change and the files a start replays another; the lookup holds no lock."""
+    harness = make_hook_mode()
+    bundle = _security_tier(harness.config.state_dir, tier=DnsTier.LOOKUP)
+    seen: list[tuple[str, bool]] = []
+    record, write = StateBundle.overlay_set, HookMode._write_ruleset
+
+    def _record(state: StateBundle, *entry: str) -> None:
+        seen.append(("overlay", _lock_held(bundle)))
+        record(state, *entry)
+
+    def _resolve(_targets: list[str], _cache: Path, **_kw: object) -> list[str]:
+        seen.append(("lookup", _lock_held(bundle)))
+        return []
+
+    def _write(mode: HookMode, *args: object) -> None:
+        seen.append(("ruleset", _lock_held(bundle)))
+        write(mode, *args)
+
+    harness.dns.resolve_and_cache.side_effect = _resolve
+    with (
+        mock.patch.object(StateBundle, "overlay_set", autospec=True, side_effect=_record),
+        mock.patch.object(HookMode, "_write_ruleset", autospec=True, side_effect=_write),
+    ):
+        harness.mode.allow_offline(TEST_DOMAIN)
+
+    assert seen == [("overlay", True), ("lookup", False), ("ruleset", True)]
+
+
+def test_an_authoring_writes_under_the_lock_and_resolves_outside_it(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The tiers are one change and the artifacts another; the lookups between them hold no lock.
+
+    A live verb then finds the tiers of one caller, never half of each, and
+    it never waits on a resolver.  No other authoring runs from the first
+    tier to the last artifact.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.profiles.compose_profiles.return_value = []
+    seen: list[tuple[str, bool, bool]] = []
+
+    def _noting(step: str, run: Callable[..., object]) -> Callable[..., object]:
+        def _run(*args: object, **kwargs: object) -> object:
+            seen.append((step, _lock_held(bundle), _authoring(bundle)))
+            return run(*args, **kwargs)
+
+        return _run
+
+    harness.dns.resolve_names_and_cache.side_effect = _noting("lookup", lambda *_a, **_kw: None)
+    with (
+        mock.patch.object(
+            StateBundle,
+            "write_tier",
+            autospec=True,
+            side_effect=_noting("tier", StateBundle.write_tier),
+        ),
+        mock.patch.object(
+            HookMode,
+            "_write_ruleset",
+            autospec=True,
+            side_effect=_noting("artifact", HookMode._write_ruleset),
+        ),
+    ):
+        harness.mode.refresh("test-ctr", [], project_allow=[LAN_DOMAIN], security_deny=[VAULT_HOST])
+
+    steps = [step for step, _held, _alone in seen]
+    assert steps == sorted(steps, key=["tier", "lookup", "artifact"].index)
+    assert set(steps) == {"tier", "lookup", "artifact"}
+    assert {(held, alone) for step, held, alone in seen if step != "lookup"} == {(True, True)}
+    assert {(held, alone) for step, held, alone in seen if step == "lookup"} == {(False, True)}
+    assert not _authoring(bundle)
 
 
 _AN_HOUR = 3600
@@ -3998,7 +4654,11 @@ def _expired_override_punched_through(bundle: StateBundle) -> float:
     bundle.write_tier("security_deny", f"-{VAULT_HOST}\n")
     bundle.write_tier("override", f"+{VAULT_HOST} %expires={_SOON}\n")
     dnsmasq.rewrite_config(
-        bundle.state_dir, PASTA_DNS, [], deny_domains=[VAULT_HOST], override_domains=[VAULT_HOST]
+        bundle.state_dir,
+        PASTA_DNS,
+        [],
+        deny_domains=[VAULT_HOST],
+        resolve_only_domains=[VAULT_HOST],
     )
     assert f"local=/{VAULT_HOST}/" not in bundle.dnsmasq_conf.read_text()  # punched through
     return float(_deadline(_SOON) + 60)
@@ -4111,7 +4771,11 @@ def _vault_host_punched_through(bundle: StateBundle) -> None:
     bundle.upsert_override(VAULT_HOST, _SOON.isoformat(), reason=_REASON)
     bundle.override_resolved.write_text(f"{VAULT_HOST} {TEST_IP3}\n")
     dnsmasq.rewrite_config(
-        bundle.state_dir, PASTA_DNS, [], deny_domains=[VAULT_HOST], override_domains=[VAULT_HOST]
+        bundle.state_dir,
+        PASTA_DNS,
+        [],
+        deny_domains=[VAULT_HOST],
+        resolve_only_domains=[VAULT_HOST],
     )
     assert f"local=/{VAULT_HOST}/" not in bundle.dnsmasq_conf.read_text()  # punched through
 
@@ -4900,3 +5564,1579 @@ def test_a_failed_refresh_never_blocks_the_posture_change(
         harness.mode.shield_up("test-ctr")
     harness.ruleset.verify_up.assert_called_once()
     assert any("disk full" in record.message for record in caplog.records)
+
+
+# ── the pinned allow: project allows held to exact addresses ─────────────
+
+
+def _authoring_harness(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> tuple[HookModeHarness, StateBundle]:
+    """A harness that re-authors a launched bundle on *tier*, with no profile entries of its own."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.profiles.compose_profiles.return_value = []
+    return harness, _launched(config.state_dir, tier)
+
+
+def _host_answers(harness: HookModeHarness, bundle: StateBundle, answers: dict[str, str]) -> None:
+    """Make the host answer each project name *answers* knows with the address it gives."""
+
+    def _resolve(names: list[str], cache_path: Path, **_kw: object) -> None:
+        if cache_path == bundle.project_resolved:
+            write_lines(cache_path, [f"{n} {answers[n]}" for n in names if n in answers])
+
+    harness.dns.resolve_names_and_cache.side_effect = _resolve
+
+
+def _pinned_seed(set_name: str, *elements: str) -> str:
+    """The nft command that seeds *set_name* with *elements*."""
+    return f"add element {NFT_TABLE} {set_name} {{ {', '.join(elements)} }}\n"
+
+
+_LAN_HOST_SEED = _pinned_seed("pinned_allow_v4", LAN_HOST)
+_PORT_SEED = _pinned_seed("pinned_port_allow_v4", f"{TEST_IP1} . {PINNED_PORT}")
+
+
+@pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP])
+def test_authoring_pins_a_lan_host_and_a_port_into_the_ruleset(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> None:
+    """A project allow that answers with a LAN address, or carries a port, is seeded as a pin.
+
+    The host resolves the names on every DNS tier.  On the live tier dnsmasq
+    would add the answer to the t40 set, below the private-range reject, and
+    it knows no port — so a pin cannot wait for the workload's own query.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, tier)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST, TEST_DOMAIN: TEST_IP1})
+
+    harness.mode.refresh("test", [], project_allow=[LAN_DOMAIN, f"{TEST_DOMAIN}:{PINNED_PORT}"])
+
+    ruleset = bundle.ruleset.read_text()
+    assert _LAN_HOST_SEED in ruleset
+    assert _PORT_SEED in ruleset
+
+
+@mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+def test_pre_start_pins_the_project_allow_at_launch(
+    _has_hooks: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+) -> None:
+    """The first launch pins too: the OCI hook applies ``ruleset.nft`` with the seeds in it."""
+    _set_euid(monkeypatch, 0)
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.runner.run.return_value = _MODERN_PODMAN_INFO
+    harness.profiles.compose_profiles.return_value = []
+    bundle = StateBundle(config.state_dir)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST})
+
+    harness.mode.pre_start("test", ["dev-standard"], project_allow=[LAN_DOMAIN])
+
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+
+
+def test_a_port_entry_opens_its_port_and_not_its_host(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """``host:port`` reaches no address set, no static resolution and no dnsmasq line.
+
+    Each of those would open every port of the host, which is more than the
+    entry asks for.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {TEST_DOMAIN: TEST_IP1})
+
+    harness.mode.refresh("test", [], project_allow=[f"{TEST_DOMAIN}:{PINNED_PORT}"])
+
+    ruleset = bundle.ruleset.read_text()
+    assert _PORT_SEED in ruleset
+    assert "t40_project_allow_v4 {" not in ruleset.split("\n}\n", 1)[1]
+    assert TEST_DOMAIN not in bundle.dnsmasq_conf.read_text()
+
+
+def test_a_port_entry_under_a_denied_domain_keeps_resolving(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """dnsmasq sinkholes a denied domain with every name under it, the port entry excepted.
+
+    The pinned allow holds the entry's address.  A name that answers
+    NXDOMAIN would never reach it.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {VAULT_SUBDOMAIN: TEST_IP1})
+
+    harness.mode.refresh(
+        "test", [], security_deny=[VAULT_HOST], project_allow=[f"{VAULT_SUBDOMAIN}:{PINNED_PORT}"]
+    )
+
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"server=/{VAULT_SUBDOMAIN}/{PASTA_DNS}" in conf
+    assert f"nftset=/{VAULT_SUBDOMAIN}/" not in conf
+
+
+def test_a_port_entry_for_a_denied_name_spelled_another_way_stays_sinkholed(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny in capitals refuses the same name: its port entry must not take the sinkhole off.
+
+    Without the sinkhole the name resolves, and an address it moves to is in
+    no deny set.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {VAULT_HOST: TEST_IP1})
+
+    harness.mode.refresh(
+        "test",
+        [],
+        security_deny=[VAULT_HOST.upper()],
+        project_allow=[f"{VAULT_HOST}:{PINNED_PORT}"],
+    )
+
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"server=/{VAULT_HOST}/" not in conf
+
+
+def test_a_host_allow_for_a_denied_name_spelled_another_way_stays_sinkholed(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny in capitals refuses the same name: dnsmasq sinkholes it and learns no address for it."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    harness.mode.refresh(
+        "test", [], security_deny=[VAULT_HOST.upper()], provider_allow=[VAULT_HOST, TEST_DOMAIN]
+    )
+
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"nftset=/{VAULT_HOST}/" not in conf
+
+
+def test_only_the_project_tiers_own_names_are_resolved_for_a_pin(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A provider name is never pinned, so no name outside the project tier can open the LAN."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST, TEST_DOMAIN2: LAN_HOST})
+
+    harness.mode.refresh("test", [], provider_allow=[TEST_DOMAIN2], project_allow=[LAN_DOMAIN])
+
+    (call,) = [
+        c
+        for c in harness.dns.resolve_names_and_cache.call_args_list
+        if c.args[1] == bundle.project_resolved
+    ]
+    assert call.args[0] == [LAN_DOMAIN]
+    assert call.kwargs["keep_unanswered"] is True
+    assert read_name_resolution(bundle.project_resolved) == {LAN_DOMAIN: [LAN_HOST]}
+
+
+def test_authoring_drops_the_project_cache_when_no_name_is_left(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A name taken off the project allow stops pinning: its cached address must not stay open."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")  # left by the launch
+
+    harness.mode.refresh("test", [], project_allow=[TEST_IP1])
+
+    assert not bundle.project_resolved.exists()
+    assert "pinned_allow_v4 {" not in bundle.ruleset.read_text().split("\n}\n", 1)[1]
+
+
+def test_authoring_logs_and_audits_each_pin(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A pin lands in the log and the audit trail with the addresses its entry got.
+
+    A name can be pointed at the LAN by whoever answers for it, so what it
+    opened is on record each time the policy is written.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST, TEST_DOMAIN: TEST_IP1})
+    port_entry = f"{TEST_DOMAIN}:{PINNED_PORT}"
+
+    with caplog.at_level(logging.INFO):
+        harness.mode.refresh("test", [], project_allow=[LAN_DOMAIN, port_entry, TEST_DOMAIN2])
+
+    pins = [c for c in harness.audit.log_event.call_args_list if c.args[1:2] == ("pinned",)]
+    assert pins == [
+        mock.call("test", "pinned", dest=LAN_DOMAIN, detail=LAN_HOST),
+        mock.call("test", "pinned", dest=port_entry, detail=TEST_IP1),
+    ]
+    assert any(LAN_DOMAIN in r.message and LAN_HOST in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("tiers", "refused"),
+    [
+        pytest.param(
+            {"project_allow": [f"*.{TEST_DOMAIN}:{PINNED_PORT}"]},
+            f"*.{TEST_DOMAIN}:{PINNED_PORT}: a port is enforced on one host, and a wildcard",
+            id="project-wildcard",
+        ),
+        pytest.param(
+            {"project_allow": [f"{RFC1918_CIDR_192}:{PINNED_PORT}"]},
+            f"{RFC1918_CIDR_192}:{PINNED_PORT}: a port is enforced on one host, not on a subnet",
+            id="project-subnet",
+        ),
+        pytest.param(
+            {"provider_allow": [f"{TEST_DOMAIN}:{PINNED_PORT}"]},
+            f"{TEST_DOMAIN}:{PINNED_PORT}: a port is enforced on a project allow only",
+            id="provider-allow",
+        ),
+        pytest.param(
+            {"security_deny": [f"{TEST_DOMAIN}:{PINNED_PORT}"]},
+            f"{TEST_DOMAIN}:{PINNED_PORT}: a port is enforced on a project allow only",
+            id="security-deny",
+        ),
+        pytest.param(
+            {"override": [f"{LAN_HOST}:{PINNED_PORT}"]},
+            f"{LAN_HOST}:{PINNED_PORT}: a port is enforced on a project allow only",
+            id="override",
+        ),
+    ],
+)
+def test_authoring_refuses_a_port_the_ruleset_would_not_enforce(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    tiers: dict[str, list[str]],
+    refused: str,
+) -> None:
+    """A port that cannot hold fails the authoring, and the bundle stays as the launch left it.
+
+    Applied without its port, the entry would open — or deny — the whole
+    host.  So nothing of the refused policy is written: not a tier, not the
+    ruleset the next start would replay.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.mode.refresh("test", [], project_allow=[TEST_DOMAIN])
+    before = {path: path.read_text() for path in (bundle.ruleset, *bundle.policy_dir.iterdir())}
+
+    with pytest.raises(ValueError, match=re.escape(refused)):
+        harness.mode.refresh("test", [], **tiers)
+
+    assert {path: path.read_text() for path in before} == before
+    assert sorted(bundle.policy_dir.iterdir()) == sorted(set(before) - {bundle.ruleset})
+
+
+def test_a_profile_entry_is_held_to_the_same_port_rule(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Profiles compose into the project tier, so a profile's wildcard takes no port either."""
+    harness, _ = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.profiles.compose_profiles.return_value = [f"*.{TEST_DOMAIN}:{PINNED_PORT}"]
+
+    with pytest.raises(ValueError, match="a wildcard names none"):
+        harness.mode.refresh("test", ["custom"])
+    with pytest.raises(ValueError, match="a wildcard names none"):
+        harness.mode.preview(profiles=["custom"])
+
+
+def test_a_localhost_grant_keeps_its_port_in_every_tier(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """``localhost:PORT`` is a preamble port, not a pin: no tier refuses it."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    harness.mode.refresh(
+        "test", [], provider_allow=[LOCALHOST_GRANT], project_allow=[LOCALHOST_GRANT]
+    )
+
+    assert set(bundle.read_effective().localhost_ports()) == {LOCALHOST_GRANT_PORT}
+    assert bundle.read_pinned_allows() == []
+
+
+@pytest.mark.parametrize(
+    ("transition", "kwargs"),
+    [
+        pytest.param("up", {}, id="up"),
+        pytest.param("down", {}, id="down"),
+        pytest.param("down", {"disengaged": True}, id="disengaged"),
+    ],
+)
+def test_a_posture_change_seeds_the_pins_with_the_table_and_notes_them(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    transition: str,
+    kwargs: dict[str, bool],
+) -> None:
+    """The pinned sets hold no learned state: every rebuild seeds them from the bundle.
+
+    They arrive in the transaction that publishes the table, so a LAN host
+    the project allows is never refused between the two — and each posture
+    change puts on record what the table now opens.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_IP1}:{PINNED_PORT}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+
+    getattr(harness.mode, f"shield_{transition}")("test-ctr", **kwargs)
+
+    (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]
+    assert _LAN_HOST_SEED in publication
+    assert _PORT_SEED in publication
+    harness.audit.log_event.assert_any_call("test-ctr", "pinned", dest=LAN_DOMAIN, detail=LAN_HOST)
+
+
+@pytest.mark.parametrize("transition", ["up", "down"])
+def test_a_posture_change_publishes_the_deny_set_with_the_pins(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, transition: str
+) -> None:
+    """The deny sits above the pinned allow, so both arrive with the table.
+
+    A name the project pins resolves to an address the security tier denies.
+    No deny names the name, so its pin stays.  A table that held the pins
+    first would accept the address until the denies arrived, and the
+    connection would outlive them.  The deny is seeded once: a second add of
+    the same element aborts its transaction.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}:{PINNED_PORT}\n")
+    bundle.project_resolved.write_text(f"{TEST_DOMAIN} {TEST_IP1}\n")
+    bundle.write_tier("security_deny", f"-{TEST_IP1}\n")
+
+    getattr(harness.mode, f"shield_{transition}")("test-ctr")
+
+    (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]
+    assert _PORT_SEED in publication
+    assert _pinned_seed("t20_security_deny_v4", TEST_IP1) in publication
+    assert sum("t20_security_deny_v4" in stdin for stdin in _stdins(harness)) == 1
+
+
+def _pinning_a_name(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> tuple[HookModeHarness, StateBundle]:
+    """A running container whose project pins a LAN name, and an address to a port."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.runner.nft_via_nsenter.return_value = ""
+    harness.runner.podman_inspect.return_value = _RUNNING_PID
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_IP1}:{PINNED_PORT}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    return harness, bundle
+
+
+_NFT_REFUSED = ExecError(["nft", "-f", "-"], 1, "Error: Operation not permitted")
+"""An nft failure that says nothing about a set that is not there."""
+
+_NO_TARGET_PID = ExecError(["nsenter", "-t", _NO_PROCESS], 1, "nsenter: no target PID specified")
+"""What nsenter answers for the pid of a container with no process: nft never runs."""
+
+
+def test_a_deny_of_a_pinned_name_takes_its_pin_out_of_the_running_sets(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny wins by name at once: the name's pin leaves the running sets, and the others stay.
+
+    One transaction flushes the pinned sets and seeds what the bundle pins
+    now, so an address that stays pinned never leaves its set.  It runs
+    under the lock, with the overlay entry.  dnsmasq restarts after it.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    order: list[tuple[str, bool]] = []
+    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: order.append(
+        ("swap", _lock_held(bundle))
+    )
+
+    def _restart(_container: str, _state_dir: Path) -> bool:
+        order.append(("dnsmasq", _lock_held(bundle)))
+        return True
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_restart):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    assert _stdins(harness) == [flush_pinned_sets() + _PORT_SEED]
+    assert order == [("swap", True), ("dnsmasq", False)]
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+
+
+def test_an_allow_that_flips_the_deny_of_a_pinned_name_puts_its_pin_back(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny is gone from the overlay, so the name pins again, in the running sets too."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_DOMAIN)
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True):
+        harness.mode.allow_domain("test-ctr", LAN_DOMAIN)
+
+    assert _stdins(harness) == [flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED]
+
+
+@pytest.mark.parametrize(
+    ("verb", "seeds"),
+    [
+        pytest.param("deny_domain", _PORT_SEED, id="deny"),
+        pytest.param("allow_domain", _LAN_HOST_SEED + _PORT_SEED, id="allow"),
+    ],
+)
+def test_a_repeated_name_verb_sends_again_the_swap_that_failed(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, seeds: str
+) -> None:
+    """The bundle holds the change from the first call and says nothing of the running sets.
+
+    So the verb that is repeated cannot read from the bundle that the swap
+    is still owed.  It sends the swap whenever the name has pins to move.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    if verb == "allow_domain":
+        bundle.overlay_set("-", LAN_DOMAIN)
+    swaps: list[str] = []
+
+    def _nft(*_args: str, stdin: str | None = None, **_kwargs: object) -> str:
+        if stdin is not None:
+            swaps.append(stdin)
+            if len(swaps) == 1:
+                raise _NFT_REFUSED
+        return ""
+
+    harness.runner.nft_via_nsenter.side_effect = _nft
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True):
+        with pytest.raises(RuntimeError, match="could not swap the pinned sets"):
+            getattr(harness.mode, verb)("test-ctr", LAN_DOMAIN)
+        getattr(harness.mode, verb)("test-ctr", LAN_DOMAIN)
+
+    assert swaps == [flush_pinned_sets() + seeds] * 2
+
+
+def test_a_name_verb_brings_the_ruleset_that_a_plain_start_replays_in_line(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The OCI hook replays ``ruleset.nft`` as it stands, so a deny takes the pin out of it too.
+
+    The allow that flips the deny writes the pin back.  The file is written
+    under the lock, with the overlay entry.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.mode._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+    written: list[bool] = []
+    rewrite = HookMode._rewrite_replayed_artifacts
+
+    def _noting(mode: HookMode, sd: Path, *, dnsmasq_conf: bool) -> None:
+        written.append(_lock_held(bundle))
+        rewrite(mode, sd, dnsmasq_conf=dnsmasq_conf)
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        mock.patch.object(
+            HookMode, "_rewrite_replayed_artifacts", autospec=True, side_effect=_noting
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+        denied = bundle.ruleset.read_text()
+        harness.mode.allow_domain("test-ctr", LAN_DOMAIN)
+
+    assert _LAN_HOST_SEED not in denied
+    assert _PORT_SEED in denied
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+    assert written == [True, True]
+
+
+@pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(TEST_DOMAIN, id="not-in-the-project-tier"),
+        pytest.param(TEST_DOMAIN2, id="allowed-at-a-public-address"),
+    ],
+)
+def test_a_name_that_moves_no_pin_sends_nft_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, name: str
+) -> None:
+    """A name the project does not pin: the overlay and dnsmasq take the change, the ruleset none.
+
+    A project allow without a port pins private addresses only, so one at a
+    public address has no pin to move either.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_DOMAIN2}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP3}\n")
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart:
+        getattr(harness.mode, verb)("test-ctr", name)
+
+    harness.runner.nft_via_nsenter.assert_not_called()
+    assert not bundle.ruleset.exists()
+    restart.assert_called_once()
+
+
+def test_a_deny_finds_no_pinned_sets_on_a_ruleset_that_declares_none(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A quarantine, or a table from before the pinned allow, holds no pin: nothing to swap."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NO_SUCH_SET
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart:
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    restart.assert_called_once()
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(_NFT_REFUSED, id="nft-fails"),
+        pytest.param(OSError("No such file or directory: nsenter"), id="nft-does-not-run"),
+    ],
+)
+def test_a_deny_says_when_nft_cannot_swap_the_pinned_sets(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, failure: Exception
+) -> None:
+    """The deny is on record and dnsmasq sinkholes the name; the error says what still holds.
+
+    Only nft's own answer says that a set is not there: a command that did
+    not run says nothing about the ruleset, whatever its error reads.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = failure
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart,
+        pytest.raises(
+            RuntimeError,
+            match=f"pinned allow of {LAN_DOMAIN} changed in the bundle.*next shield up or down"
+            ".*could not swap the pinned sets of test-ctr's running ruleset.*until then",
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    restart.assert_called_once()
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+    assert _LAN_HOST_SEED not in bundle.ruleset.read_text()
+    assert not _lock_held(bundle)
+
+
+def test_a_deny_of_a_pinned_name_finds_no_pinned_sets_on_a_stopped_container(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No process, no ruleset: the deny is on record, and the next start seeds the pins without it.
+
+    nsenter fails before nft can say that a set is not there, so podman's
+    record decides.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NO_TARGET_PID
+    harness.runner.podman_inspect.return_value = _NO_PROCESS
+
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False) as restart:
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    restart.assert_called_once()
+    assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+    assert LAN_DOMAIN not in [pin.entry for pin in bundle.read_pinned_allows()]
+
+
+def test_a_failed_swap_stands_when_podman_cannot_say_whether_the_container_runs(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Without podman's word the container may run on the earlier pins: the caller hears of it."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    locked = ExecError(["podman", "inspect"], 125, "database is locked")
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+    harness.runner.podman_inspect.side_effect = locked
+    _podman_container_exists_exits(harness, _PODMAN_CANNOT_LOOK)
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        pytest.raises(RuntimeError, match="could not swap the pinned sets of test-ctr's running"),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+
+def test_a_deny_reports_a_failed_swap_and_a_failed_restart_together(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Neither failure hides the other: the caller hears both in one message."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=RuntimeError("dnsmasq dead")),
+        pytest.raises(
+            RuntimeError,
+            match="could not swap the pinned sets.*and dnsmasq could not reload: dnsmasq dead",
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+
+def test_a_failed_restart_alone_reaches_the_caller_as_it_is(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """With the pinned sets in line, a dnsmasq that does not come back is the only thing to say."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    dead = RuntimeError("dnsmasq dead")
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=dead),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+    assert raised.value is dead
+
+
+@pytest.mark.parametrize(
+    ("verb", "action"),
+    [pytest.param("allow_domain", "+", id="allow"), pytest.param("deny_domain", "-", id="deny")],
+)
+def test_a_name_verb_fails_on_a_running_container_whose_dnsmasq_is_gone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, action: str
+) -> None:
+    """The entry is on record, but no resolver serves it: the verb does not pass for a success."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False),
+        pytest.raises(RuntimeError, match="no dnsmasq runs for test-ctr"),
+    ):
+        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
+
+    assert bundle.policy_live.read_text() == f"{action}{TEST_DOMAIN}\n"
+
+
+def test_a_deny_reports_a_failed_swap_and_a_dnsmasq_that_is_gone_together(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A dnsmasq that is gone is a failed restart like any other: it joins the failed swap."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False),
+        pytest.raises(
+            RuntimeError,
+            match="could not swap the pinned sets.*and dnsmasq could not reload: no dnsmasq runs",
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+
+
+def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny took the pin by name, so its lift returns it — once the deny set let go."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    assert [pin.entry for pin in bundle.read_pinned_allows()] == [f"{TEST_IP1}:{PINNED_PORT}"]
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    *deletes, swap = harness.runner.nft_via_nsenter.call_args_list
+    assert [call.args[1] for call in deletes] == ["delete"]
+    assert swap.kwargs["stdin"] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
+
+
+def test_lift_deny_by_a_name_puts_back_the_pin_of_an_address_that_it_dropped(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A lift drops the deny of each address the name has now, and a project allow may pin one.
+
+    The project tier does not name the lifted name at all, so only the
+    entries that were dropped say that a pin is back.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", TEST_IP1)
+    assert [pin.entry for pin in bundle.read_pinned_allows()] == [LAN_DOMAIN]
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane"),
+    ):
+        harness.mode.lift_deny("test-ctr", TEST_DOMAIN, [TEST_IP1])
+
+    assert _stdins(harness)[-1] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
+
+
+def test_lift_deny_of_a_target_without_a_pin_leaves_the_pinned_sets_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No pin moved, so nothing is swapped, and no failed swap can be reported for the target."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", RFC1918_HOST)
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        harness.mode.lift_deny("test-ctr", RFC1918_HOST, [RFC1918_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    assert not any(_stdins(harness))
+
+
+def test_lift_deny_says_when_nft_cannot_put_the_pin_back(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny is lifted in the bundle and in the deny set; the caller hears the pin is not back."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        pytest.raises(RuntimeError, match=f"pinned allow of {LAN_DOMAIN} changed in the bundle"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [])
+
+    assert bundle.policy_live.read_text() == ""
+
+
+def test_lift_deny_on_a_stopped_container_swaps_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing runs: the next start seeds the pin from the bundle, which holds it again."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", LAN_DOMAIN)
+
+    with mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.OFFLINE):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [])
+
+    assert posture is ShieldState.OFFLINE
+    harness.runner.nft_via_nsenter.assert_not_called()
+    assert LAN_DOMAIN in [pin.entry for pin in bundle.read_pinned_allows()]
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
+def test_preview_pins_the_literals_and_leaves_the_names_out(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, down: bool
+) -> None:
+    """A preview resolves nothing, so it pins what needs no answer: the literals.
+
+    A literal with a port joins the pair set and stays out of the t40 seed,
+    which would open the rest of its host.
+    """
+    harness = make_hook_mode(config=make_config(), ruleset=RulesetBuilder())
+    harness.profiles.compose_profiles.return_value = [
+        LAN_HOST,
+        f"{TEST_IP1}:{PINNED_PORT}",
+        f"{LAN_DOMAIN}:{PINNED_PORT}",
+        TEST_IP2,
+    ]
+
+    ruleset = harness.mode.preview(down=down, profiles=["custom"])
+
+    assert _LAN_HOST_SEED in ruleset
+    assert _PORT_SEED in ruleset
+    assert _pinned_seed("t40_project_allow_v4", LAN_HOST, TEST_IP2) in ruleset
+    assert LAN_DOMAIN not in ruleset
+    harness.dns.resolve_names_and_cache.assert_not_called()
+
+
+# ── reload: a restart's policy on a container that keeps running ─────────
+
+_DNSMASQ_RELAUNCH = "dnsmasq relaunch"
+"""The step a reload's dnsmasq relaunch leaves in the order ``_reload`` records."""
+
+_WINDOW_ARMED = f"add element {NFT_TABLE} bypass_window_v4"
+"""What a transaction that opens the timed window carries."""
+
+_QUARANTINE_GUARD = f"flush set {NFT_TABLE} bypass_window_v4\n"
+"""How a reload's rebuild opens: nft fails the line, and the rebuild with it, on a quarantined table."""
+
+
+def _reload(
+    harness: HookModeHarness,
+    posture: ShieldState,
+    *,
+    window: int | None = None,
+    dnsmasq_runs: bool = True,
+    dnsmasq_fault: Exception | None = None,
+    resolved: ShieldState | None = None,
+    locked: ShieldState | None = None,
+    **tiers: tuple[str, ...],
+) -> tuple[ShieldState, list[str]]:
+    """Reload *harness*'s container while it holds *posture*; the result, and what ran in order.
+
+    A step is ``_DNSMASQ_RELAUNCH``, or the stdin of one nft transaction.
+    *dnsmasq_fault* is what the relaunch raises, for a dnsmasq that does not
+    come back.  *resolved* is the posture the container holds once the names are
+    resolved, for a posture that changed in that time.  *locked* is the
+    posture it holds when the reload takes the lock for its rebuild, for one
+    that changed while dnsmasq restarted.
+    """
+    steps: list[str] = []
+
+    def _nft(_container: str, *_args: str, **kwargs: str) -> str:
+        if stdin := kwargs.get("stdin"):
+            steps.append(stdin)
+        return ""
+
+    def _relaunch(_container: str, _state_dir: Path) -> bool:
+        steps.append(_DNSMASQ_RELAUNCH)
+        if dnsmasq_fault is not None:
+            raise dnsmasq_fault
+        return dnsmasq_runs
+
+    harness.runner.nft_via_nsenter.side_effect = _nft
+    harness.profiles.compose_profiles.return_value = []
+    held = resolved or posture
+    reading = ShieldReading(state=locked or held, bypass_remaining=window)
+    with (
+        mock.patch.object(
+            HookMode, "confirmed_posture", side_effect=[posture, held, locked or held]
+        ),
+        mock.patch.object(HookMode, "inspect", return_value=reading),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_relaunch),
+    ):
+        return harness.mode.reload("test-ctr", [], **tiers), steps
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication", "disengaged"),
+    [
+        pytest.param(ShieldState.UP, "up ruleset", None, id="up"),
+        pytest.param(ShieldState.DOWN, "down ruleset", False, id="down"),
+        pytest.param(ShieldState.DISENGAGED, "down ruleset", True, id="disengaged"),
+    ],
+)
+def test_reload_rebuilds_a_running_container_in_the_posture_it_holds(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str,
+    disengaged: bool | None,
+) -> None:
+    """A reload never changes the posture: the table is rebuilt as what it was.
+
+    dnsmasq takes the new config first, so nothing it learns into the new
+    allow sets comes from the old one.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, posture, project_allow=(TEST_DOMAIN,))
+
+    assert held is posture
+    (rebuild,) = [i for i, step in enumerate(steps) if publication in step]
+    assert steps.index(_DNSMASQ_RELAUNCH) < rebuild
+    assert not any(
+        other in step for step in steps for other in {"up ruleset", "down ruleset"} - {publication}
+    )
+    if disengaged is not None:
+        harness.ruleset.build_down.assert_called_once_with(disengaged=disengaged)
+
+
+def test_reload_authors_the_bundle_again_and_resolves_every_name_afresh(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The caller's tiers replace the bundle's, and no cache is trusted for being fresh.
+
+    A restart within the hour keeps a fresh cache; a reload is the operator
+    asking for the policy as it stands now, DNS included.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
+    bundle.write_tier("override", f"+{TEST_DOMAIN2}\n")
+
+    _reload(harness, ShieldState.UP, project_allow=(LAN_DOMAIN,), security_deny=(VAULT_HOST,))
+
+    effective = bundle.read_effective()
+    assert [e.target for e in effective.project_allow] == [LAN_DOMAIN]
+    assert [e.target for e in effective.security_deny] == [VAULT_HOST]
+    assert effective.override == []
+    resolutions = harness.dns.resolve_names_and_cache.call_args_list
+    assert resolutions
+    assert all(call.kwargs["force"] for call in resolutions)
+
+
+def test_reload_opens_a_lan_host_the_project_now_allows(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The case a reload exists for: an allow added to the project reaches the running task."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    _host_answers(harness, bundle, {LAN_DOMAIN: LAN_HOST})
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(LAN_DOMAIN,))
+
+    (publication,) = [step for step in steps if "up ruleset" in step]
+    assert _LAN_HOST_SEED in publication
+
+
+@pytest.mark.parametrize(
+    "posture", [ShieldState.UP, ShieldState.DOWN, ShieldState.DISENGAGED], ids=lambda p: p.value
+)
+def test_reload_carries_nothing_that_the_container_learned_under_the_old_policy(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, posture: ShieldState
+) -> None:
+    """An address learned through an allow the policy dropped never enters the new table.
+
+    Every other rebuild copies the allow sets from the table it replaces.
+    A reload must not: the address would be accepted again until a later
+    step took it out, and for good when that step failed.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    learned = [("t40_project_allow_v4", TEST_IP99, "")]
+
+    with mock.patch.object(HookMode, "_snapshot_allow_sets", return_value=learned):
+        _held, steps = _reload(harness, posture)
+
+    assert not any(TEST_IP99 in step for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication"),
+    [
+        pytest.param(ShieldState.DOWN, "down ruleset", id="down"),
+        pytest.param(ShieldState.DISENGAGED, "down ruleset", id="disengaged"),
+    ],
+)
+def test_reload_seeds_the_allow_sets_of_a_lowered_shield_with_its_table(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str,
+) -> None:
+    """A lowered shield tags by the allow sets what a raised one would accept.
+
+    Its ordinary rebuild copies them from the table it replaces.  A reload
+    copies nothing, so it seeds them from the new policy, in the
+    transaction that publishes the table: no connection to an allowed
+    address is recorded as accepted only because the shield is down.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.ruleset.add_elements_dual.side_effect = add_elements_dual
+
+    _held, steps = _reload(harness, posture, project_allow=(TEST_IP1,))
+
+    (seeded,) = [step for step in steps if add_elements_dual([TEST_IP1]) in step]
+    assert publication in seeded
+
+
+def test_reload_seeds_the_allow_sets_of_a_raised_shield_once(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A raised shield gets the seeds of the new policy from its rebuild, and from no step after."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.ruleset.add_elements_dual.side_effect = add_elements_dual
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(TEST_IP1,))
+
+    assert [add_elements_dual([TEST_IP1]) in step for step in steps].count(True) == 1
+
+
+def test_reload_leaves_a_quarantined_ruleset_as_it_is(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Quarantine reads no policy: the bundle and dnsmasq take the new one, the table stays."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, ShieldState.QUARANTINE, project_allow=(TEST_DOMAIN,))
+
+    assert held is ShieldState.QUARANTINE
+    assert steps == [_DNSMASQ_RELAUNCH]
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+def test_reload_of_a_stopped_container_authors_the_bundle_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing runs to rebuild: the bundle waits for the next start, as after a refresh."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, ShieldState.OFFLINE, project_allow=(TEST_DOMAIN,))
+
+    assert held is ShieldState.OFFLINE
+    assert steps == []
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+@pytest.mark.parametrize(
+    ("posture", "resolved", "publication"),
+    [
+        pytest.param(ShieldState.DOWN, ShieldState.UP, "up ruleset", id="raised"),
+        pytest.param(ShieldState.UP, ShieldState.DOWN, "down ruleset", id="lowered"),
+        pytest.param(ShieldState.UP, ShieldState.QUARANTINE, None, id="quarantined"),
+    ],
+)
+def test_reload_keeps_the_posture_the_container_holds_once_the_names_are_resolved(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    resolved: ShieldState,
+    publication: str | None,
+) -> None:
+    """The names take seconds to resolve: a posture changed in that time is the one kept.
+
+    The posture the reload started under must not come back.  That would
+    lower a shield the operator raised, or lift a quarantine.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(harness, posture, resolved=resolved)
+
+    assert held is resolved
+    rebuilds = [step for step in steps if "up ruleset" in step or "down ruleset" in step]
+    assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+
+
+@pytest.mark.parametrize(
+    ("posture", "locked", "publication"),
+    [
+        pytest.param(ShieldState.DOWN, ShieldState.UP, "up ruleset", id="raised"),
+        pytest.param(ShieldState.UP, ShieldState.DOWN, "down ruleset", id="lowered"),
+        pytest.param(ShieldState.UP, ShieldState.DISENGAGED, "down ruleset", id="disengaged"),
+        pytest.param(ShieldState.UP, ShieldState.QUARANTINE, None, id="quarantined"),
+        pytest.param(ShieldState.UP, ShieldState.OFFLINE, None, id="stopped"),
+    ],
+)
+def test_reload_rebuilds_in_the_posture_it_finds_under_the_lock(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    locked: ShieldState,
+    publication: str | None,
+) -> None:
+    """dnsmasq takes a moment to restart: a posture verb that got in before the rebuild is kept.
+
+    The rebuild reads the posture under the lock that every posture verb
+    takes.  So nothing but a quarantine lands between that reading and the
+    publication, and the rebuild fails on a quarantine.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with mock.patch.object(HookMode, "_sync_dns_plane") as sync:
+        held, steps = _reload(harness, posture, locked=locked)
+
+    assert held is locked
+    rebuilds = [step for step in steps if "up ruleset" in step or "down ruleset" in step]
+    assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+    assert (steps == [_DNSMASQ_RELAUNCH]) is (publication is None)
+    assert sync.call_count == (publication is not None)  # dnsmasq follows a rebuild, and no other
+
+
+@pytest.mark.parametrize(
+    ("posture", "window"),
+    [
+        pytest.param(ShieldState.UP, 120, id="raised"),
+        pytest.param(ShieldState.DOWN, None, id="lowered"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tier", "restarts"),
+    [
+        pytest.param(DnsTier.DNSMASQ_LIVE, 1, id="dnsmasq"),
+        pytest.param(DnsTier.LOOKUP, 0, id="lookup"),
+    ],
+)
+def test_reload_is_one_authoring_that_rebuilds_as_one_change(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    tier: DnsTier,
+    restarts: int,
+    posture: ShieldState,
+    window: int | None,
+) -> None:
+    """A second reload waits for all of it; a live verb waits for the rebuild alone.
+
+    The lookups, the dnsmasq restart and the DNS sync are slow, and the lock
+    is free for all three.  A tier that pins names resolves nothing again
+    inside the rebuild, of a raised shield or of a lowered one.  The posture
+    and the window are read under the lock, and every nft step from the
+    rebuild to the window runs under that one holding.
+    """
+    harness, bundle = _transition_harness(make_hook_mode, make_config, tier)
+    harness.profiles.compose_profiles.return_value = []
+    seen: list[tuple[str, bool, bool]] = []
+
+    def _noting(step: str, answer: object) -> Callable[..., object]:
+        def _run(*_args: object, **_kwargs: object) -> object:
+            seen.append((step, _lock_held(bundle), _authoring(bundle)))
+            return answer
+
+        return _run
+
+    reading = ShieldReading(state=posture, bypass_remaining=window)
+    harness.dns.resolve_names_and_cache.side_effect = _noting("lookup", None)
+    harness.dns.resolve_and_cache.side_effect = _noting("lookup", [])
+    harness.runner.nft_via_nsenter.side_effect = _noting("nft", "")
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", side_effect=_noting("posture", posture)),
+        mock.patch.object(HookMode, "inspect", side_effect=_noting("window", reading)),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=_noting("dnsmasq", True)),
+        mock.patch.object(HookMode, "_sync_dns_plane", side_effect=_noting("sync", None)),
+    ):
+        harness.mode.reload("test-ctr", [], project_allow=(LAN_DOMAIN,))
+
+    def _locks(step: str) -> list[tuple[bool, bool]]:
+        return [(held, alone) for name, held, alone in seen if name == step]
+
+    assert set(_locks("lookup")) == {(False, True)}
+    assert _locks("dnsmasq") == [(False, True)] * restarts
+    assert _locks("sync") == [(False, True)]
+    assert _locks("posture") == [(False, True), (False, True), (True, True)]
+    assert set(_locks("window")) == {(True, True)}
+    assert len(_locks("nft")) >= 2 + (window is not None)  # the rebuild, its check, the window
+    assert set(_locks("nft")) == {(True, True)}
+    assert not _lock_held(bundle)
+    assert not _authoring(bundle)
+
+
+def test_reload_of_a_container_that_stopped_meanwhile_leaves_it_the_bundle(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing runs any more when the names are resolved: no dnsmasq to relaunch, no table."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, steps = _reload(
+        harness, ShieldState.UP, resolved=ShieldState.OFFLINE, project_allow=(TEST_DOMAIN,)
+    )
+
+    assert held is ShieldState.OFFLINE
+    assert steps == []
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+def test_reload_says_when_the_ruleset_became_unreadable_after_the_bundle_was_written(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The refusal no longer claims that nothing changed: the bundle holds the new policy."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(RuntimeError, match=f"the ruleset stays as it is; {_RESTART_APPLIES}"):
+        _reload(harness, ShieldState.UP, resolved=ShieldState.ERROR, project_allow=(TEST_DOMAIN,))
+
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+    assert _stdins(harness) == []
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication"),
+    [
+        pytest.param(ShieldState.UP, "up ruleset", id="up"),
+        pytest.param(ShieldState.DOWN, "down ruleset", id="down"),
+        pytest.param(ShieldState.DISENGAGED, "down ruleset", id="disengaged"),
+    ],
+)
+def test_reload_rebuilds_in_a_transaction_that_fails_on_a_quarantine(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str,
+) -> None:
+    """A quarantine can land after the posture was read, and it takes no lock.
+
+    So the rebuild is made to fail on it: nft applies a transaction whole or
+    not at all, and the first line names a set a quarantined table lacks.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    _held, steps = _reload(harness, posture)
+
+    (rebuild,) = [step for step in steps if publication in step]
+    assert rebuild.startswith(_QUARANTINE_GUARD)
+
+
+@pytest.mark.parametrize(
+    ("transition", "kwargs"),
+    [
+        pytest.param("up", {}, id="up"),
+        pytest.param("down", {}, id="down"),
+        pytest.param("down", {"disengaged": True}, id="disengaged"),
+    ],
+)
+def test_an_operators_posture_change_replaces_a_quarantine(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    transition: str,
+    kwargs: dict[str, bool],
+) -> None:
+    """``shield up`` and ``down`` are how a quarantine is lifted: their rebuild carries no guard."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.QUARANTINE):
+        getattr(harness.mode, f"shield_{transition}")("test-ctr", **kwargs)
+
+    (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]
+    assert publication.startswith(f"delete table {NFT_TABLE}\n")
+
+
+def _reload_with_a_failing_step(
+    harness: HookModeHarness,
+    step: str,
+    error: Exception,
+    *,
+    quarantined: bool,
+    dnsmasq_runs: bool = True,
+) -> ShieldState:
+    """Reload an UP container with an open window while ``HookMode.<step>`` raises *error*.
+
+    With *quarantined* the table reads QUARANTINE from the failure on, as it
+    does when a quarantine is what made the step fail.
+    """
+    failed = False
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        nonlocal failed
+        failed = True
+        raise error
+
+    def _read(_container: str) -> ShieldReading:
+        if failed and quarantined:
+            return ShieldReading(state=ShieldState.QUARANTINE, bypass_remaining=None)
+        return ShieldReading(state=ShieldState.UP, bypass_remaining=120)
+
+    harness.profiles.compose_profiles.return_value = []
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "inspect", side_effect=_read),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=dnsmasq_runs),
+        mock.patch.object(HookMode, step, side_effect=_fail),
+    ):
+        return harness.mode.reload("test-ctr", [])
+
+
+_NO_SUCH_SET = ExecError(["nft", "-f", "-"], 1, "Error: No such file or directory")
+"""What nft answers a transaction that names a set, on a table that declares none."""
+
+_RESTART_APPLIES = "the bundle holds the new policy, and a restart of the container applies it"
+"""How every failure of a reload after its authoring ends: what it leaves, and the way out."""
+
+
+@pytest.mark.parametrize(
+    ("step", "error"),
+    [
+        pytest.param("shield_up", _NO_SUCH_SET, id="rebuild"),
+        pytest.param("arm_window", RuntimeError("the window opens only in UP"), id="window"),
+    ],
+)
+def test_reload_returns_a_quarantine_that_landed_while_it_worked(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    step: str,
+    error: Exception,
+) -> None:
+    """From the rebuild on, every step fails on a quarantined table, and the quarantine holds.
+
+    It is then the posture the container holds, and the reload returns it,
+    as it does for a quarantine it found.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held = _reload_with_a_failing_step(harness, step, error, quarantined=True)
+
+    assert held is ShieldState.QUARANTINE
+
+
+def test_reload_reports_a_rebuild_that_failed_on_no_quarantine(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Only a quarantine explains a failed rebuild away: any other failure reaches the caller.
+
+    It says the way out.  It does not say that the old ruleset stands: a
+    step can fail after the new table is in place.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(RuntimeError, match=_RESTART_APPLIES) as raised:
+        _reload_with_a_failing_step(harness, "shield_up", _NO_SUCH_SET, quarantined=False)
+
+    assert raised.value.__cause__ is _NO_SUCH_SET
+    assert "stays as it is" not in str(raised.value)
+
+
+def test_reload_reports_a_failed_rebuild_and_a_dnsmasq_that_is_gone_together(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Neither failure hides the other: the caller hears both in one message."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(
+        RuntimeError,
+        match=f"the rebuild of test-ctr's ruleset failed.*{_RESTART_APPLIES}; and no dnsmasq runs",
+    ):
+        _reload_with_a_failing_step(
+            harness, "shield_up", _NO_SUCH_SET, quarantined=False, dnsmasq_runs=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("dnsmasq_runs", "said"),
+    [
+        pytest.param(True, "dnsmasq dead", id="the-second-restart-alone"),
+        pytest.param(False, "no dnsmasq runs for test-ctr", id="the-first-fault-is-kept"),
+    ],
+)
+def test_reload_fails_when_the_restart_after_the_rebuild_fails(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    dnsmasq_runs: bool,
+    said: str,
+) -> None:
+    """A config that changed while the reload worked needs a second restart: its failure is no warning.
+
+    The reload would return with a dnsmasq that the restart left dead.  An
+    earlier fault of dnsmasq stays the one that the caller hears.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    dead = RuntimeError("dnsmasq dead")
+
+    with (
+        mock.patch.object(HookMode, "_sync_dns_plane", side_effect=dead) as sync,
+        pytest.raises(RuntimeError, match=f"{said}.*; the reload did the rest: {_RESTART_APPLIES}"),
+    ):
+        _reload(harness, ShieldState.UP, dnsmasq_runs=dnsmasq_runs)
+
+    assert sync.call_args.kwargs == {"strict": True}
+    assert any("up ruleset" in step for step in _stdins(harness))
+
+
+def test_reload_refuses_a_ruleset_it_does_not_recognise_before_anything_changes(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A posture that cannot be read cannot be kept, so neither the bundle nor the table moves."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
+
+    with pytest.raises(RuntimeError, match="nothing was changed"):
+        _reload(harness, ShieldState.ERROR, project_allow=(TEST_DOMAIN2,))
+
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+    assert _stdins(harness) == []
+    harness.dns.resolve_names_and_cache.assert_not_called()
+
+
+def _reload_where_podman_cannot_say(
+    harness: HookModeHarness, *, readings_before: int
+) -> RuntimeError:
+    """Reload *harness*'s container, with podman unable to say whether it runs at one reading.
+
+    *readings_before* postures are read from the ruleset first; the next one
+    comes back empty, and podman's own record cannot be read either.  The error
+    the reload raises is returned.
+    """
+    locked = ExecError(["podman", "inspect"], 125, "database is locked")
+    harness.runner.podman_inspect.side_effect = locked
+    _podman_container_exists_exits(harness, _PODMAN_CANNOT_LOOK)
+    harness.runner.nft_via_nsenter.return_value = ""
+    harness.profiles.compose_profiles.return_value = []
+    readings = [ShieldState.DOWN] * readings_before + [ShieldState.OFFLINE]
+    with (
+        mock.patch.object(HookMode, "shield_state", side_effect=readings),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        pytest.raises(RuntimeError, match="podman cannot say whether it is running") as ctx,
+    ):
+        harness.mode.reload("test-ctr", [])
+    return ctx.value
+
+
+def test_reload_says_nothing_was_changed_when_podman_cannot_say_at_its_first_reading(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Before the bundle is written the reload can simply be tried again, and the error says so."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
+
+    error = _reload_where_podman_cannot_say(harness, readings_before=0)
+
+    assert str(error).endswith("nothing was changed, so try again")
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+@pytest.mark.parametrize(
+    "readings_before",
+    [
+        pytest.param(1, id="the-reading-after-the-refresh"),
+        pytest.param(2, id="the-reading-in-the-rebuild-step"),
+    ],
+)
+def test_reload_says_the_bundle_was_written_when_podman_cannot_say_at_a_later_reading(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, readings_before: int
+) -> None:
+    """After the bundle is written the error ends with what the reload had changed by then."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    error = _reload_where_podman_cannot_say(harness, readings_before=readings_before)
+
+    assert str(error).endswith(_BUNDLE_ALONE_CHANGED)
+    assert "nothing was changed" not in str(error)
+
+
+def test_reload_refuses_a_port_it_would_not_enforce_and_leaves_the_table_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The authoring refusal holds for a reload: no tier is written and nothing is rebuilt."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(ValueError, match="not on a subnet"):
+        _reload(harness, ShieldState.UP, project_allow=(f"{TEST_NET1}:{PINNED_PORT}",))
+
+    assert bundle.read_effective().project_allow == []
+    assert _stdins(harness) == []
+
+
+def test_reload_keeps_an_open_window_for_the_time_it_had_left(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The rebuild closes the timed window; the reload opens it again, never for longer."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    _held, steps = _reload(harness, ShieldState.UP, window=120)
+
+    armed = re.search(rf"bypass_window_v4 {{ {re.escape(ANY_IPV4)} timeout (\d+)s }}", steps[-1])
+    assert armed is not None
+    assert 1 <= int(armed.group(1)) <= 120
+    assert "up ruleset" in steps[-2]
+
+
+@pytest.mark.parametrize("window", [None, 0], ids=["none-open", "last-second"])
+def test_reload_arms_no_window_that_was_not_open(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, window: int | None
+) -> None:
+    """No window before, none after — and one in its last second is left to close."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    _held, steps = _reload(harness, ShieldState.UP, window=window)
+
+    assert not any(_WINDOW_ARMED in step for step in steps)
+
+
+def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Under a second left after the rebuild is no window: ``timeout 0s`` is no timeout at all."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    clock = itertools.chain([100.0], itertools.repeat(100.5))
+
+    with mock.patch("terok_shield.hooks.mode.time.monotonic", side_effect=clock):
+        _held, steps = _reload(harness, ShieldState.UP, window=1)
+
+    assert not any(_WINDOW_ARMED in step for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication"),
+    [
+        pytest.param(ShieldState.UP, "up ruleset", id="up"),
+        pytest.param(ShieldState.DOWN, "down ruleset", id="down"),
+        pytest.param(ShieldState.QUARANTINE, None, id="quarantine"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("dnsmasq", "said"),
+    [
+        pytest.param({"dnsmasq_runs": False}, "no dnsmasq runs for test-ctr", id="none-runs"),
+        pytest.param({"dnsmasq_fault": RuntimeError("dnsmasq dead")}, "dnsmasq dead", id="dead"),
+        pytest.param(
+            {"dnsmasq_fault": ExecError(["dnsmasq"], 2, "bad option")}, "bad option", id="no-start"
+        ),
+        pytest.param(
+            {"dnsmasq_fault": OSError("No space left on device")}, "No space left", id="no-config"
+        ),
+    ],
+)
+def test_reload_rebuilds_and_then_fails_when_dnsmasq_does_not_take_the_new_config(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str | None,
+    dnsmasq: dict[str, Any],
+    said: str,
+) -> None:
+    """A dnsmasq that is gone, or does not come back, does not stop the rebuild.
+
+    The firewall follows the policy either way.  But a reload that returned
+    would report as live a policy that no resolver serves, and a retry after
+    a failed restart finds no PID file: it must not pass for a recovery.  So
+    the reload fails after the rebuild, and says the way out.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    with pytest.raises(
+        RuntimeError, match=f"{said}.*; the reload did the rest: {_RESTART_APPLIES}"
+    ):
+        _reload(harness, posture, **dnsmasq)
+
+    rebuilds = [s for s in _stdins(harness) if "up ruleset" in s or "down ruleset" in s]
+    assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+
+
+def test_reload_of_a_container_that_stopped_before_the_rebuild_asks_for_no_dnsmasq(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A stopped container runs no dnsmasq, and its next start launches one: nothing failed."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, _steps = _reload(harness, ShieldState.UP, locked=ShieldState.OFFLINE, dnsmasq_runs=False)
+
+    assert held is ShieldState.OFFLINE
+
+
+def test_reload_relaunches_no_dnsmasq_on_a_tier_that_runs_none(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The lookup tier resolves on the host: the rebuild is all a reload has to apply."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    harness.dns.resolve_and_cache.return_value = []
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(TEST_DOMAIN,))
+
+    assert _DNSMASQ_RELAUNCH not in steps
+    assert any("up ruleset" in step for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("launched_on", "callers_runtime"),
+    [
+        pytest.param(DNSMASQ_BIND_KRUN, ShieldRuntime.DEFAULT, id="krun-guest"),
+        pytest.param(DNSMASQ_BIND_DEFAULT, ShieldRuntime.KRUN, id="default-runtime"),
+    ],
+)
+def test_authoring_again_keeps_the_listen_address_that_the_container_launched_with(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    launched_on: str,
+    callers_runtime: ShieldRuntime,
+) -> None:
+    """A refresh or a reload does not take the dnsmasq listen address from its caller's runtime.
+
+    The container keeps the address of its launch.  A krun guest cannot
+    reach the loopback of the netns, and a netns that was launched on
+    the loopback carries no link-local address for dnsmasq to bind.  So
+    a caller whose config names another runtime must not move it: the
+    relaunched dnsmasq and ``resolv.conf`` stay where the container
+    looks.
+    """
+    config = make_config(runtime=callers_runtime)
+    harness = make_hook_mode(config=config)
+    harness.profiles.compose_profiles.return_value = []
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.dnsmasq_conf.write_text(f"listen-address={launched_on}\n")
+
+    harness.mode.refresh("test-ctr", [], project_allow=(TEST_DOMAIN,))
+
+    assert dnsmasq.listen_address(bundle.state_dir) == launched_on
+    assert bundle.resolv_conf.read_text().startswith(f"nameserver {launched_on}\n")
+
+
+@pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP])
+def test_authoring_again_leaves_an_unchanged_resolv_conf_untouched(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> None:
+    """A running container has its ``resolv.conf`` bind-mounted: a reload must not blank it.
+
+    The file keeps its inode and is not rewritten when it already says the
+    same, so a lookup in the container never reads it half-written.
+    """
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, tier)
+    harness.dns.resolve_and_cache.return_value = []
+    harness.mode.refresh("test-ctr", [], project_allow=(TEST_DOMAIN,))
+    before = bundle.resolv_conf.stat()
+
+    harness.mode.refresh("test-ctr", [], project_allow=(TEST_DOMAIN, TEST_DOMAIN2))
+
+    after = bundle.resolv_conf.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)

@@ -187,6 +187,22 @@ Changes take effect immediately. The allow is persisted to the `policy/live`
 overlay (as a `+` line) and survives `down`/`up` posture cycles. If you denied
 the target earlier, the allow flips that verdict automatically.
 
+A live `allow` opens a whole host. A target with a port (`host:22`) is refused:
+a port is enforced on a project allow only, which the launch pins — see
+[the pinned allow](../security.md#the-pinned-allow). A target that is a private
+address, or resolves to one, is refused too: the allow sets sit below the
+private-range rejects, so the allow would open nothing. List such a host in a
+profile, or grant an [override](#override).
+
+One thing the allow still does for such a target: it lifts your own runtime
+deny of it. A deny sits above the pinned allow, so a host that a profile lists
+stays refused while your `deny` holds it. The allow takes that deny back and
+grants nothing: the host is as reachable as it was before the deny. The verb
+says so and exits zero, and the audit log records `deny_lifted`. The lift takes
+back the deny of the target it is given: lift the deny of a name by that name,
+and the deny of a range by that range. With no such deny, the allow is refused
+as above.
+
 **The security tier is not yours to flip.** A target the t20 security tier
 denies — a vault-relayed provider host the orchestrator keeps the agent from
 reaching directly — is refused, and so is any name under one of its domains
@@ -223,6 +239,13 @@ the new ruleset; on `dnsmasq-live` the rewritten config learns them per query.
 A restart through terok re-derives the whole bundle anyway — the same path
 that carries any runtime allow across a restart.
 
+On a `dnsmasq-*` tier the container's own dnsmasq serves a name. When a
+running container has none (its PID file is gone), an `allow` or a `deny` of a
+name that resolves records the entry and then fails: the error says that
+nothing serves the new config until the next start. Restart the container to
+get its resolver back. A name that resolves to no address fails before that,
+and nothing is recorded.
+
 ## deny
 
 Remove a domain or IP from a running container's allow set.
@@ -234,7 +257,7 @@ terok-shield deny <container> <target>
 | Argument | Description |
 |----------|-------------|
 | `container` | Container name or ID |
-| `target` | Domain name or IP address to deny |
+| `target` | Domain name or IP address to deny — a whole host: a target with a port is refused |
 
 ```bash
 terok-shield deny my-container example.com
@@ -246,6 +269,22 @@ logged but do not prevent the deny from being persisted) and added to the
 `t20_security_deny` set. The deny is recorded as a `-` line in the `policy/live`
 overlay, so it persists across `up`/`down` cycles and container restarts and
 flips any prior allow of the same target.
+
+A deny of a name wins by name too. On a `dnsmasq-*` tier the name itself is
+recorded and sinkholed, and a project allow of that name loses its
+[pin](../security.md#the-pinned-allow) at once: the name stays closed when it
+moves to an address the deny never resolved. On `lookup` and `getent` the
+deny holds the resolved addresses only, and the name keeps its pin: the pin
+is closed at a denied address and open at any other, such as the address
+that a later reload pins. There, deny that address too, or take the entry out
+of the project's allow list. Like an [allow](#allow) of a name, the verb
+fails on a running container whose dnsmasq is gone.
+
+A name that resolves to no address when the deny is given is not denied at
+all: the command fails with `No IPs denied`, and a pin of the name stays.
+Deny the pinned address instead. That closes this address only: the name is
+pinned again at the address it has at the next launch, restart or reload. To
+keep the name closed, take its entry out of the project's allow list.
 
 ## down
 
@@ -275,9 +314,11 @@ the audit log records it as `down` — a task can run down and still be
 
 A t10 override opens one private host or one private range in every
 enforcing posture. Shield logs a CIDR override as a warning. The
-private-range reject sits above the allow tiers, so an allowlist entry does
-not open a private address. The hard-deny floor sits above t10, so no
-override reaches a link-local or IMDS address.
+private-range reject sits above the allow tiers, so a live `allow` refuses a
+private address. A project allow opens one, through the
+[pinned allow](../security.md#the-pinned-allow), in plain DOWN as in UP. The
+hard-deny floor sits above t10, so no override reaches a link-local or IMDS
+address.
 
 On `lookup` and `getent`, a plain `down` prints to stderr the denied names
 whose deny now holds only the addresses they resolved to: down accepts by
@@ -342,9 +383,10 @@ restart, a host process that dies — closes it sooner rather than later.
 Nothing renews it, and there is no host-side deadline to go stale: the
 countdown the bare verb prints is read straight from nft, in whole seconds
 (`nft -T`), from the window's own set. A zero duration (`0s`, `0m`) is
-refused, here and as `bypass_duration`: nft reads `timeout 0s` as *never*,
-which would open a window no countdown reports. Opening the window while one
-is open replaces its countdown, so `--for 1m` also shortens a longer window.
+refused, here and as `bypass_duration`: nft sends `timeout 0s` as no timeout
+at all, which would open a window no countdown reports and nothing closes.
+Opening the window while one is open replaces its countdown, so `--for 1m`
+also shortens a longer window.
 A ruleset holding a window element with no timeout at all is not reported as
 UP — `status` says `error`, and the bare verb refuses to read a window from it
 (`--off` still closes it):

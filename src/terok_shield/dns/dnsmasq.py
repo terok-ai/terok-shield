@@ -74,7 +74,7 @@ def reload(
     domains: list[str],
     *,
     deny_domains: Sequence[str] = (),
-    override_domains: Sequence[str] = (),
+    resolve_only_domains: Sequence[str] = (),
     container: str,
     runner: CommandRunner,
 ) -> bool:
@@ -103,7 +103,8 @@ def reload(
         upstream_dns: Upstream DNS forwarder address.
         domains: Updated domain names for nftset auto-population.
         deny_domains: Denied domain names for DNS-plane NXDOMAIN sinkholes.
-        override_domains: t10 override domains — sinkhole punch-throughs
+        resolve_only_domains: Override and port-allow domains — sinkhole
+            punch-throughs
             (see [`generate_config`][terok_shield.dns.dnsmasq.generate_config]).
         container: Container name — used to enter its netns for the relaunch.
         runner: Command runner that performs the in-netns relaunch.
@@ -124,7 +125,7 @@ def reload(
         upstream_dns,
         domains,
         deny_domains=deny_domains,
-        override_domains=override_domains,
+        resolve_only_domains=resolve_only_domains,
     )
     pid_int = _read_pid(state_dir)
     if pid_int is None:
@@ -159,7 +160,7 @@ def rewrite_config(
     domains: list[str],
     *,
     deny_domains: Sequence[str] = (),
-    override_domains: Sequence[str] = (),
+    resolve_only_domains: Sequence[str] = (),
 ) -> None:
     """Regenerate ``dnsmasq.conf`` from the policy, keeping what the container launched with.
 
@@ -171,15 +172,25 @@ def rewrite_config(
     [`reload`][terok_shield.dns.dnsmasq.reload] relaunches it, a stopped
     container's OCI hook starts dnsmasq from it at the next start.
     """
-    StateBundle(state_dir).dnsmasq_conf.write_text(
+    StateBundle(state_dir).write_dnsmasq_conf(
         _render_config(
             state_dir,
             upstream_dns,
             domains,
             deny_domains=deny_domains,
-            override_domains=override_domains,
+            resolve_only_domains=resolve_only_domains,
         )
     )
+
+
+def listen_address(state_dir: Path) -> str | None:
+    """The address the container's dnsmasq was launched on, as its conf records it.
+
+    The conf is the one record of it: the OCI hook reads the address there
+    to put it on ``lo``.  ``None`` without a conf, or without the line.
+    """
+    conf_path = StateBundle(state_dir).dnsmasq_conf
+    return _extract_listen_address(conf_path.read_text()) if conf_path.is_file() else None
 
 
 def config_is_current(
@@ -188,7 +199,7 @@ def config_is_current(
     domains: list[str],
     *,
     deny_domains: Sequence[str] = (),
-    override_domains: Sequence[str] = (),
+    resolve_only_domains: Sequence[str] = (),
 ) -> bool:
     """Whether ``dnsmasq.conf`` already says what the policy says now.
 
@@ -206,7 +217,7 @@ def config_is_current(
         upstream_dns,
         domains,
         deny_domains=deny_domains,
-        override_domains=override_domains,
+        resolve_only_domains=resolve_only_domains,
     )
     return _config_body(current) == _config_body(wanted)
 
@@ -217,7 +228,7 @@ def _render_config(
     domains: list[str],
     *,
     deny_domains: Sequence[str],
-    override_domains: Sequence[str],
+    resolve_only_domains: Sequence[str],
 ) -> str:
     """The conf text the policy calls for, with the old conf's listen address and logging."""
     bundle = StateBundle(state_dir)
@@ -231,7 +242,7 @@ def _render_config(
         listen_address=_extract_listen_address(old_conf) or DNSMASQ_BIND_DEFAULT,
         log_path=bundle.dnsmasq_log if "log-queries" in old_conf else None,
         deny_domains=deny_domains,
-        override_domains=override_domains,
+        resolve_only_domains=resolve_only_domains,
         populate=tier is not None and tier.live,
     )
 
@@ -291,15 +302,16 @@ def read_denied_domains(state_dir: Path) -> list[str]:
     return StateBundle(state_dir).read_effective().deny_domains()
 
 
-def read_override_domains(state_dir: Path) -> list[str]:
-    """Break-glass (t10) override domains from the composed policy bundle.
+def read_resolve_only_domains(state_dir: Path) -> list[str]:
+    """Names the shield seeds itself: t10 override domains and port-pinned project allows.
 
     Fed to [`generate_config`][terok_shield.dns.dnsmasq.generate_config] as
     sinkhole punch-throughs: an override host is usually *also* denied by
-    t20, and without the punch-through it would NXDOMAIN before its
-    statically seeded t10 set ever saw a packet.
+    t20, and a port allow can sit under a denied parent domain.  Without the
+    punch-through either would NXDOMAIN before its statically seeded set
+    ever saw a packet.
     """
-    return StateBundle(state_dir).read_effective().override_domains()
+    return StateBundle(state_dir).read_effective().resolve_only_domains()
 
 
 # ── Container DNS setup ────────────────────────────────
@@ -316,7 +328,7 @@ def generate_config(
     listen_address: str,
     log_path: Path | None = None,
     deny_domains: Sequence[str] = (),
-    override_domains: Sequence[str] = (),
+    resolve_only_domains: Sequence[str] = (),
     populate: bool = True,
 ) -> str:
     """Generate a complete dnsmasq configuration.
@@ -340,12 +352,13 @@ def generate_config(
         deny_domains: Denied domains, sinkholed in the DNS plane (NXDOMAIN)
             so they fail fast and observably instead of resolving and then
             timing out against the packet filter.
-        override_domains: t10 break-glass override domains — treated as
-            allowed by the sinkhole generator (exact-name denies emit no
-            sinkhole, subdomain-of-denied-ancestor gets a punch-through)
-            without joining the ``--nftset`` population: the override's
-            addresses are statically seeded into the t10 set, the DNS plane
-            only has to keep the name resolvable.
+        resolve_only_domains: t10 break-glass override domains and
+            port-pinned project allows — treated as allowed by the sinkhole
+            generator (exact-name denies emit no sinkhole,
+            subdomain-of-denied-ancestor gets a punch-through) without
+            joining the ``--nftset`` population: their addresses are
+            statically seeded into the t10 set and the pinned sets, the DNS
+            plane only has to keep the names resolvable.
         populate: Emit the ``nftset=`` lines.  False for a dnsmasq built
             without nftset support, which then serves the query log and the
             sinkholes while the allow sets are seeded statically.
@@ -374,7 +387,7 @@ def generate_config(
         except ValueError:
             logger.warning("generate_config: skipping invalid domain entry")
             continue
-    lines += deny_config_lines([*domains, *override_domains], deny_domains, upstream_dns)
+    lines += deny_config_lines([*domains, *resolve_only_domains], deny_domains, upstream_dns)
     return "\n".join(lines) + "\n"
 
 

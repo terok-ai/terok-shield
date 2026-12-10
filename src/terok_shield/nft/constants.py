@@ -15,9 +15,14 @@ NFT_TABLE_NAME = "terok_shield"
 # self-evident.  Tier 00 (hard-deny) is static CIDR ranges, not a set.
 TIER_OVERRIDE = "t10_override"  # tier 10 — break-glass allow, above the deny
 TIER_SECURITY_DENY = "t20_security_deny"  # tier 20 — vault hosts + operator deny
-TIER_PROVIDER_ALLOW = "t30_provider_allow"  # tier 30 — agent/provider egress (executor)
-TIER_PROJECT_ALLOW = "t40_project_allow"  # tier 40 — common sets + git remote + custom
+TIER_PROVIDER_ALLOW = "t30_provider_allow"  # tier 30 — provider egress + curated lists
+TIER_PROJECT_ALLOW = "t40_project_allow"  # tier 40 — the operator's own: git remote + custom
 SET_BYPASS_WINDOW = "bypass_window"  # timed allow-all (kernel-timeout elements)
+# The pinned allow: what the project's own allow list (t40) opens by exact
+# address.  Accepted below the deny set and above PRIVATE_RANGES, so it is how
+# a project reaches a LAN host, and how a ``host:port`` entry opens one port.
+SET_PINNED_ALLOW = "pinned_allow"  # addresses and subnets, every port
+SET_PINNED_PORT_ALLOW = "pinned_port_allow"  # address . port pairs, TCP and UDP
 
 # ── Network defaults ────────────────────────────────────
 # Used as parameter defaults in nft.py and re-exported by config.py.
@@ -86,6 +91,14 @@ SLIRP4NETNS_DNS = "10.0.2.3"  # CIDR base + 3
 DNSMASQ_BIND_DEFAULT = "127.0.0.1"
 DNSMASQ_BIND_KRUN = "169.254.1.3"
 NFT_SET_TIMEOUT_DNSMASQ = "30m"  # set element timeout when dnsmasq manages IPs
+
+# WORKAROUND(nft-no-never-timeout): the timeout of an element that must stay in
+# a set with a default timeout.  nft sends an element's ``timeout 0s`` as no
+# timeout at all, and the kernel then gives the element the default of its
+# set; ``timeout never`` exists only from nft 1.1.1.  So an element that must
+# not expire carries a timeout that outlasts every container, and each
+# rebuild times it afresh.
+NFT_ELEMENT_TIMEOUT_PERMANENT = "3650d"
 
 # Longest element timeout the shield writes, in seconds (~3.2 years).  nft
 # 1.1.6 refuses a seconds literal of 100000000 or more ("value too large"),
