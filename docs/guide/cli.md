@@ -239,6 +239,12 @@ the new ruleset; on `dnsmasq-live` the rewritten config learns them per query.
 A restart through terok re-derives the whole bundle anyway — the same path
 that carries any runtime allow across a restart.
 
+On a `dnsmasq-*` tier the container's own dnsmasq serves a name. When a
+running container has none (its PID file is gone), an `allow` or a `deny` of a
+name records the entry and then fails: the error says that nothing serves the
+new config until the next start. Restart the container to get its resolver
+back.
+
 ## deny
 
 Remove a domain or IP from a running container's allow set.
@@ -267,7 +273,8 @@ A deny of a name wins by name too. On a `dnsmasq-*` tier the name itself is
 recorded and sinkholed, and a project allow of that name loses its
 [pin](../security.md#the-pinned-allow) at once: the name stays closed when it
 moves to an address the deny never resolved. On `lookup` and `getent` the
-deny holds the resolved addresses only.
+deny holds the resolved addresses only. Like an [allow](#allow) of a name,
+the verb fails on a running container whose dnsmasq is gone.
 
 A name that resolves to no address when the deny is given is not denied at
 all: the command fails with `No IPs denied`, and a pin of the name stays.
