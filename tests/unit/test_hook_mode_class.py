@@ -5935,7 +5935,8 @@ def test_a_name_verb_brings_the_ruleset_that_a_plain_start_replays_in_line(
         denied = bundle.ruleset.read_text()
         harness.mode.allow_domain("test-ctr", LAN_DOMAIN)
 
-    assert _LAN_HOST_SEED not in denied and _PORT_SEED in denied
+    assert _LAN_HOST_SEED not in denied
+    assert _PORT_SEED in denied
     assert _LAN_HOST_SEED in bundle.ruleset.read_text()
     assert written == [True, True]
 
