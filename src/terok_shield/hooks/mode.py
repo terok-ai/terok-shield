@@ -309,6 +309,7 @@ class HookMode:
             tier,
             upstream_dns,
             (gw_v4, gw_v6),
+            _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
             provider_allow=provider_allow,
             project_allow=project_allow,
@@ -380,8 +381,12 @@ class HookMode:
         bundle persisted — DNS tier, upstream DNS, network mode, loopback
         ports — rather than re-detecting: the container's mounts and
         annotations were built for those, a fresh detection could disagree
-        with them, and a restart stays free of ``podman info``.  *force*
-        resolves every name again, even into a cache that is still fresh.
+        with them, and a restart stays free of ``podman info``.  The dnsmasq
+        listen address is such a fact, and the dnsmasq config is its record:
+        the caller's runtime does not move it, so a caller that holds
+        another config never points a krun guest at an address it cannot
+        reach.  *force* resolves every name again, even into a cache that is
+        still fresh.
         The refresh is one authoring: no launch, refresh or reload of the
         same bundle runs beside it (``_author_policy``).
 
@@ -408,6 +413,7 @@ class HookMode:
             tier,
             upstream_dns,
             self._gateways,
+            dnsmasq.listen_address(sd) or _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
             provider_allow=provider_allow,
             project_allow=project_allow,
@@ -591,6 +597,7 @@ class HookMode:
         tier: DnsTier,
         upstream_dns: str,
         gateways: tuple[str, str],
+        bind: str,
         *,
         security_deny: Sequence[str],
         provider_allow: Sequence[str],
@@ -625,7 +632,7 @@ class HookMode:
         self._resolve_policy(sd, tier, force=force)
         with bundle.change():
             self._write_ruleset(sd, tier, upstream_dns, *gateways)
-            self._write_dns_artifacts(sd, tier, upstream_dns)
+            self._write_dns_artifacts(sd, tier, upstream_dns, bind)
         self._note_pinned_allows(container, sd)
         self._note_override_refusals(container, sd)
         self._note_rotation_risk(container, sd, posture=None)
@@ -976,7 +983,7 @@ class HookMode:
             )
         )
 
-    def _write_dns_artifacts(self, sd: Path, tier: DnsTier, upstream_dns: str) -> None:
+    def _write_dns_artifacts(self, sd: Path, tier: DnsTier, upstream_dns: str, bind: str) -> None:
         """Write the container's ``resolv.conf`` on every tier, and its
         ``dnsmasq.conf`` on the tiers that run dnsmasq.
 
@@ -988,9 +995,11 @@ class HookMode:
         bind-mounted read-only over the container's ``/etc/resolv.conf`` — see
         ``WORKAROUND(pasta-dns-bind)`` in ``pre_start``.
 
-        - **dnsmasq tiers**: point ``resolv.conf`` at the per-container dnsmasq
-          bind address. dnsmasq forwards to *upstream_dns*; the live tier
-          also adds each resolved address to the allow sets.
+        - **dnsmasq tiers**: point ``resolv.conf`` at *bind*, the per-container
+          dnsmasq listen address: the caller's runtime chooses it at a launch,
+          and the container keeps it from then on. dnsmasq forwards to
+          *upstream_dns*; the live tier also adds each resolved address to
+          the allow sets.
         - **lookup / getent tiers**: no per-container dnsmasq runs, so point
           ``resolv.conf`` straight at *upstream_dns*, the forwarder the
           firewall allows. Name resolution then uses the forwarder. The nft
@@ -999,7 +1008,6 @@ class HookMode:
         """
         bundle = StateBundle(sd)
         if tier.runs_dnsmasq:
-            bind = _dnsmasq_bind(self._config.runtime)
             domains = dnsmasq.read_merged_domains(sd)
             conf = dnsmasq.generate_config(
                 upstream_dns,

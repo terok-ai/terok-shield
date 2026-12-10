@@ -78,7 +78,7 @@ Each container gets an isolated state bundle under `containers/`:
 | `override_resolved.ips` | `pre_start()` / `resolve()` | One line per override name with the addresses it resolved to, seeding `t10_override` (every tier) |
 | `deny_resolved.ips` | `pre_start()` / `resolve()` / `up()` / `down()` | One line per security-tier name with its addresses, seeding `t20_security_deny` — what a live `allow()` may never lift; a name that answers nothing at a refresh keeps its addresses |
 | `live_deny_resolved.ips` | `pre_start()` / `resolve()` / `up()` / `down()` | One line per name denied in `policy/live` with its addresses, also seeding `t20_security_deny` — the operator's own, liftable by `allow()` |
-| `dnsmasq.conf` | `pre_start()` | Generated dnsmasq configuration (dnsmasq tiers) |
+| `dnsmasq.conf` | `pre_start()` | Generated dnsmasq configuration (dnsmasq tiers). Its `listen-address` is the one of the launch: every later rewrite keeps it |
 | `dnsmasq.command` | `pre_start()` | Requested launch command: `dnsmasq` or the configured `dnsmasq_path` |
 | `dnsmasq.pid` | OCI hook | dnsmasq PID for lifecycle management |
 | `dnsmasq.bin` | OCI hook / reload | Selected executable identity for cleanup matching, not future launches |

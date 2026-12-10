@@ -183,6 +183,16 @@ def rewrite_config(
     )
 
 
+def listen_address(state_dir: Path) -> str | None:
+    """The address the container's dnsmasq was launched on, as its conf records it.
+
+    The conf is the one record of it: the OCI hook reads the address there
+    to put it on ``lo``.  ``None`` without a conf, or without the line.
+    """
+    conf_path = StateBundle(state_dir).dnsmasq_conf
+    return _extract_listen_address(conf_path.read_text()) if conf_path.is_file() else None
+
+
 def config_is_current(
     state_dir: Path,
     upstream_dns: str,

@@ -38,6 +38,7 @@ from terok_shield.dns.resolver import DnsResolver
 from terok_shield.hooks.mode import OVERRIDE_NEEDS_RULESET, WINDOW_NEEDS_UP, HookMode, _covered
 from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
+    DNSMASQ_BIND_DEFAULT,
     DNSMASQ_BIND_KRUN,
     NFT_TABLE,
     PASTA_DNS,
@@ -2160,6 +2161,35 @@ class TestPreStartDnsTierBranches:
         assert "127.0.0.1" not in resolv.read_text()
         conf = StateBundle(sd).dnsmasq_conf.read_text()
         assert f"listen-address={DNSMASQ_BIND_KRUN}" in conf
+
+    @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+    def test_a_launch_takes_its_listen_address_from_the_callers_runtime(
+        self,
+        _has_hooks: mock.Mock,
+        monkeypatch: pytest.MonkeyPatch,
+        make_hook_mode: HookModeHarnessFactory,
+        make_config: ConfigFactory,
+    ) -> None:
+        """A launch starts a new container, so the address an earlier one left does not decide.
+
+        Only a refresh keeps the address on record: there the container is
+        the one that was launched with it.
+        """
+        _set_euid(monkeypatch, 0)
+        harness = make_hook_mode(config=make_config(runtime=ShieldRuntime.KRUN))
+        harness.runner.run.side_effect = lambda cmd, **_kw: (
+            _DNSMASQ_VERSION_NFTSET if Path(cmd[0]).name == "dnsmasq" else _MODERN_PODMAN_INFO
+        )
+        harness.runner.has.return_value = True
+        harness.profiles.compose_profiles.return_value = [TEST_DOMAIN]
+        bundle = StateBundle(harness.config.state_dir.resolve())
+        bundle.ensure_dirs()
+        bundle.dnsmasq_conf.write_text(f"listen-address={DNSMASQ_BIND_DEFAULT}\n")
+
+        harness.mode.pre_start("test", ["dev-standard"])
+
+        assert dnsmasq.listen_address(bundle.state_dir) == DNSMASQ_BIND_KRUN
+        assert bundle.resolv_conf.read_text().startswith(f"nameserver {DNSMASQ_BIND_KRUN}\n")
 
     @mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
     def test_pre_start_getent_tier_resolves_all_entries(
@@ -6810,6 +6840,40 @@ def test_reload_relaunches_no_dnsmasq_on_a_tier_that_runs_none(
 
     assert _DNSMASQ_RELAUNCH not in steps
     assert any("up ruleset" in step for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("launched_on", "callers_runtime"),
+    [
+        pytest.param(DNSMASQ_BIND_KRUN, ShieldRuntime.DEFAULT, id="krun-guest"),
+        pytest.param(DNSMASQ_BIND_DEFAULT, ShieldRuntime.KRUN, id="default-runtime"),
+    ],
+)
+def test_authoring_again_keeps_the_listen_address_that_the_container_launched_with(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    launched_on: str,
+    callers_runtime: ShieldRuntime,
+) -> None:
+    """A refresh or a reload does not take the dnsmasq listen address from its caller's runtime.
+
+    The container keeps the address of its launch.  A krun guest cannot
+    reach the loopback of the netns, and a netns that was launched on
+    the loopback carries no link-local address for dnsmasq to bind.  So
+    a caller whose config names another runtime must not move it: the
+    relaunched dnsmasq and ``resolv.conf`` stay where the container
+    looks.
+    """
+    config = make_config(runtime=callers_runtime)
+    harness = make_hook_mode(config=config)
+    harness.profiles.compose_profiles.return_value = []
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.dnsmasq_conf.write_text(f"listen-address={launched_on}\n")
+
+    harness.mode.refresh("test-ctr", [], project_allow=(TEST_DOMAIN,))
+
+    assert dnsmasq.listen_address(bundle.state_dir) == launched_on
+    assert bundle.resolv_conf.read_text().startswith(f"nameserver {launched_on}\n")
 
 
 @pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP])
