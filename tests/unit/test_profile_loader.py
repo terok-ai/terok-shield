@@ -86,13 +86,22 @@ def test_load_profile_keeps_host_service_grant_ports(tmp_path: Path) -> None:
     The port is what routes the grant to the ruleset preamble; dropping it
     would leave a bare ``localhost`` the loader cannot act on.
     """
-    write_lines(
-        tmp_path / "llm.txt", [f"+{LOCALHOST_GRANT}", f"+{TEST_IP1}:8080", f"-{TEST_DOMAIN}"]
-    )
+    write_lines(tmp_path / "llm.txt", [f"+{LOCALHOST_GRANT}", f"+{TEST_IP1}:8080"])
     assert ProfileLoader(user_dir=tmp_path).load_profile("llm") == [
         LOCALHOST_GRANT,
         f"{TEST_IP1}:8080",
     ]
+
+
+def test_load_profile_refuses_a_deny_line(tmp_path: Path) -> None:
+    """A profile only allows: a ``-`` line is refused, and the refusal names what it denies.
+
+    A line dropped without a word would read as a deny that holds.
+    """
+    write_lines(tmp_path / "llm.txt", [f"+{TEST_IP1}", f"-{TEST_DOMAIN}"])
+
+    with pytest.raises(ValueError, match=f"profile 'llm' .* denies {TEST_DOMAIN}: a profile only"):
+        ProfileLoader(user_dir=tmp_path).load_profile("llm")
 
 
 def test_compose_profiles_merges_and_deduplicates() -> None:

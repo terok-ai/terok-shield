@@ -7,9 +7,10 @@ Finds, reads, and merges ``.txt`` allowlist profiles from user and
 bundled directories.  User profiles override bundled ones with the
 same name, so site-specific customisation works without forking.
 
-Profiles are unified ``+``/``-`` policy files; a loaded profile yields
-its admitted (``+``) targets, port and all, so a ``+localhost:PORT``
-host-service grant survives into the authored tier.  The bundled profiles ship under
+A profile is a list of allows in the policy grammar: every line is a
+``+`` entry, and a ``-`` line is refused.  A loaded profile yields its
+targets, port and all, so a ``+localhost:PORT`` host-service grant
+survives into the authored tier.  The bundled profiles ship under
 ``resources/examples`` as samples a caller names explicitly; the curated
 egress sets belong to terok, and the OS-package and provider hosts to
 terok-executor.
@@ -47,20 +48,29 @@ class ProfileLoader:
         self._bundled_dir = bundled_dir or _bundled_dir()
 
     def load_profile(self, name: str) -> list[str]:
-        """Load a profile by name and return its admitted (``+``) ``target[:port]`` entries.
+        """Load a profile by name and return its ``target[:port]`` entries.
 
         User profiles take precedence over bundled profiles.
 
         Raises:
             UnknownProfileError: If no profile carries *name*; the message
                 names the available profiles.
+            ValueError: If a line is malformed, or denies: a profile only
+                allows, and a ``-`` line dropped without a word would read
+                as a deny that holds.
         """
         profiles = self._profile_paths()
         path = profiles.get(name)
         if path is None:
             available = ", ".join(sorted(profiles)) or "none"
             raise UnknownProfileError(f"Unknown profile {name!r}; available profiles: {available}")
-        return [render_target(e) for e in parse_policy(path.read_text()) if e.action == "+"]
+        entries = parse_policy(path.read_text())
+        if denied := [render_target(e) for e in entries if e.action == "-"]:
+            raise ValueError(
+                f"profile {name!r} ({path}) denies {', '.join(denied)}: "
+                "a profile only allows, so take the line out"
+            )
+        return [render_target(e) for e in entries]
 
     def compose_profiles(self, names: list[str]) -> list[str]:
         """Load and merge multiple profiles, deduplicating entries.

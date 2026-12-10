@@ -42,10 +42,9 @@ rejected at launch. Capitals in a target do not matter, as in DNS:
 +build.example.com:22
 ```
 
-A profile only allows. The grammar also has a `-` (deny) prefix, and a line
-with it is valid in a profile, but the shield does not apply it: the line is
-read and dropped, and it refuses nothing. To refuse a host, use
-[`deny`](cli.md#deny) on the container.
+A profile only allows. A line with the `-` (deny) prefix is refused like a
+bare line: the launch fails, and the message names the profile and what the
+line denies. To refuse a host, use [`deny`](cli.md#deny) on the container.
 
 The reserved target `localhost` is a host-service grant: `+localhost:PORT`
 opens the host machine's own `localhost:PORT` to the container, which reaches
