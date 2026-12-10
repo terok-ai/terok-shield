@@ -4294,7 +4294,7 @@ def test_an_authoring_writes_under_the_lock_and_resolves_outside_it(
 
     steps = [step for step, _held, _alone in seen]
     assert steps == sorted(steps, key=["tier", "lookup", "artifact"].index)
-    assert {"tier", "lookup", "artifact"} == set(steps)
+    assert set(steps) == {"tier", "lookup", "artifact"}
     assert {(held, alone) for step, held, alone in seen if step != "lookup"} == {(True, True)}
     assert {(held, alone) for step, held, alone in seen if step == "lookup"} == {(False, True)}
     assert not _authoring(bundle)
