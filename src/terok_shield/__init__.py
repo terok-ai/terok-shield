@@ -148,26 +148,32 @@ class EnvironmentCheck:
 
 @dataclass(frozen=True)
 class AllowResult:
-    """What [`Shield.allow`][terok_shield.Shield.allow] granted, and when it takes effect.
+    """What [`Shield.allow`][terok_shield.Shield.allow] did, and when it takes effect.
 
     A grant lands one of two ways, and a caller reporting it to an operator
     has to say which: a running container takes it live, a stopped one only
-    at its next start.
+    at its next start.  For a target in a private range the call grants
+    nothing, and says so: it only lifted the operator's own deny.
 
     Attributes:
         target: The domain or IP the caller asked to allow.
         ips: The addresses the running ruleset admits now.  Empty when the
             grant waits for the next start — or when every live attempt
             failed, which a caller should treat as nothing allowed.
-        live: True when the grant went to the container's running ruleset;
+        live: True when the change went to the container's running ruleset;
             False when podman said no process runs for the container — it is
-            stopped, or gone — so the grant sits in its runtime overlay and
+            stopped, or gone — so the change sits in its runtime overlay and
             applies at its next start.
+        lifted: True when the target is in a private range and the call
+            lifted the operator's own runtime deny of it, in place of a
+            grant.  ``ips`` is empty: the target is as reachable as it was
+            before that deny, through a project allow or an override.
     """
 
     target: str
     ips: tuple[str, ...] = ()
     live: bool = True
+    lifted: bool = False
 
 
 class Shield:
@@ -446,6 +452,12 @@ class Shield:
         the allow would open nothing.  Either refusal lands in the audit trail
         as ``allow_refused``.
 
+        One thing an allow still does for a private target: it lifts the
+        operator's own runtime deny of it, which is theirs to take back.  The
+        result then says ``lifted`` and grants nothing — the target is as
+        reachable as it was before the deny.  With no such deny in the
+        overlay, the refusal stands.
+
         A running container takes the grant live, address by address — an nft
         failure is logged and skipped — and a domain also joins its dnsmasq
         config, so the addresses the name rotates to follow.  A stopped
@@ -461,7 +473,8 @@ class Shield:
         Raises:
             SecurityTierRefusal: When the security tier refuses the target.
             PrivateRangeRefusal: When the target is, or resolves to, an
-                address in a private range.
+                address in a private range, and no runtime deny of the
+                operator's own holds it.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
             ValueError: When the target carries a port: a live allow opens a
                 whole host, and only a project allow is held to a port.
@@ -469,7 +482,9 @@ class Shield:
                 container runs — with nothing changed — or a stopped
                 container's bundle was never prepared by a launch.  Also, on
                 a running container with the addresses already added, when
-                its dnsmasq cannot reload to follow the name.
+                its dnsmasq cannot reload to follow the name; and with a deny
+                already lifted from the bundle, when the running ruleset or
+                dnsmasq cannot follow.
         """
         from .run import ExecError
 
@@ -480,11 +495,14 @@ class Shield:
         try:
             self._mode.check_security_tier(target, ips)
             check_private_range(target, ips)
-        except (SecurityTierRefusal, PrivateRangeRefusal) as refusal:
-            self.audit.log_event(
-                container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
-            )
+        except SecurityTierRefusal as refusal:
+            self._audit_refusal(container, target, refusal)
             raise
+        except PrivateRangeRefusal as refusal:
+            if (posture := self._mode.lift_deny(container, target, ips)) is None:
+                self._audit_refusal(container, target, refusal)
+                raise
+            return AllowResult(target=target, live=posture is not ShieldState.OFFLINE, lifted=True)
         if self._mode.confirmed_posture(container) is ShieldState.OFFLINE:
             self._mode.allow_offline(target)
             self.audit.log_event(container, "allowed", dest=target, detail="at next start")
@@ -502,6 +520,14 @@ class Shield:
         if is_domain and allowed:
             self._mode.allow_domain(container, target)
         return AllowResult(target=target, ips=tuple(allowed))
+
+    def _audit_refusal(
+        self, container: str, target: str, refusal: SecurityTierRefusal | PrivateRangeRefusal
+    ) -> None:
+        """Record an allow that tier authority refused, with the address behind it when there is one."""
+        self.audit.log_event(
+            container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
+        )
 
     def override(
         self, container: str, target: str, expires: date | str, *, reason: str

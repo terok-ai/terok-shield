@@ -431,11 +431,13 @@ def test_allow_refuses_a_private_target_and_grants_nothing(
 
     Running or stopped, the refusal comes before anything is granted or
     recorded — the public address of a name included — and it is audited
-    with the private address.
+    with the private address.  It stands when no runtime deny of the
+    operator's own holds the target.
     """
     harness = make_shield()
     harness.dns.resolve_domains.return_value = resolved
     harness.mode.confirmed_posture.return_value = posture
+    harness.mode.lift_deny.return_value = None
 
     with pytest.raises(PrivateRangeRefusal) as ctx:
         harness.shield.allow("test-ctr", target)
@@ -447,6 +449,59 @@ def test_allow_refuses_a_private_target_and_grants_nothing(
     harness.audit.log_event.assert_called_once_with(
         "test-ctr", "allow_refused", dest=private, detail=str(ctx.value)
     )
+
+
+@pytest.mark.parametrize(
+    ("posture", "live"),
+    [
+        pytest.param(ShieldState.UP, True, id="up"),
+        pytest.param(ShieldState.DOWN, True, id="down"),
+        pytest.param(ShieldState.OFFLINE, False, id="stopped"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("target", "resolved"),
+    [
+        pytest.param(LAN_HOST, [], id="address"),
+        pytest.param(TEST_DOMAIN, [TEST_IP1, LAN_HOST], id="name-with-a-public-address"),
+    ],
+)
+def test_allow_of_a_private_target_lifts_the_operators_own_deny_and_grants_nothing(
+    make_shield: ShieldHarnessFactory,
+    posture: ShieldState,
+    live: bool,
+    target: str,
+    resolved: list[str],
+) -> None:
+    """The deny is the operator's to take back, and that is all the allow does.
+
+    The mode is given the target and the addresses it has now, and audits
+    the lift itself.  No address is granted, the public one of a name
+    included, and nothing is recorded as allowed or as refused.
+    """
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = resolved
+    harness.mode.lift_deny.return_value = posture
+
+    granted = harness.shield.allow("test-ctr", target)
+
+    assert granted == AllowResult(target, ips=(), live=live, lifted=True)
+    harness.mode.lift_deny.assert_called_once_with("test-ctr", target, resolved or [target])
+    harness.mode.allow_ip.assert_not_called()
+    harness.mode.allow_offline.assert_not_called()
+    harness.mode.allow_domain.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+def test_allow_of_a_public_target_asks_for_no_lift(make_shield: ShieldHarnessFactory) -> None:
+    """The lift is for a target that no live allow opens; a public one takes the grant."""
+    harness = make_shield()
+    harness.mode.confirmed_posture.return_value = ShieldState.UP
+
+    granted = harness.shield.allow("test-ctr", TEST_IP1)
+
+    assert granted == AllowResult(TEST_IP1, ips=(TEST_IP1,))
+    harness.mode.lift_deny.assert_not_called()
 
 
 def test_allow_asks_the_security_tier_before_the_private_range(
@@ -461,6 +516,7 @@ def test_allow_asks_the_security_tier_before_the_private_range(
         harness.shield.allow("test-ctr", LAN_HOST)
 
     assert ctx.value is refusal
+    harness.mode.lift_deny.assert_not_called()
 
 
 def test_allow_takes_a_range_that_is_wider_than_the_private_space_it_holds(

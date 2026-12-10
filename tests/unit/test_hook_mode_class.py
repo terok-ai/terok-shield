@@ -67,6 +67,7 @@ from ..testnet import (
     PINNED_PORT,
     RFC1918_CIDR_10,
     RFC1918_CIDR_192,
+    RFC1918_HOST,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
@@ -506,6 +507,315 @@ def test_allow_ip_leaves_the_deny_set_alone_for_an_address_nobody_denied(
     harness.mode.allow_ip("test-ctr", TEST_IP3)
 
     assert _deny_set_deletes(harness.runner) == []
+
+
+# ── the lift of a runtime deny ──────────────────────────
+
+
+def _replayed(harness: HookModeHarness, bundle: StateBundle) -> None:
+    """Write what a start replays from *bundle* as it stands: its ruleset and its dnsmasq config."""
+    sd = bundle.state_dir
+    harness.mode._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
+    dnsmasq.rewrite_config(sd, PASTA_DNS, [], deny_domains=dnsmasq.read_denied_domains(sd))
+
+
+def _sinkhole(name: str) -> str:
+    """The dnsmasq line that stops *name* from resolving."""
+    return f"local=/{name}/"
+
+
+def _nft_calls(harness: HookModeHarness) -> list[tuple[str, ...]]:
+    """Every nft command the harness's runner was handed, in order."""
+    return [c.args for c in harness.runner.nft_via_nsenter.call_args_list]
+
+
+def test_lift_deny_takes_the_operators_deny_out_of_the_bundle_and_the_running_set(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny leaves the overlay and the deny set, and nothing joins an allow set."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", RFC1918_HOST)
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        posture = harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert posture is ShieldState.UP
+    assert bundle.policy_live.read_text() == f"-{RFC1918_HOST}\n"
+    assert _nft_calls(harness) == [
+        (
+            "test-ctr",
+            "delete",
+            "element",
+            *NFT_TABLE.split(),
+            "t20_security_deny_v4",
+            "{",
+            LAN_HOST,
+            "}",
+        )
+    ]
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr", "deny_lifted", dest=LAN_HOST, detail=LAN_HOST
+    )
+
+
+def test_lift_deny_of_a_target_no_deny_holds_changes_nothing_and_asks_no_posture(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Nothing to take back: the caller's refusal stands, and podman is not asked."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", RFC1918_HOST)
+
+    with mock.patch.object(HookMode, "confirmed_posture") as confirmed_posture:
+        assert harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST]) is None
+
+    confirmed_posture.assert_not_called()
+    assert bundle.policy_live.read_text() == f"-{RFC1918_HOST}\n"
+    harness.runner.nft_via_nsenter.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+def test_lift_deny_changes_nothing_when_nobody_says_whether_the_container_runs(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The posture is asked before the bundle lets go, so the lift can be tried again."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", side_effect=RuntimeError("try again")),
+        pytest.raises(RuntimeError, match="try again"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == f"-{LAN_HOST}\n"
+    harness.runner.nft_via_nsenter.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "also_held_by",
+    [pytest.param("security-tier", id="security-tier"), pytest.param("name", id="denied-name")],
+)
+def test_lift_deny_leaves_an_address_another_deny_still_holds_in_the_running_set(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, also_held_by: str
+) -> None:
+    """The set says an address once, whoever denied it: only what no deny holds leaves it."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    if also_held_by == "security-tier":
+        bundle.write_tier("security_deny", f"-{LAN_HOST}\n")
+    else:
+        bundle.overlay_set("-", TEST_DOMAIN2)
+        bundle.live_deny_resolved.write_text(f"{TEST_DOMAIN2} {LAN_HOST}\n")
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        assert harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST]) is ShieldState.UP
+
+    assert f"-{LAN_HOST}\n" not in bundle.policy_live.read_text()
+    harness.runner.nft_via_nsenter.assert_not_called()
+    assert LAN_HOST in bundle.read_denied_ips()
+
+
+def test_lift_deny_of_a_name_lifts_every_address_it_held_and_reloads_dnsmasq(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The name's cache line goes with its deny, and dnsmasq stops sinkholing the name."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST} {RFC1918_HOST}\n")
+    _replayed(harness, bundle)
+    assert _sinkhole(LAN_DOMAIN) in bundle.dnsmasq_conf.read_text()
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq") as reload_dnsmasq,
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    assert [(call[-4], call[-2]) for call in _nft_calls(harness)] == [
+        ("t20_security_deny_v4", RFC1918_HOST),
+        ("t20_security_deny_v4", LAN_HOST),
+    ]
+    reload_dnsmasq.assert_called_once()
+    assert reload_dnsmasq.call_args.args[0] == "test-ctr"
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr", "deny_lifted", dest=LAN_DOMAIN, detail=f"{LAN_HOST}, {LAN_DOMAIN}"
+    )
+
+
+def test_lift_deny_of_an_address_leaves_dnsmasq_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny of an address put no name in the sinkhole, so there is none to take out."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane") as sync,
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    sync.assert_not_called()
+
+
+def test_lift_deny_says_when_dnsmasq_cannot_resolve_the_name_again(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The deny is gone by address and on record as lifted; the caller hears the name is not back."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    _replayed(harness, bundle)
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=RuntimeError("dnsmasq dead")),
+        pytest.raises(
+            RuntimeError, match="lifted by address.*resolve the name again.*dnsmasq dead"
+        ),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    harness.audit.log_event.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(ExecError(["nft"], 1, "netns gone"), id="nft-fails"),
+        pytest.param(OSError("No such file or directory: netns gone"), id="nft-does-not-run"),
+    ],
+)
+def test_lift_deny_says_when_nft_cannot_delete_an_address(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, failure: Exception
+) -> None:
+    """The bundle let go first, so the message names what refuses the address, and until when.
+
+    Only nft's own answer says that an element is not there: a command
+    that did not run says nothing about the set, whatever its error reads.
+    """
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    _replayed(harness, bundle)
+    harness.runner.nft_via_nsenter.side_effect = failure
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        pytest.raises(
+            RuntimeError,
+            match=f"out of the bundle.*next shield up or down.*could not remove {LAN_HOST} "
+            "from test-ctr's running ruleset.*netns gone",
+        ),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    assert LAN_HOST not in bundle.ruleset.read_text()
+    harness.audit.log_event.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        pytest.param("Error: Could not process rule: No such file or directory", id="no-element"),
+        pytest.param("Error: element does not exist", id="does-not-exist"),
+        pytest.param("Error: not in set", id="not-in-set"),
+    ],
+)
+def test_lift_deny_takes_an_element_the_set_does_not_hold_for_no_error(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, said: str
+) -> None:
+    """DISENGAGED leaves the deny set empty: one missing element fails neither the lift nor the next."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {RFC1918_HOST}\n")
+    harness.runner.nft_via_nsenter.side_effect = [ExecError(["nft"], 1, said), ""]
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.DISENGAGED):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert posture is ShieldState.DISENGAGED
+    assert [call[-2] for call in _nft_calls(harness)] == [RFC1918_HOST, LAN_HOST]
+
+
+def test_lift_deny_on_a_running_container_rewrites_the_ruleset_a_plain_start_replays(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A plain podman start replays ruleset.nft, which must not bring the deny back.
+
+    The dnsmasq config on disk stays as it is: the reload decides by
+    comparing it with the policy, so it is the reload that writes it.
+    """
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    _replayed(harness, bundle)
+    assert LAN_HOST in bundle.ruleset.read_text()
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane") as sync,
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert LAN_HOST not in bundle.ruleset.read_text()
+    assert _sinkhole(LAN_DOMAIN) in bundle.dnsmasq_conf.read_text()
+    sync.assert_called_once_with("test-ctr", config.state_dir.resolve(), strict=True)
+
+
+def test_lift_deny_on_a_stopped_container_rewrites_what_its_next_start_replays(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No ruleset runs, so the lift goes to the files the next start applies, and is audited so."""
+    config = make_config()
+    harness = _stopped(make_hook_mode(config=config))
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.overlay_set("-", LAN_DOMAIN)
+    _replayed(harness, bundle)
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.OFFLINE),
+        mock.patch.object(HookMode, "_reload_dnsmasq") as reload_dnsmasq,
+    ):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert posture is ShieldState.OFFLINE
+    assert LAN_HOST not in bundle.ruleset.read_text()
+    assert _sinkhole(LAN_DOMAIN) not in bundle.dnsmasq_conf.read_text()
+    harness.runner.nft_via_nsenter.assert_not_called()
+    reload_dnsmasq.assert_not_called()
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr",
+        "deny_lifted",
+        dest=LAN_DOMAIN,
+        detail=f"{LAN_HOST}, {LAN_DOMAIN}; at next start",
+    )
 
 
 @pytest.mark.parametrize(

@@ -194,6 +194,15 @@ address, or resolves to one, is refused too: the allow sets sit below the
 private-range rejects, so the allow would open nothing. List such a host in a
 profile, or grant an [override](#override).
 
+One thing the allow still does for such a target: it lifts your own runtime
+deny of it. A deny sits above the pinned allow, so a host that a profile lists
+stays refused while your `deny` holds it. The allow takes that deny back and
+grants nothing: the host is as reachable as it was before the deny. The verb
+says so and exits zero, and the audit log records `deny_lifted`. The lift takes
+back the deny of the target it is given: lift the deny of a name by that name,
+and the deny of a range by that range. With no such deny, the allow is refused
+as above.
+
 **The security tier is not yours to flip.** A target the t20 security tier
 denies — a vault-relayed provider host the orchestrator keeps the agent from
 reaching directly — is refused, and so is any name under one of its domains

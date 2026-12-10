@@ -411,6 +411,137 @@ def test_a_runtime_allow_flips_a_deny_of_the_name_in_another_spelling(tmp_path: 
     assert bundle.read_tier(bundle.policy_live) == [PolicyEntry("+", TEST_DOMAIN)]
 
 
+# ── the lift of a runtime deny ───────────────────────────────────────────────
+
+
+def _overlay(tmp_path: Path, text: str) -> StateBundle:
+    """A bundle whose runtime overlay holds *text*."""
+    bundle = StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    bundle.policy_live.write_text(text)
+    return bundle
+
+
+@pytest.mark.parametrize(
+    ("overlay", "target", "addresses", "found"),
+    [
+        pytest.param(f"-{LAN_HOST}\n", LAN_HOST, [LAN_HOST], [LAN_HOST], id="address"),
+        pytest.param(f"-{LAN_HOST}/32\n", LAN_HOST, [], [f"{LAN_HOST}/32"], id="one-host-network"),
+        pytest.param(
+            f"-{LAN_DOMAIN}\n-{LAN_HOST}\n",
+            LAN_DOMAIN,
+            [LAN_HOST],
+            [LAN_DOMAIN, LAN_HOST],
+            id="name-and-its-address",
+        ),
+        pytest.param(f"-{LAN_HOST}\n", LAN_DOMAIN, [LAN_HOST], [LAN_HOST], id="name-by-address"),
+        pytest.param(f"-{LAN_DOMAIN}\n", LAN_DOMAIN.upper(), [], [LAN_DOMAIN], id="capitals"),
+        pytest.param(f"-*.{LAN_DOMAIN}\n", LAN_DOMAIN, [], [], id="wildcard-stays-apart"),
+        pytest.param(f"-{RFC1918_CIDR_192}\n", LAN_HOST, [LAN_HOST], [], id="range-around-it"),
+        pytest.param(f"-{RFC1918_HOST}\n", LAN_HOST, [LAN_HOST], [], id="another-address"),
+        pytest.param(f"+{LAN_HOST}\n", LAN_HOST, [LAN_HOST], [], id="an-allow-is-no-deny"),
+    ],
+)
+def test_live_denies_of_finds_the_denies_of_the_target_and_of_its_addresses(
+    tmp_path: Path, overlay: str, target: str, addresses: list[str], found: list[str]
+) -> None:
+    """A deny of a name is on record as the name, as its addresses, or as both."""
+    bundle = _overlay(tmp_path, overlay)
+    assert [entry.target for entry in bundle.live_denies_of(target, addresses)] == found
+
+
+def test_a_lift_drops_the_denies_of_the_target_and_grants_nothing(tmp_path: Path) -> None:
+    """Every other entry stays in its place, and no allow of the target is added."""
+    bundle = _overlay(tmp_path, f"+{TEST_DOMAIN}\n-{LAN_DOMAIN}\n-{RFC1918_HOST}\n-{LAN_HOST}\n")
+
+    dropped = bundle.lift_live_denies(LAN_DOMAIN, [LAN_HOST])
+
+    assert dropped == [PolicyEntry("-", LAN_DOMAIN), PolicyEntry("-", LAN_HOST)]
+    assert bundle.read_tier(bundle.policy_live) == [
+        PolicyEntry("+", TEST_DOMAIN),
+        PolicyEntry("-", RFC1918_HOST),
+    ]
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [pytest.param(LAN_DOMAIN, id="as-filed"), pytest.param(LAN_DOMAIN.upper(), id="caps")],
+)
+def test_a_lift_takes_the_line_of_the_name_out_of_the_deny_cache(
+    tmp_path: Path, spelled: str
+) -> None:
+    """The deny set is seeded from the cache, so a line left there would deny on.
+
+    A bundle that an earlier release wrote can hold the name in capitals,
+    in the overlay and in the cache.
+    """
+    bundle = _overlay(tmp_path, f"-{spelled}\n-{TEST_DOMAIN2}\n")
+    bundle.live_deny_resolved.write_text(f"{spelled} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP2}\n")
+    assert bundle.read_denied_ips() == {LAN_HOST, TEST_IP2}
+
+    bundle.lift_live_denies(LAN_DOMAIN)
+
+    assert bundle.live_deny_resolved.read_text() == f"{TEST_DOMAIN2} {TEST_IP2}\n"
+    assert bundle.read_denied_ips() == {TEST_IP2}
+
+
+def test_a_lift_of_an_address_keeps_the_cache_line_of_a_denied_name(tmp_path: Path) -> None:
+    """The name is still denied, and its line still says which addresses that holds."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n-{LAN_HOST}\n")
+    cache = f"{LAN_DOMAIN} {LAN_HOST}\n"
+    bundle.live_deny_resolved.write_text(cache)
+
+    assert bundle.lift_live_denies(LAN_HOST, [LAN_HOST]) == [PolicyEntry("-", LAN_HOST)]
+
+    assert bundle.live_deny_resolved.read_text() == cache
+    assert bundle.read_denied_ips() == {LAN_HOST}
+
+
+def test_a_lift_writes_the_cache_before_the_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache newer than its policy counts as fresh, and the lines that stay are not."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n-{TEST_DOMAIN2}\n")
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP2}\n")
+    written: list[Path] = []
+    replace = os.replace
+
+    def recording(source: str, destination: Path) -> None:
+        written.append(Path(destination))
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", recording)
+
+    bundle.lift_live_denies(LAN_DOMAIN)
+
+    assert written == [bundle.live_deny_resolved, bundle.policy_live]
+
+
+def test_a_lift_leaves_a_cache_in_the_flat_form_as_it_is(tmp_path: Path) -> None:
+    """A flat cache keeps no names: it denies until the next refresh writes it again."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n")
+    flat = f"{LAN_HOST}\n{TEST_IP2}\n"
+    bundle.live_deny_resolved.write_text(flat)
+
+    assert bundle.lift_live_denies(LAN_DOMAIN) == [PolicyEntry("-", LAN_DOMAIN)]
+
+    assert bundle.live_deny_resolved.read_text() == flat
+
+
+def test_a_lift_of_a_target_no_deny_holds_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing to take back, so neither the overlay nor the cache is written."""
+    bundle = _overlay(tmp_path, f"-{RFC1918_HOST}\n+{LAN_HOST}\n")
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
+    replace_text = mock.Mock()
+    monkeypatch.setattr("terok_shield.state._replace_text", replace_text)
+
+    assert bundle.lift_live_denies(LAN_HOST, [LAN_HOST]) == []
+
+    replace_text.assert_not_called()
+
+
 def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
     """The shield seeds the addresses of both kinds itself: dnsmasq resolves them, learns nothing."""
     bundle = StateBundle(tmp_path)

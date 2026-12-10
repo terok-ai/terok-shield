@@ -162,6 +162,15 @@ def _same_target(recorded: str, wanted: str) -> bool:
     return recorded_net == wanted_net
 
 
+def _denies_of(entries: Iterable[PolicyEntry], wanted: Sequence[str]) -> list[PolicyEntry]:
+    """The ``-`` entries among *entries* for one of the *wanted* targets, compared as targets are."""
+    return [
+        entry
+        for entry in entries
+        if entry.action == "-" and any(_same_target(entry.target, one) for one in wanted)
+    ]
+
+
 def _deadline(entry: PolicyEntry) -> float | None:
     """Epoch seconds at which *entry*'s ``%expires`` runs out; ``None`` when it never does.
 
@@ -1391,6 +1400,45 @@ class StateBundle:
         kept.append(entry)
         self.policy_live.parent.mkdir(parents=True, exist_ok=True)
         self.policy_live.write_text(render_policy(kept))
+
+    def live_denies_of(self, target: str, addresses: Iterable[str] = ()) -> list[PolicyEntry]:
+        """The operator's own runtime denies of *target*: its ``-`` entries in the overlay.
+
+        A runtime deny of a name leaves two kinds of entry: ``-name`` where
+        dnsmasq sinkholes it, and one ``-address`` for each address the name
+        had then.  So the entries for *target* and for each of *addresses*,
+        which are what the target resolves to now, all count.  A target is
+        compared the way the shield compares targets: a network by the
+        network it names, a name in any case.
+        """
+        return _denies_of(self.read_tier(self.policy_live), (target, *addresses))
+
+    def lift_live_denies(self, target: str, addresses: Iterable[str] = ()) -> list[PolicyEntry]:
+        """Drop the operator's own runtime denies of *target* from the bundle; return the entries dropped.
+
+        The entries are the ones
+        [`live_denies_of`][terok_shield.state.StateBundle.live_denies_of]
+        finds.  The line of a dropped name leaves
+        [`live_deny_resolved`][terok_shield.state.StateBundle.live_deny_resolved]
+        too, or the deny set would still be seeded from it.  The cache is
+        written before the overlay, so it never post-dates the policy: a
+        cache newer than its policy counts as fresh, and the lines that stay
+        are as old as they were.  A cache in the flat form keeps no names, so
+        it stays as it is and denies until the next refresh writes it again.
+        Every ``+`` entry stays and none is added: a lift grants nothing.
+        When no entry matches, no file is written.
+        """
+        entries = self.read_tier(self.policy_live)
+        dropped = _denies_of(entries, (target, *addresses))
+        if not dropped:
+            return []
+        lifted = {entry.target for entry in dropped}
+        cached = read_name_resolution(self.live_deny_resolved) or {}
+        still_denied = {name: ips for name, ips in cached.items() if name not in lifted}
+        if len(still_denied) < len(cached):
+            write_name_resolution(self.live_deny_resolved, still_denied)
+        _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
+        return dropped
 
     def upsert_override(self, target: str, expires: str, *, reason: str) -> None:
         """Record ``+target %expires=… %reason=…`` in the t10 tier, replacing any earlier entry for *target*.

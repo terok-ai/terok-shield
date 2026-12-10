@@ -377,6 +377,10 @@ class ShieldModeBackend(Protocol):
         """Live-allow a domain (reload dnsmasq if active)."""
         ...
 
+    def lift_deny(self, container: str, target: str, ips: Sequence[str]) -> ShieldState | None:
+        """Lift the operator's own runtime deny of *target* and grant nothing; return the posture, ``None`` when no deny held it."""
+        ...
+
     def override(self, container: str, target: str, expires: str, *, reason: str) -> list[str]:
         """Break glass for *target* on a running container until *expires* runs out, for *reason*; return its addresses."""
         ...

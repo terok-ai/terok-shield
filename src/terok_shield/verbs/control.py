@@ -40,7 +40,8 @@ def _handle_allow(shield: Shield, container: str, *, target: str) -> None:
     shared address when that is it, and the one way through: a clearance
     popup shows exactly this stderr line, so it must say what to do next.
     A target in a private range fails the same way, with the two ways that
-    open it.
+    open it — unless the operator's own runtime deny held it: the verb lifts
+    that deny, and says that it opened nothing.
     """
     try:
         result = shield.allow(container, target)
@@ -53,7 +54,14 @@ def _handle_allow(shield: Shield, container: str, *, target: str) -> None:
             f"{refusal}: write it into shield.allow and reload the policy, or use a "
             "shield.override (reason + expires)"
         ) from refusal
-    if not result.live:
+    if result.lifted:
+        when = "" if result.live else ", from its next start"
+        print(
+            f"Lifted your runtime deny of {target} for {container}{when}. The allow itself "
+            f"opens nothing: {target} is in a private network range, which a project allow "
+            "(shield.allow) or a shield.override opens"
+        )
+    elif not result.live:
         print(
             f"{container} is not running: recorded {target} in its runtime overlay, "
             "which applies at its next start"
@@ -305,7 +313,8 @@ ALLOW = CommandDef(
         "A host the security tier denies (a vault-relayed provider host, or anything "
         "sharing its address) is refused: break-glass only, through an override.  "
         "An address in a private range is refused too: a project allow "
-        "(shield.allow) or an override opens it."
+        "(shield.allow) or an override opens it.  When your own runtime deny holds "
+        "such an address, the allow lifts that deny and opens nothing."
     ),
     args=(CONTAINER_ARG, ArgDef(name="target", help="Domain name or IP address to allow")),
 )

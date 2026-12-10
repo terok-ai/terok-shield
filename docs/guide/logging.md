@@ -24,6 +24,7 @@ Each line is a JSON object:
 | `allowed` | Domain/IP added to allow set at runtime (`detail` says `at next start` when the container was stopped and the allow was recorded for its next start) |
 | `allow_refused` | Allow refused: the security tier denies the target (`dest` is the shared address when that was the cause; break-glass only), or the target is in a private range (`dest` is the private address; a project allow or an override opens it) |
 | `denied` | Domain/IP removed from allow set at runtime |
+| `deny_lifted` | An allow of a target in a private range took back the operator's own runtime deny of it, and granted nothing (`dest` is the target; `detail` lists the `policy/live` entries dropped, plus `at next start` when the container was stopped) |
 | `shield_down` | Container switched to the DOWN posture |
 | `shield_up` | Container restored to deny-all mode |
 | `reload` | The caller's current policy applied to the container, in the posture it holds (`detail` carries `posture=`; `posture=offline` means the policy waits for the next start) |

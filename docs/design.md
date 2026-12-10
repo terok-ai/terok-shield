@@ -79,6 +79,11 @@ The mechanism:
   and upsert `+target` into `policy/live` (flipping any prior deny of the same
   target).  A stopped container gets the `policy/live` upsert alone, which its
   next start applies.
+- On allow of a target in a private range: grant nothing.  When `policy/live`
+  holds the operator's own deny of the target, drop that deny from the overlay
+  and its addresses from the `t20_security_deny` set, unless another deny still
+  holds them; otherwise refuse.  A private address opens through a pinned
+  project allow or a t10 override, never through the allow sets.
 - On reload (`shield_up`): compute the effective allow IPs as the composed
   `policy/` tiers plus the runtime overlay, minus the security-deny tier, and
   repopulate the deny sets from the composed denies

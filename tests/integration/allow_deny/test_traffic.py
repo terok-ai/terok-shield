@@ -3,12 +3,13 @@
 
 """Integration tests: allow/deny traffic behavior."""
 
+import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from terok_shield import Shield, ShieldConfig
+from terok_shield import PrivateRangeRefusal, Shield, ShieldConfig
 from terok_shield.nft.rules import RulesetBuilder, add_elements, add_pinned_elements_dual
 from tests.testnet import (
     ALLOWED_TARGET_DNS_PORT,
@@ -27,6 +28,21 @@ from ..helpers import (
     is_reachable,
     wget as _wget,
 )
+
+
+def _deny_set_v4(container: str) -> str:
+    """The IPv4 deny set as *container*'s running ruleset lists it."""
+    pid = subprocess.run(
+        ["podman", "inspect", "--format", "{{.State.Pid}}", container],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout.strip()
+    listed = nsenter_nft(pid, "list", "set", "inet", "terok_shield", "t20_security_deny_v4")
+    assert listed.returncode == 0, f"listing the deny set failed: {listed.stderr}"
+    return listed.stdout
+
 
 # -- Low-level nft allow behavior -----------------------------
 
@@ -223,3 +239,19 @@ class TestAllowDenyAPI:
             assert_not_connectable(
                 shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
             )
+
+    def test_shield_allow_lifts_the_operators_deny_of_a_private_host(
+        self, shielded_container: str
+    ) -> None:
+        """``Shield.allow()`` takes back the operator's own deny of a private host, and grants nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            shield = Shield(ShieldConfig(state_dir=Path(tmp)))
+            shield.deny(shielded_container, RFC1918_HOST)
+            assert RFC1918_HOST in _deny_set_v4(shielded_container)
+
+            lifted = shield.allow(shielded_container, RFC1918_HOST)
+
+            assert (lifted.lifted, lifted.live, lifted.ips) == (True, True, ())
+            assert RFC1918_HOST not in _deny_set_v4(shielded_container)
+            with pytest.raises(PrivateRangeRefusal):
+                shield.allow(shielded_container, RFC1918_HOST)

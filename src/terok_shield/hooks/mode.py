@@ -1149,6 +1149,97 @@ class HookMode:
         bundle.overlay_set("+", target)
         self._rederive_start_artifacts(sd, tier, upstream_dns)
 
+    # ── Live operations (lift) ──────────────────────────
+
+    def lift_deny(self, container: str, target: str, ips: Sequence[str]) -> ShieldState | None:
+        """Lift the operator's own runtime deny of *target*, and grant nothing.
+
+        For a target that no live allow opens: one in a private range, which
+        only a project allow or an override reaches.  The operator's deny of
+        it is still theirs to take back, so an allow of such a target lifts
+        it.  The deny is the ``-`` entries of the runtime overlay for
+        *target* and for each of *ips*, the addresses it has now
+        ([`lift_live_denies`][terok_shield.state.StateBundle.lift_live_denies]).
+
+        The order is the order of a revoke.  The bundle lets go first, and
+        the lift is audited as ``deny_lifted`` at once: from then on no
+        rebuild seeds the deny.  The files that a plain start replays are
+        written again.  On a running container each address that no other
+        deny holds then leaves the deny set, and dnsmasq reloads without the
+        sinkhole of a name.  The deny seed is read before the lift and after
+        it, and only what left it is deleted: an address of the security
+        tier, or of another runtime deny, is in both readings and stays.
+
+        Returns:
+            The posture the container held, OFFLINE for a stopped one, whose
+            next start applies the lift.  ``None`` when the overlay holds no
+            deny of the target: nothing was changed, and podman was not asked.
+
+        Raises:
+            RuntimeError: When neither the ruleset nor podman says whether the
+                container runs, before anything changes.  Also, with the deny
+                already out of the bundle, when nft cannot delete an address
+                from the running deny set or dnsmasq cannot reload to resolve
+                the name again — each message saying what still holds.
+        """
+        sd = self._config.state_dir.resolve()
+        bundle = StateBundle(sd)
+        with bundle.override_change():
+            if not bundle.live_denies_of(target, ips):
+                return None
+            posture = self.confirmed_posture(container)
+            live = posture is not ShieldState.OFFLINE
+            denied = bundle.read_denied_ips()
+            dropped = bundle.lift_live_denies(target, ips)
+            self._audit.log_event(
+                container,
+                "deny_lifted",
+                dest=target,
+                detail=", ".join(entry.target for entry in dropped)
+                + ("" if live else "; at next start"),
+            )
+            self._rewrite_replayed_artifacts(sd, dnsmasq_conf=not live)
+            if live:
+                self._delete_from_deny_set(
+                    container, target, sorted(denied - bundle.read_denied_ips())
+                )
+        if live and not is_ip(target):
+            try:
+                self._sync_dns_plane(container, sd, strict=True)
+            except (RuntimeError, ExecError, OSError) as exc:
+                raise RuntimeError(
+                    f"the deny of {target} is lifted by address, but dnsmasq could not reload "
+                    f"to resolve the name again: {exc}"
+                ) from exc
+        return posture
+
+    def _delete_from_deny_set(self, container: str, target: str, addresses: Sequence[str]) -> None:
+        """Delete *addresses* from the running deny set, one command each — a lift's kernel step.
+
+        One command each, because nft fails a whole command for one element
+        that the set does not hold.  That failure is no error here: the
+        DISENGAGED posture leaves the deny set empty, and a ruleset without
+        the set refuses nothing by it.
+
+        Raises:
+            RuntimeError: When nft cannot.  The deny is already out of the
+                bundle, so the next ``shield up`` or ``down`` drops the
+                address; the running ruleset refuses it until then, and the
+                message says so.
+        """
+        for address in addresses:
+            for command in delete_deny_elements_dual([address]).splitlines():
+                try:
+                    self._runner.nft_via_nsenter(container, *command.split())
+                except (ExecError, OSError) as exc:
+                    if isinstance(exc, ExecError) and _nothing_to_delete(exc):
+                        continue
+                    raise RuntimeError(
+                        f"the deny of {target} is out of the bundle, so the next shield up or "
+                        f"down drops it, but nft could not remove {address} from {container}'s "
+                        f"running ruleset, which refuses it until then: {exc}"
+                    ) from exc
+
     def _rederive_start_artifacts(self, sd: Path, tier: DnsTier, upstream_dns: str) -> None:
         """Rewrite what the OCI hook applies at the next start from the bundle as it stands.
 
@@ -1582,11 +1673,7 @@ class HookMode:
                     f"{{ {ip} }}",
                 )
             except ExecError as e:
-                stderr = str(e).lower()
-                if not any(
-                    pat in stderr
-                    for pat in ("no such file", "element does not exist", "not in set")
-                ):
+                if not _nothing_to_delete(e):
                     logger.warning("nft delete element failed for %s: %s", ip, e)
 
             # Add to nft deny set (prevents dnsmasq from re-allowing)
@@ -2555,6 +2642,12 @@ def _write_in_place(path: Path, text: str) -> None:
     """
     if not path.is_file() or path.read_text() != text:
         path.write_text(text)
+
+
+def _nothing_to_delete(error: ExecError) -> bool:
+    """Whether nft failed a delete only because the element, or its set, is not there."""
+    stderr = str(error).lower()
+    return any(said in stderr for said in ("no such file", "element does not exist", "not in set"))
 
 
 def _runs_dnsmasq(state_dir: Path) -> bool:

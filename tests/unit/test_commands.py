@@ -201,6 +201,26 @@ class TestHandlers:
         assert "applies at its next start" in out
 
     @pytest.mark.parametrize(
+        ("live", "when"),
+        [
+            pytest.param(True, "for ctr.", id="running"),
+            pytest.param(False, "for ctr, from its next start.", id="stopped"),
+        ],
+    )
+    def test_handle_allow_says_that_a_lift_opened_nothing(
+        self, capsys: pytest.CaptureFixture[str], live: bool, when: str
+    ) -> None:
+        """A lift is a success that granted nothing: the verb says so, with what does open the target."""
+        shield = mock.MagicMock()
+        shield.allow.return_value = AllowResult(LAN_HOST, live=live, lifted=True)
+        _handle_allow(shield, "ctr", target=LAN_HOST)
+        out = capsys.readouterr().out
+        assert f"Lifted your runtime deny of {LAN_HOST} {when}" in out
+        assert "The allow itself opens nothing" in out
+        assert "a project allow (shield.allow) or a shield.override opens" in out
+        assert "is not running" not in out
+
+    @pytest.mark.parametrize(
         ("refusal", "named"),
         [
             pytest.param(

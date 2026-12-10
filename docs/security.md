@@ -161,7 +161,9 @@ keeps one shape: an entry adds set elements, never a rule.
   pin is live without the denies. A deny of a parent domain does not take a
   `host:port` name below it out of DNS: dnsmasq lets the more specific name
   through, as it does for a whole-host allow, and the packet filter decides
-  by address.
+  by address. The operator's own runtime deny is theirs to take back: a live
+  `allow` of the same target lifts it and grants nothing, so the pin opens
+  the host again.
 - **A pin does not follow DNS.** It holds the addresses of the last launch,
   restart or reload; a tier that resolves names once refreshes them at `up`
   and `down` too. A `host:port` entry for a name behind a rotating CDN can
