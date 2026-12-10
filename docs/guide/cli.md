@@ -274,8 +274,11 @@ A deny of a name wins by name too. On a `dnsmasq-*` tier the name itself is
 recorded and sinkholed, and a project allow of that name loses its
 [pin](../security.md#the-pinned-allow) at once: the name stays closed when it
 moves to an address the deny never resolved. On `lookup` and `getent` the
-deny holds the resolved addresses only. Like an [allow](#allow) of a name,
-the verb fails on a running container whose dnsmasq is gone.
+deny holds the resolved addresses only, and the name keeps its pin: the pin
+is closed at a denied address and open at any other, such as the address
+that a later reload pins. There, deny that address too, or take the entry out
+of the project's allow list. Like an [allow](#allow) of a name, the verb
+fails on a running container whose dnsmasq is gone.
 
 A name that resolves to no address when the deny is given is not denied at
 all: the command fails with `No IPs denied`, and a pin of the name stays.
