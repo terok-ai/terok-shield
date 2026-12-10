@@ -237,8 +237,9 @@ allow_ip(container, ip)
 │   └── yes → nft delete from t20_security_deny set     (un-deny)
 │
 ├── nft add element             add to t40_project_allow set
-│                               (timeout 0s on the live tier,
-│                                so it never auto-expires)
+│                               (with a ten-year timeout on the
+│                                live tier, so it does not expire
+│                                with the learned addresses)
 │
 └── upsert +ip into policy/live (flips any prior deny of this IP)
 ```

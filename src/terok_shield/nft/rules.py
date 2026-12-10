@@ -72,6 +72,7 @@ from .constants import (
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
     NFLOG_GROUP,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
@@ -397,7 +398,7 @@ class RulesetBuilder:
         """Add IPs to the tier-40 project-allow sets, honouring the dnsmasq permanent-element rule.
 
         When a ``set_timeout`` is configured (live tier), profile/live IPs are
-        written with ``timeout 0s`` so they do not auto-expire with the
+        written with the permanent timeout, so they do not expire with the
         dnsmasq-learned entries.
         """
         return add_elements_dual(ips, permanent=bool(self._set_timeout))
@@ -636,11 +637,11 @@ def add_elements_dual(ips: list[str], *, permanent: bool = False) -> str:
     """Add IPs to the tier-40 project-allow sets, split by address family.
 
     Args:
-        permanent: annotate elements with ``timeout 0s`` so profile/live IPs
-            never expire in the dnsmasq-tier allow set (which carries a default
+        permanent: give each element the permanent timeout, so profile/live
+            IPs stay in the dnsmasq-tier allow set (which carries a default
             element timeout for learned IPs).
     """
-    return _emit_dual(add_elements, TIER_PROJECT_ALLOW, ips, timeout_zero=permanent)
+    return _emit_dual(add_elements, TIER_PROJECT_ALLOW, ips, permanent=permanent)
 
 
 def add_deny_elements_dual(ips: list[str]) -> str:
@@ -732,8 +733,9 @@ def arm_bypass_window(timeout: str) -> str:
 
     Raises:
         ValueError: When *timeout* is not an nft timeout, or is zero — nft
-            reads ``timeout 0s`` as *never*, which would open a permanent
-            allow-all window no countdown reports.
+            sends ``timeout 0s`` as no timeout at all, and an element
+            without one never leaves this set: a permanent allow-all
+            window no countdown reports.
     """
     _safe_window_timeout(timeout)
     return disarm_bypass_window() + (
@@ -817,7 +819,7 @@ def _set_block(nft_output: str, set_name: str) -> str:
 def parse_set_elements(nft_output: str) -> list[tuple[str, str]]:
     """Parse ``nft list set`` output into ``(ip, timeout)`` pairs.
 
-    *timeout* is the element's printed timeout token (``"30m"``, ``"0s"``,
+    *timeout* is the element's printed timeout token (``"30m"``, ``"3650d"``,
     compound ``"1h22m"``) or ``""`` when the element carries none.  The
     remaining ``expires`` countdown is deliberately dropped — a restore via
     [`restore_elements`][terok_shield.nft.rules.restore_elements] re-grants
@@ -875,7 +877,7 @@ def add_elements(
     ips: list[str],
     table: str = NFT_TABLE,
     *,
-    timeout_zero: bool = False,
+    permanent: bool = False,
     timeouts: Mapping[str, int] | None = None,
 ) -> str:
     """Generate an nft command to add validated IPs to a set.
@@ -884,12 +886,13 @@ def add_elements(
     Returns empty string if no valid IPs.
 
     Args:
-        timeout_zero: annotate each element with ``timeout 0s`` so it never
-            expires, even in a set that carries a default element timeout.
+        permanent: give each element the timeout that outlasts the ruleset
+            (``WORKAROUND(nft-no-never-timeout)``), so it stays in a set
+            that carries a default element timeout.
         timeouts: per-address kernel timeouts in whole seconds (keys in any
             notation ``safe_ip`` accepts); each is validated before it is
-            written, and ``0`` is refused — nft reads ``timeout 0s`` as
-            *never*, the opposite of an element about to run out.
+            written, and ``0`` is refused — nft sends ``timeout 0s`` as no
+            timeout at all, the opposite of an element about to run out.
     """
     set_name = _safe_ident(set_name)
     table = " ".join(_safe_ident(part) for part in table.split())
@@ -897,8 +900,8 @@ def add_elements(
     if not valid:
         return ""
     timed = {safe_ip(ip): _safe_seconds(seconds) for ip, seconds in (timeouts or {}).items()}
-    if timeout_zero:
-        elements = ", ".join(f"{ip} timeout 0s" for ip in valid)
+    if permanent:
+        elements = ", ".join(f"{ip} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" for ip in valid)
     else:
         elements = ", ".join(f"{ip} timeout {timed[ip]}s" if ip in timed else ip for ip in valid)
     return f"add element {table} {set_name} {{ {elements} }}\n"
@@ -1051,8 +1054,8 @@ def _safe_window_timeout(value: str) -> str:
 
     Raises:
         ValueError: For anything ``_safe_timeout`` refuses, and for a zero
-            count — nft reads ``timeout 0s`` as *never*, so a zero-length
-            window would be a permanent one.
+            count — nft sends ``timeout 0s`` as no timeout at all, so a
+            zero-length window would be a permanent one.
     """
     _safe_timeout(value)
     if int(value[:-1]) == 0:
@@ -1067,7 +1070,7 @@ def _safe_seconds(value: int) -> int:
     """Validate an element timeout in whole seconds: an int in ``1..ELEMENT_TIMEOUT_MAX_SECONDS``.
 
     Raises:
-        ValueError: For a non-int, zero (nft's *never*), a negative, or a
+        ValueError: For a non-int, zero (no timeout at all), a negative, or a
             value past what nft accepts as a seconds literal.
     """
     if isinstance(value, bool) or not isinstance(value, int):

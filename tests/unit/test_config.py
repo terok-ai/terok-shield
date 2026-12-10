@@ -221,7 +221,7 @@ class TestBypassDuration:
         ],
     )
     def test_anything_else_fails_at_load(self, value: str) -> None:
-        """A zero count fails too: nft reads ``timeout 0s`` as *never*, a window nothing closes."""
+        """A zero count fails too: ``timeout 0s`` is no timeout at all, a window nothing closes."""
         with pytest.raises(ValidationError, match="nft timeout"):
             ShieldFileConfig(bypass_duration=value)
 

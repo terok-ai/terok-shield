@@ -59,6 +59,7 @@ from ..nft.constants import (
     DNSMASQ_BIND_KRUN,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_SET_TIMEOUT_DNSMASQ,
     NFT_TABLE,
     NFT_TABLE_NAME,
@@ -1246,10 +1247,11 @@ class HookMode:
             if nft_cmd:
                 self._nft_apply_best_effort(container, nft_cmd)
 
-        # When the live set has a default timeout (30 m), permanent IPs must use
-        # 'timeout 0s' so they are never evicted by the set's per-element expiry clock.
+        # The live set has a default timeout (30 m), which an element without a
+        # timeout of its own takes: WORKAROUND(nft-no-never-timeout).
         tier = bundle.read_dns_tier()
-        element = f"{{ {ip} timeout 0s }}" if tier is not None and tier.live else f"{{ {ip} }}"
+        live = tier is not None and tier.live
+        element = f"{{ {ip} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}" if live else f"{{ {ip} }}"
 
         self._runner.nft_via_nsenter(
             container,
@@ -2591,9 +2593,10 @@ def _pinned_elements(pins: Iterable[PinnedAllow]) -> str:
 def _override_elements(seeds: Sequence[OverrideSeed], now: float) -> str:
     """nft commands adding *seeds* to the t10 sets, each expiring one timed to its deadline.
 
-    The seconds left are rounded down, and never below one: nft reads
-    ``timeout 0s`` as *never*, so an override in its last second must still
-    carry a timeout.  A deadline further out than nft takes is cut to the
+    The seconds left are rounded down, and never below one: nft sends
+    ``timeout 0s`` as no timeout at all, and an element without one never
+    leaves the t10 set, so an override in its last second must still carry
+    a timeout.  A deadline further out than nft takes is cut to the
     longest timeout it does — the element runs out early, never late, and
     the next rebuild re-times it.
     """

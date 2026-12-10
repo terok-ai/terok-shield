@@ -40,6 +40,7 @@ from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
     DNSMASQ_BIND_DEFAULT,
     DNSMASQ_BIND_KRUN,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
@@ -352,11 +353,16 @@ def test_allow_persists_and_deduplicates_overlay(
     assert lines.count(f"+{TEST_IP1}") == 1
 
 
-def test_allow_ip_uses_timeout_zero_in_dnsmasq_tier(
+def test_allow_ip_gives_the_element_the_permanent_timeout_in_dnsmasq_tier(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
 ) -> None:
-    """allow_ip() adds 'timeout 0s' when dnsmasq tier is active so the element never expires."""
+    """allow_ip() keeps the address past the default timeout of the live set.
+
+    An element with no timeout of its own takes that default, and nft sends
+    ``timeout 0s`` as none at all: the allow would run out with the
+    addresses that dnsmasq learned.
+    """
     harness = make_hook_mode(config=make_config())
     sd = harness.config.state_dir.resolve()
     StateBundle(sd).dns_tier.write_text(f"{DnsTier.DNSMASQ_LIVE.value}\n")
@@ -364,14 +370,14 @@ def test_allow_ip_uses_timeout_zero_in_dnsmasq_tier(
     harness.mode.allow_ip("test-ctr", TEST_IP1)
 
     element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
-    assert "timeout 0s" in element_arg
+    assert element_arg == f"{{ {TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}"
 
 
-def test_allow_ip_no_timeout_zero_without_dnsmasq_tier(
+def test_allow_ip_writes_no_timeout_without_dnsmasq_tier(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
 ) -> None:
-    """allow_ip() omits 'timeout 0s' when dnsmasq tier is not active."""
+    """allow_ip() writes a plain element where the set has no timeout to outlast."""
     harness = make_hook_mode(config=make_config())
     sd = harness.config.state_dir.resolve()
     StateBundle(sd).dns_tier.write_text(f"{DnsTier.LOOKUP.value}\n")
@@ -379,7 +385,7 @@ def test_allow_ip_no_timeout_zero_without_dnsmasq_tier(
     harness.mode.allow_ip("test-ctr", TEST_IP1)
 
     element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
-    assert "timeout 0s" not in element_arg
+    assert element_arg == f"{{ {TEST_IP1} }}"
 
 
 @pytest.mark.parametrize(
@@ -1119,6 +1125,10 @@ def _snapshot_output(elements: str) -> str:
     )
 
 
+_PERMANENT_AS_LISTED = f"timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} expires 3649d23h59m58s112ms"
+"""How ``nft list set`` prints the timeout of an element the shield seeded to stay."""
+
+
 def _restore_stdins(runner_mock: mock.Mock) -> list[str]:
     """Every non-empty stdin batch passed to nft_via_nsenter."""
     calls = runner_mock.nft_via_nsenter.call_args_list
@@ -1143,7 +1153,8 @@ def test_shield_up_restores_learned_elements(
     harness.runner.nft_via_nsenter.side_effect = [
         "table inet terok_shield {}",  # shield_state()
         _snapshot_output(
-            f"{TEST_IP1} timeout 0s, {TEST_IP3} timeout 30m expires 2m, {TEST_IP4} timeout 30m"
+            f"{TEST_IP1} {_PERMANENT_AS_LISTED}, {TEST_IP3} timeout 30m expires 2m, "
+            f"{TEST_IP4} timeout 30m"
         ),  # snapshot v4
         "",  # snapshot v6
         "",  # apply hook ruleset
@@ -1179,7 +1190,9 @@ def test_shield_down_carries_allow_sets_into_down_table(
     harness.mode._container_ruleset = lambda _c: harness.ruleset
     harness.runner.nft_via_nsenter.side_effect = [
         "table inet terok_shield {}",  # shield_state()
-        _snapshot_output(f"{TEST_IP1} timeout 0s, {TEST_IP3} timeout 30m"),  # snapshot v4
+        _snapshot_output(
+            f"{TEST_IP1} {_PERMANENT_AS_LISTED}, {TEST_IP3} timeout 30m"
+        ),  # snapshot v4
         "",  # snapshot v6
         "",  # apply down ruleset
         "",  # restore allow sets
@@ -1192,7 +1205,7 @@ def test_shield_down_carries_allow_sets_into_down_table(
     harness.mode.shield_down("test-ctr")
 
     restore = next(s for s in _restore_stdins(harness.runner) if "t40_project_allow_v4" in s)
-    assert f"{TEST_IP1} timeout 0s" in restore
+    assert f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in restore
     assert f"{TEST_IP3} timeout 30m" in restore
 
 
@@ -6779,7 +6792,7 @@ def test_reload_arms_no_window_that_was_not_open(
 def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:
-    """Under a second left after the rebuild is no window: nft reads ``timeout 0s`` as never."""
+    """Under a second left after the rebuild is no window: ``timeout 0s`` is no timeout at all."""
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
     clock = itertools.chain([100.0], itertools.repeat(100.5))
 

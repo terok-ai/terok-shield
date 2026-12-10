@@ -44,7 +44,7 @@ SAST scan.
 - `_safe_port()` — validates port range, rejects bools
 - `_safe_ident()` / `_safe_timeout()` — validate nft set/table names and set-element timeouts
 - `_safe_seconds()` — validates a per-element override timeout: whole seconds, at least 1
-  (nft reads `timeout 0s` as *never*), at most the longest seconds literal nft accepts
+  (nft sends `timeout 0s` as no timeout at all), at most the longest seconds literal nft accepts
 - `_safe_window_timeout()` — validates a bypass-window duration: a `_safe_timeout()` value
   with a non-zero count, for the same reason — a zero-length window would never close
 
@@ -332,8 +332,12 @@ are maintained:
 - `t40_project_allow_v4` (`type ipv4_addr; flags interval;`) — IPv4 allowlist
 - `t40_project_allow_v6` (`type ipv6_addr; flags interval;`) — IPv6 allowlist
 
-On the live tier the project-allow sets also carry a `timeout` flag so
-dnsmasq-learned entries auto-expire. Parallel `t20_security_deny_v4` /
+On the live tier the project-allow sets also carry a `timeout` flag and a
+default of 30 minutes, so dnsmasq-learned entries auto-expire. An address
+that the policy names itself must stay, so the shield adds it with a
+timeout of ten years, which every rebuild starts again: nft has a word for
+*never* only from version 1.1.1, and it sends `timeout 0s` as no timeout at
+all, which leaves the element on the default. Parallel `t20_security_deny_v4` /
 `t20_security_deny_v6` sets hold explicitly denied destinations. The
 `t10_override` and `bypass_window` sets always carry the `timeout` flag with
 no default: each element brings its own timeout, or none at all. The

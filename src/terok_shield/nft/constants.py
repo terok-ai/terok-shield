@@ -92,6 +92,14 @@ DNSMASQ_BIND_DEFAULT = "127.0.0.1"
 DNSMASQ_BIND_KRUN = "169.254.1.3"
 NFT_SET_TIMEOUT_DNSMASQ = "30m"  # set element timeout when dnsmasq manages IPs
 
+# WORKAROUND(nft-no-never-timeout): the timeout of an element that must stay in
+# a set with a default timeout.  nft sends an element's ``timeout 0s`` as no
+# timeout at all, and the kernel then gives the element the default of its
+# set; ``timeout never`` exists only from nft 1.1.1.  So an element that must
+# not expire carries a timeout that outlasts every container, and each
+# rebuild times it afresh.
+NFT_ELEMENT_TIMEOUT_PERMANENT = "3650d"
+
 # Longest element timeout the shield writes, in seconds (~3.2 years).  nft
 # 1.1.6 refuses a seconds literal of 100000000 or more ("value too large"),
 # so a deadline further out is written as this cap — the element runs out

@@ -25,8 +25,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 #: One count and one unit, the same grammar the nft element carries
 #: (``terok_shield.nft.rules`` validates it again before interpolating).  The
-#: count is at least one: nft reads ``timeout 0s`` as *never*, and a window
-#: that never closes is no timed window.
+#: count is at least one: nft sends ``timeout 0s`` as no timeout at all, and a
+#: window that never closes is no timed window.
 _NFT_TIMEOUT_RE = re.compile(r"0*[1-9]\d*[smhd]")
 
 
@@ -71,8 +71,9 @@ class ShieldFileConfig(BaseModel):
     def _duration_is_an_nft_timeout(cls, v: str) -> str:
         """Reject at load what the shield would refuse at arm time — a non-zero count and one unit.
 
-        A zero count is refused too: nft takes ``timeout 0s`` as *never*, so
-        it would open a window that no countdown reports and nothing closes.
+        A zero count is refused too: nft sends ``timeout 0s`` as no timeout
+        at all, so it would open a window that no countdown reports and
+        nothing closes.
         """
         if not _NFT_TIMEOUT_RE.fullmatch(v):
             raise ValueError(

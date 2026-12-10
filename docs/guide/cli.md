@@ -370,9 +370,10 @@ restart, a host process that dies — closes it sooner rather than later.
 Nothing renews it, and there is no host-side deadline to go stale: the
 countdown the bare verb prints is read straight from nft, in whole seconds
 (`nft -T`), from the window's own set. A zero duration (`0s`, `0m`) is
-refused, here and as `bypass_duration`: nft reads `timeout 0s` as *never*,
-which would open a window no countdown reports. Opening the window while one
-is open replaces its countdown, so `--for 1m` also shortens a longer window.
+refused, here and as `bypass_duration`: nft sends `timeout 0s` as no timeout
+at all, which would open a window no countdown reports and nothing closes.
+Opening the window while one is open replaces its countdown, so `--for 1m`
+also shortens a longer window.
 A ruleset holding a window element with no timeout at all is not reported as
 UP — `status` says `error`, and the bare verb refuses to read a window from it
 (`--off` still closes it):

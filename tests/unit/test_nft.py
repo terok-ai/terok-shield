@@ -23,6 +23,7 @@ from terok_shield.nft.constants import (
     DOWN_LOG_PREFIX,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
+    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_HOST_LOOPBACK_MAP,
     PRIVATE_RANGES,
@@ -404,6 +405,23 @@ def test_add_elements_returns_empty_when_no_ips_survive_validation(ips: list[str
     assert add_elements("t40_project_allow_v4", ips) == ""
 
 
+def test_add_elements_gives_a_permanent_element_a_timeout_of_its_own() -> None:
+    """A permanent element never carries ``timeout 0s``: nft sends that as no timeout at all.
+
+    The kernel then gives the element the default of its set, and the
+    address would run out with those that dnsmasq learned.  So the timeout
+    is one that nft takes, with a count above zero.
+    """
+    cmd = add_elements("t40_project_allow_v4", [TEST_IP1, TEST_NET1], permanent=True)
+
+    assert cmd == (
+        f"add element {NFT_TABLE} t40_project_allow_v4 {{ "
+        f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}, "
+        f"{TEST_NET1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}\n"
+    )
+    assert int(_safe_timeout(NFT_ELEMENT_TIMEOUT_PERMANENT)[:-1]) > 0
+
+
 @pytest.mark.parametrize(
     ("set_name", "table"),
     [
@@ -587,7 +605,7 @@ def test_override_elements_carry_the_seconds_their_override_has_left() -> None:
     ],
 )
 def test_override_element_timeouts_are_validated(seconds: object) -> None:
-    """``timeout 0s`` would mean *never* — the opposite of an override about to run out."""
+    """``timeout 0s`` is no timeout at all — the opposite of an override about to run out."""
     with pytest.raises(ValueError):
         add_override_elements_dual([TEST_IP1], timeouts={TEST_IP1: seconds})  # type: ignore[dict-item]
 
@@ -636,7 +654,7 @@ def test_arm_bypass_window_rejects_bad_timeout() -> None:
 
 @pytest.mark.parametrize("duration", ["0s", "0m", "0h", "00d"])
 def test_arm_bypass_window_refuses_a_zero_duration(duration: str) -> None:
-    """nft reads ``timeout 0s`` as *never*: a zero-length window would be a permanent allow-all."""
+    """``timeout 0s`` is no timeout at all: a zero-length window would be a permanent allow-all."""
     with pytest.raises(ValueError, match="never expires"):
         arm_bypass_window(duration)
 
@@ -1597,6 +1615,10 @@ class TestSetTimeout:
 # ── Set-element snapshot parsing / restore ──────────────
 
 
+_PERMANENT_AS_LISTED = f"timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} expires 3649d23h59m58s112ms"
+"""How ``nft list set`` prints the timeout of an element the shield seeded to stay."""
+
+
 def _list_set_output(elements: str) -> str:
     """Wrap an elements block in realistic ``nft list set`` output."""
     return (
@@ -1615,15 +1637,15 @@ class TestParseSetElements:
     """parse_set_elements() — snapshotting a live allow set."""
 
     def test_parses_timed_permanent_and_bare_elements(self) -> None:
-        """Learned (timed), seeded (0s), and untimed elements all round out."""
+        """Learned (timed), seeded (permanent), and untimed elements all round out."""
         out = _list_set_output(
             f"{TEST_IP1} timeout 30m expires 22m10s,\n"
-            f"\t\t\t     {TEST_IP2} timeout 0s,\n"
+            f"\t\t\t     {TEST_IP2} {_PERMANENT_AS_LISTED},\n"
             f"\t\t\t     {TEST_NET1} }}"
         )
         assert parse_set_elements(out) == [
             (TEST_IP1, "30m"),
-            (TEST_IP2, "0s"),
+            (TEST_IP2, NFT_ELEMENT_TIMEOUT_PERMANENT),
             (TEST_NET1, ""),
         ]
 
@@ -1654,19 +1676,22 @@ class TestRestoreElements:
     def test_emits_single_grouped_add(self) -> None:
         """All elements of one set land in one add command, timeouts intact."""
         cmd = restore_elements(
-            "t40_project_allow_v4", [(TEST_IP1, "30m"), (TEST_IP2, "0s"), (TEST_NET1, "")]
+            "t40_project_allow_v4",
+            [(TEST_IP1, "30m"), (TEST_IP2, NFT_ELEMENT_TIMEOUT_PERMANENT), (TEST_NET1, "")],
         )
         assert cmd == (
-            f"add element inet terok_shield t40_project_allow_v4 "
-            f"{{ {TEST_IP1} timeout 30m, {TEST_IP2} timeout 0s, {TEST_NET1} }}\n"
+            f"add element inet terok_shield t40_project_allow_v4 {{ {TEST_IP1} timeout 30m, "
+            f"{TEST_IP2} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}, {TEST_NET1} }}\n"
         )
 
     def test_round_trips_a_parsed_snapshot(self) -> None:
         """parse → restore reproduces every element with its timeout."""
-        out = _list_set_output(f"{TEST_IP1} timeout 30m expires 2m, {TEST_IP2} timeout 0s")
+        out = _list_set_output(
+            f"{TEST_IP1} timeout 30m expires 2m, {TEST_IP2} {_PERMANENT_AS_LISTED}"
+        )
         cmd = restore_elements("t40_project_allow_v4", parse_set_elements(out))
         assert f"{TEST_IP1} timeout 30m" in cmd
-        assert f"{TEST_IP2} timeout 0s" in cmd
+        assert f"{TEST_IP2} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in cmd
         assert "expires" not in cmd  # a restore re-grants the full timeout
 
     def test_empty_snapshot_restores_nothing(self) -> None:
