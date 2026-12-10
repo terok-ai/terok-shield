@@ -43,7 +43,7 @@ from terok_shield.nft.constants import (
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
 )
-from terok_shield.nft.rules import RulesetBuilder, flush_pinned_sets
+from terok_shield.nft.rules import RulesetBuilder, add_elements_dual, flush_pinned_sets
 from terok_shield.policy import LOCALHOST, expiry_deadline
 from terok_shield.run import ExecError, ShieldNeedsSetup
 from terok_shield.state import SecurityTierRefusal, StateBundle, read_name_resolution
@@ -6202,9 +6202,6 @@ def test_preview_pins_the_literals_and_leaves_the_names_out(
 
 # ── reload: a restart's policy on a container that keeps running ─────────
 
-_ALLOW_SETS_FLUSH = f"flush set {NFT_TABLE} t40_project_allow_v4\n"
-"""How the reset that follows a reload's rebuild starts: the learned addresses go."""
-
 _DNSMASQ_RELAUNCH = "dnsmasq relaunch"
 """The step a reload's dnsmasq relaunch leaves in the order ``_reload`` records."""
 
@@ -6275,8 +6272,8 @@ def test_reload_rebuilds_a_running_container_in_the_posture_it_holds(
 ) -> None:
     """A reload never changes the posture: the table is rebuilt as what it was.
 
-    dnsmasq takes the new config first, so nothing it learns after the allow
-    sets are emptied comes from the old one.
+    dnsmasq takes the new config first, so nothing it learns into the new
+    allow sets comes from the old one.
     """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
@@ -6285,7 +6282,6 @@ def test_reload_rebuilds_a_running_container_in_the_posture_it_holds(
     assert held is posture
     (rebuild,) = [i for i, step in enumerate(steps) if publication in step]
     assert steps.index(_DNSMASQ_RELAUNCH) < rebuild
-    assert steps[-1].startswith(_ALLOW_SETS_FLUSH)
     assert not any(
         other in step for step in steps for other in {"up ruleset", "down ruleset"} - {publication}
     )
@@ -6329,24 +6325,66 @@ def test_reload_opens_a_lan_host_the_project_now_allows(
     assert _LAN_HOST_SEED in publication
 
 
-def test_reload_forgets_what_the_container_learned_under_the_old_policy(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+@pytest.mark.parametrize(
+    "posture", [ShieldState.UP, ShieldState.DOWN, ShieldState.DISENGAGED], ids=lambda p: p.value
+)
+def test_reload_carries_nothing_that_the_container_learned_under_the_old_policy(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, posture: ShieldState
 ) -> None:
-    """An address learned through an allow the policy dropped does not outlive the allow.
+    """An address learned through an allow the policy dropped never enters the new table.
 
-    The rebuild carries the allow sets over, as every rebuild does; the reset
-    after it returns them to the seeds of the new policy.
+    Every other rebuild copies the allow sets from the table it replaces.
+    A reload must not: the address would be accepted again until a later
+    step took it out, and for good when that step failed.
     """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
     learned = [("t40_project_allow_v4", TEST_IP99, "")]
 
     with mock.patch.object(HookMode, "_snapshot_allow_sets", return_value=learned):
-        _held, steps = _reload(harness, ShieldState.UP)
+        _held, steps = _reload(harness, posture)
 
-    (carried,) = [i for i, step in enumerate(steps) if TEST_IP99 in step]
-    (emptied,) = [i for i, step in enumerate(steps) if step.startswith(_ALLOW_SETS_FLUSH)]
-    assert carried < emptied
-    assert emptied == len(steps) - 1
+    assert not any(TEST_IP99 in step for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("posture", "publication"),
+    [
+        pytest.param(ShieldState.DOWN, "down ruleset", id="down"),
+        pytest.param(ShieldState.DISENGAGED, "down ruleset", id="disengaged"),
+    ],
+)
+def test_reload_seeds_the_allow_sets_of_a_lowered_shield_with_its_table(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    posture: ShieldState,
+    publication: str,
+) -> None:
+    """A lowered shield tags by the allow sets what a raised one would accept.
+
+    Its ordinary rebuild copies them from the table it replaces.  A reload
+    copies nothing, so it seeds them from the new policy, in the
+    transaction that publishes the table: no connection to an allowed
+    address is recorded as accepted only because the shield is down.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.ruleset.add_elements_dual.side_effect = add_elements_dual
+
+    _held, steps = _reload(harness, posture, project_allow=(TEST_IP1,))
+
+    (seeded,) = [step for step in steps if add_elements_dual([TEST_IP1]) in step]
+    assert publication in seeded
+
+
+def test_reload_seeds_the_allow_sets_of_a_raised_shield_once(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A raised shield gets the seeds of the new policy from its rebuild, and from no step after."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.ruleset.add_elements_dual.side_effect = add_elements_dual
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(TEST_IP1,))
+
+    assert [add_elements_dual([TEST_IP1]) in step for step in steps].count(True) == 1
 
 
 def test_reload_leaves_a_quarantined_ruleset_as_it_is(
@@ -6500,7 +6538,7 @@ def test_reload_is_one_authoring_that_rebuilds_as_one_change(
     assert _locks("sync") == [(False, True)]
     assert _locks("posture") == [(False, True), (False, True), (True, True)]
     assert set(_locks("window")) == {(True, True)}
-    assert len(_locks("nft")) >= 2 + (window is not None)  # the rebuild, the reset, the window
+    assert len(_locks("nft")) >= 2 + (window is not None)  # the rebuild, its check, the window
     assert set(_locks("nft")) == {(True, True)}
     assert not _lock_held(bundle)
     assert not _authoring(bundle)
@@ -6623,7 +6661,6 @@ _NO_SUCH_SET = ExecError(["nft", "-f", "-"], 1, "Error: No such file or director
     ("step", "error"),
     [
         pytest.param("shield_up", _NO_SUCH_SET, id="rebuild"),
-        pytest.param("shield_reset", _NO_SUCH_SET, id="reset"),
         pytest.param("arm_window", RuntimeError("the window opens only in UP"), id="window"),
     ],
 )
@@ -6694,7 +6731,7 @@ def test_reload_keeps_an_open_window_for_the_time_it_had_left(
     armed = re.search(rf"bypass_window_v4 {{ {re.escape(ANY_IPV4)} timeout (\d+)s }}", steps[-1])
     assert armed is not None
     assert 1 <= int(armed.group(1)) <= 120
-    assert steps[-2].startswith(_ALLOW_SETS_FLUSH)
+    assert "up ruleset" in steps[-2]
 
 
 @pytest.mark.parametrize("window", [None, 0], ids=["none-open", "last-second"])

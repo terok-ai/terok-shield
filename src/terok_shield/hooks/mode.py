@@ -503,9 +503,10 @@ class HookMode:
         One change.  The posture and the timed window are read here, under
         the lock that every posture verb takes, so the rebuild keeps what the
         container holds now and not what it held when the reload began.  The
-        allow sets return to the seeds of the new policy, and a window that
-        is open keeps the time it has left.  A stopped or quarantined
-        container is left as it is.
+        rebuild seeds the allow sets from the new policy and carries no
+        learned address across (*reloading*), and a window that is open keeps
+        the time it has left.  A stopped or quarantined container is left as
+        it is.
 
         Only a quarantine can land between the reading and the rebuild,
         because it takes no lock.  The rebuild then fails as a whole
@@ -531,7 +532,6 @@ class HookMode:
                 self.shield_down(
                     container, disengaged=posture is ShieldState.DISENGAGED, reloading=True
                 )
-            self.shield_reset(container)
             if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
                 self.arm_window(container, f"{left}s")
         except (ExecError, RuntimeError):
@@ -1925,10 +1925,13 @@ class HookMode:
 
         With *reloading* the rebuild is a reload's, made under the reload's
         lock.  Its names are resolved and its dnsmasq is restarted already,
-        so neither is done here, where the lock would wait on it.  And it
-        replaces a policy ruleset only: a quarantine that landed after the
-        reload read the posture stays, and the transaction fails
-        (``_KEEP_QUARANTINE``).
+        so neither is done here, where the lock would wait on it.  It carries
+        no learned address across: an address learned under an entry that the
+        new policy dropped must not come back.  So the allow sets are seeded
+        from the bundle, with the table, where every other rebuild copies
+        them from the table it replaces.  And it replaces a policy ruleset
+        only: a quarantine that landed after the reload read the posture
+        stays, and the transaction fails (``_KEEP_QUARANTINE``).
         """
         sd = self._config.state_dir.resolve()
         if not reloading:
@@ -1948,11 +1951,15 @@ class HookMode:
             if reloading:
                 stdin = _KEEP_QUARANTINE + stdin
             snapshot = (
-                [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
+                []
+                if reloading or current == ShieldState.OFFLINE
+                else self._snapshot_allow_sets(container)
             )
             seeds = "" if disengaged else add_deny_elements_dual(sorted(bundle.read_denied_ips()))
             seeds += _override_elements(bundle.read_override_seeds(), time.time())
             seeds += _pinned_elements(bundle.read_pinned_allows())
+            if reloading:
+                seeds += ruleset.add_elements_dual(bundle.read_effective_ips())
             if seeds:
                 stdin += f"\n{seeds}"
             self._runner.nft_via_nsenter(container, stdin=stdin)
@@ -2029,10 +2036,12 @@ class HookMode:
 
         With *reloading* the rebuild is a reload's, made under the reload's
         lock.  Its names are resolved and its dnsmasq is restarted already,
-        so neither is done here, where the lock would wait on it.  And it
-        replaces a policy ruleset only: a quarantine that landed after the
-        reload read the posture stays, and the transaction fails
-        (``_KEEP_QUARANTINE``).
+        so neither is done here, where the lock would wait on it.  It carries
+        no learned address across: an address learned under an entry that the
+        new policy dropped must not come back, so the allow sets hold the
+        seeds of the new policy alone.  And it replaces a policy ruleset
+        only: a quarantine that landed after the reload read the posture
+        stays, and the transaction fails (``_KEEP_QUARANTINE``).
         """
         sd = self._config.state_dir.resolve()
         if not reloading:
@@ -2049,7 +2058,9 @@ class HookMode:
             if reloading:
                 stdin = _KEEP_QUARANTINE + stdin
             snapshot = (
-                [] if current == ShieldState.OFFLINE else self._snapshot_allow_sets(container)
+                []
+                if reloading or current == ShieldState.OFFLINE
+                else self._snapshot_allow_sets(container)
             )
             denied_ips = sorted(StateBundle(sd).read_denied_ips())
             seeds = add_deny_elements_dual(denied_ips)
