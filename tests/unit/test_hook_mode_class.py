@@ -6823,6 +6823,37 @@ def test_reload_reports_a_failed_rebuild_and_a_dnsmasq_that_is_gone_together(
         )
 
 
+@pytest.mark.parametrize(
+    ("dnsmasq_runs", "said"),
+    [
+        pytest.param(True, "dnsmasq dead", id="the-second-restart-alone"),
+        pytest.param(False, "no dnsmasq runs for test-ctr", id="the-first-fault-is-kept"),
+    ],
+)
+def test_reload_fails_when_the_restart_after_the_rebuild_fails(
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    dnsmasq_runs: bool,
+    said: str,
+) -> None:
+    """A config that changed while the reload worked needs a second restart: its failure is no warning.
+
+    The reload would return with a dnsmasq that the restart left dead.  An
+    earlier fault of dnsmasq stays the one that the caller hears.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    dead = RuntimeError("dnsmasq dead")
+
+    with (
+        mock.patch.object(HookMode, "_sync_dns_plane", side_effect=dead) as sync,
+        pytest.raises(RuntimeError, match=f"{said}.*; the reload did the rest: {_RESTART_APPLIES}"),
+    ):
+        _reload(harness, ShieldState.UP, dnsmasq_runs=dnsmasq_runs)
+
+    assert sync.call_args.kwargs == {"strict": True}
+    assert any("up ruleset" in step for step in _stdins(harness))
+
+
 def test_reload_refuses_a_ruleset_it_does_not_recognise_before_anything_changes(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:

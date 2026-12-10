@@ -464,6 +464,8 @@ class HookMode:
         because it does not restart, does not stop the rebuild.  The
         ruleset follows the policy all the same, and the reload fails after
         that: it never reports a policy as live that no resolver serves.
+        The same holds for the restart after the rebuild, which a config
+        that changed meanwhile calls for.
         A reload undoes nothing.  When the rebuild or dnsmasq fails, the
         bundle holds the new policy, and the message says that a restart
         of the container applies it.
@@ -524,7 +526,11 @@ class HookMode:
                 raise
             raise RuntimeError(f"{exc}; and {unserved}") from exc
         if posture not in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
-            self._sync_dns_plane(container, sd)
+            try:
+                self._sync_dns_plane(container, sd, strict=True)
+            except (RuntimeError, ExecError, OSError) as exc:
+                if unserved is None:
+                    unserved = exc
         if unserved is not None and posture is not ShieldState.OFFLINE:
             raise RuntimeError(
                 f"{unserved}; the reload did the rest: {_RESTART_APPLIES}"
