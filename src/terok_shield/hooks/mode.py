@@ -444,6 +444,11 @@ class HookMode:
         reads no policy, so its ruleset stays as it is; a stopped container
         gets the bundle alone, for its next start.
 
+        A container whose tier runs dnsmasq, and which runs none, has no
+        resolver to take the new config.  Its ruleset is rebuilt all the
+        same, so the firewall follows the policy, and the reload fails after
+        that: it never reports a policy as live that no resolver serves.
+
         The names take seconds to resolve, and the posture can change in
         that time.  So the posture to keep is read after them, under the
         container's lock, which every posture verb takes
@@ -467,7 +472,8 @@ class HookMode:
             RuntimeError: When the running ruleset is not one the shield
                 recognises — the message says whether the bundle was written
                 by then — when podman cannot say whether the container runs,
-                or when dnsmasq does not come back on the new config.
+                when dnsmasq does not come back on the new config, or, once
+                the ruleset is rebuilt, when no dnsmasq runs to take it.
             ValueError: When an entry carries a port the ruleset would not
                 enforce, before any tier is written.
         """
@@ -485,15 +491,15 @@ class HookMode:
         if posture is ShieldState.OFFLINE:
             return posture
         sd = self._config.state_dir.resolve()
-        if _runs_dnsmasq(sd) and not self._reload_dnsmasq(container, sd):
-            logger.warning(
-                "no dnsmasq runs for %s (no PID file), so nothing serves the new config "
-                "until its next start",
-                container,
-            )
+        served = not _runs_dnsmasq(sd) or self._reload_dnsmasq(container, sd)
         posture = self._rebuild_in_place(container)
         if posture not in (ShieldState.OFFLINE, ShieldState.QUARANTINE):
             self._sync_dns_plane(container, sd)
+        if not served and posture is not ShieldState.OFFLINE:
+            raise RuntimeError(
+                f"the policy is reloaded, but no dnsmasq runs for {container} (no PID file), "
+                "so nothing serves the new config until its next start"
+            )
         return posture
 
     @_one_change

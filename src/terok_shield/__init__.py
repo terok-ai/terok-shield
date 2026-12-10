@@ -420,7 +420,9 @@ class Shield:
         Raises:
             RuntimeError: When the running ruleset cannot be read or is not
                 one the shield recognises — the message says whether the
-                bundle was written by then.
+                bundle was written by then.  Also when the container's
+                dnsmasq does not come back on the new config, or does not
+                run at all: the message says what the reload applied.
             ValueError: When an entry carries a port the ruleset would not
                 enforce.
         """

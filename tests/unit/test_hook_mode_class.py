@@ -6759,20 +6759,44 @@ def test_reload_leaves_a_window_closed_that_ran_out_while_it_worked(
     assert not any(_WINDOW_ARMED in step for step in steps)
 
 
-def test_reload_says_when_no_dnsmasq_runs_to_take_the_new_config(
+@pytest.mark.parametrize(
+    ("posture", "publication"),
+    [
+        pytest.param(ShieldState.UP, "up ruleset", id="up"),
+        pytest.param(ShieldState.DOWN, "down ruleset", id="down"),
+        pytest.param(ShieldState.QUARANTINE, None, id="quarantine"),
+    ],
+)
+def test_reload_fails_when_no_dnsmasq_runs_to_take_the_new_config(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
-    caplog: pytest.LogCaptureFixture,
+    posture: ShieldState,
+    publication: str | None,
 ) -> None:
-    """A container whose dnsmasq is gone still gets its ruleset rebuilt, with a warning."""
+    """A container whose dnsmasq is gone gets its ruleset rebuilt, and then the reload fails.
+
+    The firewall follows the policy either way.  But a reload that returned
+    would report as live a policy that no resolver serves, and a retry after
+    a failed restart finds no PID file: it must not pass for a recovery.
+    """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
-    with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-        held, steps = _reload(harness, ShieldState.UP, dnsmasq_runs=False)
+    with pytest.raises(RuntimeError, match="no dnsmasq runs for test-ctr"):
+        _reload(harness, posture, dnsmasq_runs=False)
 
-    assert held is ShieldState.UP
-    assert any("up ruleset" in step for step in steps)
-    assert "no dnsmasq runs for test-ctr" in caplog.text
+    rebuilds = [s for s in _stdins(harness) if "up ruleset" in s or "down ruleset" in s]
+    assert [publication in step for step in rebuilds] == [True] * (publication is not None)
+
+
+def test_reload_of_a_container_that_stopped_before_the_rebuild_asks_for_no_dnsmasq(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A stopped container runs no dnsmasq, and its next start launches one: nothing failed."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    held, _steps = _reload(harness, ShieldState.UP, locked=ShieldState.OFFLINE, dnsmasq_runs=False)
+
+    assert held is ShieldState.OFFLINE
 
 
 def test_reload_relaunches_no_dnsmasq_on_a_tier_that_runs_none(
