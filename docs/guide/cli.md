@@ -241,9 +241,10 @@ that carries any runtime allow across a restart.
 
 On a `dnsmasq-*` tier the container's own dnsmasq serves a name. When a
 running container has none (its PID file is gone), an `allow` or a `deny` of a
-name records the entry and then fails: the error says that nothing serves the
-new config until the next start. Restart the container to get its resolver
-back.
+name that resolves records the entry and then fails: the error says that
+nothing serves the new config until the next start. Restart the container to
+get its resolver back. A name that resolves to no address fails before that,
+and nothing is recorded.
 
 ## deny
 
@@ -278,7 +279,9 @@ the verb fails on a running container whose dnsmasq is gone.
 
 A name that resolves to no address when the deny is given is not denied at
 all: the command fails with `No IPs denied`, and a pin of the name stays.
-Deny the pinned address instead.
+Deny the pinned address instead. That closes this address only: the name is
+pinned again at the address it has at the next launch, restart or reload. To
+keep the name closed, take its entry out of the project's allow list.
 
 ## down
 
