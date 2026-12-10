@@ -23,11 +23,11 @@ terok-shield status
 ## Profile file format
 
 Each profile is a plain text file in the unified policy grammar: one entry
-per line, prefixed with `+` (allow) or `-` (deny). A target is a domain
-(optionally `*.`-prefixed for every subdomain), an IP address or CIDR, with
-an optional `:port`. Comments start with `#`. The prefix is mandatory — a
-bare line is rejected at launch. Capitals in a target do not matter, as in
-DNS: `+API.Example.com` allows the host `api.example.com`.
+per line, prefixed with `+` (allow). A target is a domain (optionally
+`*.`-prefixed for every subdomain), an IP address or CIDR, with an optional
+`:port`. Comments start with `#`. The prefix is mandatory — a bare line is
+rejected at launch. Capitals in a target do not matter, as in DNS:
+`+API.Example.com` allows the host `api.example.com`.
 
 ```text
 # My project's API servers
@@ -40,10 +40,12 @@ DNS: `+API.Example.com` allows the host `api.example.com`.
 
 # One port of one host
 +build.example.com:22
-
-# Refuse a host even if another profile admits it
--telemetry.example.com
 ```
+
+A profile only allows. The grammar also has a `-` (deny) prefix, and a line
+with it is valid in a profile, but the shield does not apply it: the line is
+read and dropped, and it refuses nothing. To refuse a host, use
+[`deny`](cli.md#deny) on the container.
 
 The reserved target `localhost` is a host-service grant: `+localhost:PORT`
 opens the host machine's own `localhost:PORT` to the container, which reaches

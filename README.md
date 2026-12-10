@@ -83,7 +83,7 @@ terok-shield ships with several bundled profiles
 
 No profile applies unless you name one.  To add a custom allowlist,
 create a `.txt` file in `~/.config/terok/shield/profiles` with one
-`+`-prefixed (allow) or `-`-prefixed (deny) entry per line — a domain,
+`+`-prefixed entry per line — a domain,
 an IP or CIDR, optionally `:port` — or `+localhost:PORT` to reach a
 service on the host's own loopback (as `host.containers.internal:PORT`
 inside the container):
