@@ -1766,6 +1766,19 @@ class StateBundle:
         entries = self.read_effective().pinned_entries()
         return pinned_allows(entries, read_name_resolution(self.project_resolved) or {})
 
+    def pins_of(self, target: str) -> list[PinnedAllow]:
+        """What the project tier's allows of *target* pin when no deny names it.
+
+        A deny of *target* takes no other pin out of the pinned allow, and
+        its lift puts no other one back
+        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]).
+        So these say whether a change of that deny moves the running pinned
+        sets.  The target is compared as targets are: a name in any case, a
+        network by the network it names.
+        """
+        entries = [e for e in self.read_effective().project_allow if _same_target(e.target, target)]
+        return pinned_allows(entries, read_name_resolution(self.project_resolved) or {})
+
     def read_override_ips(self, now: float | None = None) -> list[str]:
         """The tier-10 override set seed's addresses at *now* — see [`read_override_seeds`][terok_shield.state.StateBundle.read_override_seeds]."""
         return [seed.address for seed in self.read_override_seeds(now)]

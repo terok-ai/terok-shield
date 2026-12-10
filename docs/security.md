@@ -162,7 +162,8 @@ keeps one shape: an entry adds set elements, never a rule.
   target a deny names is not pinned at all. The deny set holds the addresses
   the deny resolved to, and the name can move to an address it never held, so
   the entry has no pin while the deny stands. A runtime deny takes the pin
-  out of the running sets at once, and every rebuild leaves it out. The
+  out of the running sets and out of the ruleset that a plain start replays
+  at once, and every rebuild leaves it out. The
   security tier is on record by name on every DNS tier. A runtime `deny` of a
   name is on record by name on the `dnsmasq-*` tiers; on `lookup` and
   `getent` it is on record by address, and wins by address only. A deny of a

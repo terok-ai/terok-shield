@@ -3355,6 +3355,27 @@ def test_live_override_of_a_name_opens_its_sinkhole_on_a_dnsmasq_tier(
     assert bundle.read_effective().override_domains() == [VAULT_HOST]
 
 
+def test_live_override_takes_a_name_in_any_case(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The tier files a name in lowercase, and the grant finds the name's answer under that form."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    _override_cache_answers(harness, f"{VAULT_HOST} {TEST_IP3}\n")
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.DOWN),
+        mock.patch.object(HookMode, "_reload_dnsmasq"),
+    ):
+        granted = harness.mode.override(
+            "test-ctr", VAULT_HOST.upper(), _SOON.isoformat(), reason=_REASON
+        )
+
+    assert granted == [TEST_IP3]
+    assert bundle.read_effective().override_domains() == [VAULT_HOST]
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -5850,17 +5871,100 @@ def test_an_allow_that_flips_the_deny_of_a_pinned_name_puts_its_pin_back(
     assert _stdins(harness) == [flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED]
 
 
-@pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
-def test_a_name_that_moves_no_pin_sends_nft_nothing(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str
+@pytest.mark.parametrize(
+    ("verb", "seeds"),
+    [
+        pytest.param("deny_domain", _PORT_SEED, id="deny"),
+        pytest.param("allow_domain", _LAN_HOST_SEED + _PORT_SEED, id="allow"),
+    ],
+)
+def test_a_repeated_name_verb_sends_again_the_swap_that_failed(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, seeds: str
 ) -> None:
-    """A name the project does not pin: the overlay and dnsmasq take the change, the ruleset none."""
-    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    """The bundle holds the change from the first call and says nothing of the running sets.
+
+    So the verb that is repeated cannot read from the bundle that the swap
+    is still owed.  It sends the swap whenever the name has pins to move.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    if verb == "allow_domain":
+        bundle.overlay_set("-", LAN_DOMAIN)
+    swaps: list[str] = []
+
+    def _nft(*_args: str, stdin: str | None = None, **_kwargs: object) -> str:
+        if stdin is not None:
+            swaps.append(stdin)
+            if len(swaps) == 1:
+                raise _NFT_REFUSED
+        return ""
+
+    harness.runner.nft_via_nsenter.side_effect = _nft
+    with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True):
+        with pytest.raises(RuntimeError, match="could not swap the pinned sets"):
+            getattr(harness.mode, verb)("test-ctr", LAN_DOMAIN)
+        getattr(harness.mode, verb)("test-ctr", LAN_DOMAIN)
+
+    assert swaps == [flush_pinned_sets() + seeds] * 2
+
+
+def test_a_name_verb_brings_the_ruleset_that_a_plain_start_replays_in_line(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The OCI hook replays ``ruleset.nft`` as it stands, so a deny takes the pin out of it too.
+
+    The allow that flips the deny writes the pin back.  The file is written
+    under the lock, with the overlay entry.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.mode._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+    written: list[bool] = []
+    rewrite = HookMode._rewrite_replayed_artifacts
+
+    def _noting(mode: HookMode, sd: Path, *, dnsmasq_conf: bool) -> None:
+        written.append(_lock_held(bundle))
+        rewrite(mode, sd, dnsmasq_conf=dnsmasq_conf)
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        mock.patch.object(
+            HookMode, "_rewrite_replayed_artifacts", autospec=True, side_effect=_noting
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
+        denied = bundle.ruleset.read_text()
+        harness.mode.allow_domain("test-ctr", LAN_DOMAIN)
+
+    assert _LAN_HOST_SEED not in denied and _PORT_SEED in denied
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+    assert written == [True, True]
+
+
+@pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(TEST_DOMAIN, id="not-in-the-project-tier"),
+        pytest.param(TEST_DOMAIN2, id="allowed-at-a-public-address"),
+    ],
+)
+def test_a_name_that_moves_no_pin_sends_nft_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, name: str
+) -> None:
+    """A name the project does not pin: the overlay and dnsmasq take the change, the ruleset none.
+
+    A project allow without a port pins private addresses only, so one at a
+    public address has no pin to move either.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_DOMAIN2}\n")
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP3}\n")
 
     with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart:
-        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
+        getattr(harness.mode, verb)("test-ctr", name)
 
     harness.runner.nft_via_nsenter.assert_not_called()
+    assert not bundle.ruleset.exists()
     restart.assert_called_once()
 
 
@@ -5908,6 +6012,7 @@ def test_a_deny_says_when_nft_cannot_swap_the_pinned_sets(
 
     restart.assert_called_once()
     assert bundle.policy_live.read_text() == f"-{LAN_DOMAIN}\n"
+    assert _LAN_HOST_SEED not in bundle.ruleset.read_text()
     assert not _lock_held(bundle)
 
 
@@ -5999,6 +6104,41 @@ def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
     *deletes, swap = harness.runner.nft_via_nsenter.call_args_list
     assert [call.args[1] for call in deletes] == ["delete"]
     assert swap.kwargs["stdin"] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
+
+
+def test_lift_deny_by_a_name_puts_back_the_pin_of_an_address_that_it_dropped(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A lift drops the deny of each address the name has now, and a project allow may pin one.
+
+    The project tier does not name the lifted name at all, so only the
+    entries that were dropped say that a pin is back.
+    """
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", TEST_IP1)
+    assert [pin.entry for pin in bundle.read_pinned_allows()] == [LAN_DOMAIN]
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_sync_dns_plane"),
+    ):
+        harness.mode.lift_deny("test-ctr", TEST_DOMAIN, [TEST_IP1])
+
+    assert _stdins(harness)[-1] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
+
+
+def test_lift_deny_of_a_target_without_a_pin_leaves_the_pinned_sets_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """No pin moved, so nothing is swapped, and no failed swap can be reported for the target."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    bundle.overlay_set("-", RFC1918_HOST)
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        harness.mode.lift_deny("test-ctr", RFC1918_HOST, [RFC1918_HOST])
+
+    assert bundle.policy_live.read_text() == ""
+    assert not any(_stdins(harness))
 
 
 def test_lift_deny_says_when_nft_cannot_put_the_pin_back(

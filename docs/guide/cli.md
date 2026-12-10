@@ -269,6 +269,10 @@ recorded and sinkholed, and a project allow of that name loses its
 moves to an address the deny never resolved. On `lookup` and `getent` the
 deny holds the resolved addresses only.
 
+A name that resolves to no address when the deny is given is not denied at
+all: the command fails with `No IPs denied`, and a pin of the name stays.
+Deny the pinned address instead.
+
 ## down
 
 Switch a container to the DOWN posture. Public traffic is accepted with

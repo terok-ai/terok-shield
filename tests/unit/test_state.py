@@ -916,6 +916,34 @@ def test_an_allow_that_flips_a_deny_gives_the_target_its_pin_back(tmp_path: Path
     assert bundle.read_pinned_allows() == [PinnedAllow(LAN_DOMAIN, (LAN_HOST,))]
 
 
+def test_the_pins_of_a_target_are_what_its_project_allows_hold_whatever_denies_it(
+    tmp_path: Path,
+) -> None:
+    """A deny of a target moves these pins and no others, so they say when the running sets follow.
+
+    The deny does not empty them: they are what the entries pin once it is
+    gone.  The target is compared as targets are, a name in any case and a
+    network by the network it names.  An entry that pins nothing has none: a
+    public name without a port, or a ``-`` line of the tier.
+    """
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("project_allow").write_text(
+        f"+{LAN_DOMAIN}:{PINNED_PORT}\n+{LAN_HOST}\n+{TEST_DOMAIN}\n-{RFC1918_HOST}\n"
+    )
+    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN} {TEST_IP1}\n")
+    bundle.overlay_set("-", LAN_DOMAIN)
+    assert f"{LAN_DOMAIN}:{PINNED_PORT}" not in [pin.entry for pin in bundle.read_pinned_allows()]
+
+    assert bundle.pins_of(LAN_DOMAIN.upper()) == [
+        PinnedAllow(f"{LAN_DOMAIN}:{PINNED_PORT}", (LAN_HOST,), PINNED_PORT)
+    ]
+    assert bundle.pins_of(f"{LAN_HOST}/32") == [PinnedAllow(LAN_HOST, (LAN_HOST,))]
+    assert bundle.pins_of(TEST_DOMAIN) == []
+    assert bundle.pins_of(RFC1918_HOST) == []
+    assert bundle.pins_of(f"sub.{LAN_DOMAIN}") == []
+
+
 def test_read_pinned_allows_without_a_cache_pins_the_literals(tmp_path: Path) -> None:
     """Before any resolution — or with a cache nobody wrote — a literal still pins itself."""
     bundle = StateBundle(tmp_path)

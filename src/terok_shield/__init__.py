@@ -628,9 +628,11 @@ class Shield:
         A deny wins by name over a project allow of *target*.  The addresses
         join the deny set, which sits above every allow.  On a tier that runs
         dnsmasq the name is recorded too, and a project allow of it loses its
-        pinned allow, in the bundle and in the running ruleset: the name
-        stays closed when it moves to an address the deny never saw.  On the
-        other tiers the deny is on record by address only.
+        pinned allow, in the bundle, in the ruleset that a start replays and
+        in the running ruleset: the name stays closed when it moves to an
+        address the deny never saw.  On the other tiers the deny is on record
+        by address only.  A name that resolves to no address now is not
+        denied at all: nothing is recorded, and the list is empty.
 
         Raises:
             ValueError: When the target carries a port: a deny refuses a whole host.

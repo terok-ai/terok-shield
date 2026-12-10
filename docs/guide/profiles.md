@@ -27,7 +27,7 @@ per line, prefixed with `+` (allow) or `-` (deny). A target is a domain
 (optionally `*.`-prefixed for every subdomain), an IP address or CIDR, with
 an optional `:port`. Comments start with `#`. The prefix is mandatory — a
 bare line is rejected at launch. Capitals in a target do not matter, as in
-DNS: `-API.Example.com` refuses the host that `+api.example.com` allows.
+DNS: `+API.Example.com` allows the host `api.example.com`.
 
 ```text
 # My project's API servers

@@ -241,17 +241,20 @@ class TestAllowDenyAPI:
             )
 
     def test_shield_allow_lifts_the_operators_deny_of_a_private_host(
-        self, shielded_container: str
+        self, shielded_container: str, shield_env: Path
     ) -> None:
-        """``Shield.allow()`` takes back the operator's own deny of a private host, and grants nothing."""
-        with tempfile.TemporaryDirectory() as tmp:
-            shield = Shield(ShieldConfig(state_dir=Path(tmp)))
-            shield.deny(shielded_container, RFC1918_HOST)
-            assert RFC1918_HOST in _deny_set_v4(shielded_container)
+        """``Shield.allow()`` takes back the operator's own deny of a private host, and grants nothing.
 
-            lifted = shield.allow(shielded_container, RFC1918_HOST)
+        On the bundle the container was launched from, so the lift writes the
+        files that a start replays as it does in service.
+        """
+        shield = Shield(ShieldConfig(state_dir=shield_env / "containers" / shielded_container))
+        shield.deny(shielded_container, RFC1918_HOST)
+        assert RFC1918_HOST in _deny_set_v4(shielded_container)
 
-            assert (lifted.lifted, lifted.live, lifted.ips) == (True, True, ())
-            assert RFC1918_HOST not in _deny_set_v4(shielded_container)
-            with pytest.raises(PrivateRangeRefusal):
-                shield.allow(shielded_container, RFC1918_HOST)
+        lifted = shield.allow(shielded_container, RFC1918_HOST)
+
+        assert (lifted.lifted, lifted.live, lifted.ips) == (True, True, ())
+        assert RFC1918_HOST not in _deny_set_v4(shielded_container)
+        with pytest.raises(PrivateRangeRefusal):
+            shield.allow(shielded_container, RFC1918_HOST)

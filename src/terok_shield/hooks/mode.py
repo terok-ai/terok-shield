@@ -1070,8 +1070,8 @@ class HookMode:
         survives reloads; the dnsmasq restart picks up the new ``nftset=``
         line so future IP rotations of *domain* are auto-populated.  The
         IP-level allow (nft set update) is handled separately by ``allow_ip()``.
-        A deny that is flipped gives the name its pinned allow back
-        (``_set_name``).
+        A deny that is flipped gives a project allow of the name its pinned
+        allow back (``_set_name``).
 
         No-op when the container runs no dnsmasq (the static IP-level allow
         already happened via ``allow_ip()``).
@@ -1089,8 +1089,8 @@ class HookMode:
         ``local=`` sinkhole, so *domain* stops resolving (NXDOMAIN) and the
         deny fails fast in the DNS plane instead of timing out against the
         filter.  A deny wins by name: a project allow of *domain* loses its
-        pinned allow, in the bundle and in the running ruleset
-        (``_set_name``).
+        pinned allow, in the bundle, in the ruleset that a start replays and
+        in the running ruleset (``_set_name``).
 
         No-op when the container runs no dnsmasq.
 
@@ -1107,10 +1107,16 @@ class HookMode:
         name that the project tier allows takes its pins out of the bundle,
         and an allow that flips the deny puts them back
         ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]).
-        So the running pinned sets are swapped for the bundle's at once
-        (``_repin``).  dnsmasq is restarted after the lock is released.  It
-        is restarted even when the swap failed, so a deny always gets its
-        sinkhole, and the failure of the swap is raised last.
+        So, for a name with pins to move
+        ([`pins_of`][terok_shield.state.StateBundle.pins_of]), the ruleset
+        that a plain start replays is written again, and the running pinned
+        sets are seeded with the bundle's (``_repin``).  Both are done every
+        time, also when the overlay held the entry already: the bundle does
+        not say what the running sets hold, so the verb that is repeated
+        after a failed swap sends the swap again.  dnsmasq is restarted
+        after the lock is released.  It is restarted even when the swap
+        failed, so a deny always gets its sinkhole, and the failure of the
+        swap is raised last.
         """
         sd = self._config.state_dir.resolve()
         if not _runs_dnsmasq(sd):
@@ -1118,12 +1124,13 @@ class HookMode:
         bundle = StateBundle(sd)
         unswapped: RuntimeError | None = None
         with bundle.change():
-            pinned = bundle.read_pinned_allows()
             bundle.overlay_set(action, domain)
-            try:
-                self._repin(container, bundle, pinned, domain)
-            except RuntimeError as exc:
-                unswapped = exc
+            if bundle.pins_of(domain):
+                self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
+                try:
+                    self._repin(container, bundle, domain)
+                except RuntimeError as exc:
+                    unswapped = exc
         try:
             self._reload_dnsmasq(container, sd)
         except (RuntimeError, ExecError, OSError) as exc:
@@ -1306,8 +1313,9 @@ class HookMode:
         A project allow that the deny named gets its pinned allow back.  The
         deny took it out of the bundle's pins by name
         ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]),
-        and a rebuild since then took it out of the running sets.  So the
-        running pinned sets are swapped for the bundle's (``_repin``).
+        and the deny itself or a rebuild since then took it out of the
+        running sets.  So the running pinned sets are seeded with the
+        bundle's (``_repin``).
 
         Returns:
             The posture the container held, OFFLINE for a stopped one, whose
@@ -1330,7 +1338,6 @@ class HookMode:
             posture = self.confirmed_posture(container)
             live = posture is not ShieldState.OFFLINE
             denied = bundle.read_denied_ips()
-            pinned = bundle.read_pinned_allows()
             dropped = bundle.lift_live_denies(target, ips)
             self._audit.log_event(
                 container,
@@ -1344,7 +1351,8 @@ class HookMode:
                 self._delete_from_deny_set(
                     container, target, sorted(denied - bundle.read_denied_ips())
                 )
-                self._repin(container, bundle, pinned, target)
+                if any(bundle.pins_of(entry.target) for entry in dropped):
+                    self._repin(container, bundle, target)
         if live and not is_ip(target):
             try:
                 self._sync_dns_plane(container, sd, strict=True)
@@ -1382,16 +1390,16 @@ class HookMode:
                         f"running ruleset, which refuses it until then: {exc}"
                     ) from exc
 
-    def _repin(
-        self, container: str, bundle: StateBundle, held: Sequence[PinnedAllow], target: str
-    ) -> None:
-        """Swap the running pinned sets for the bundle's, when a change of *target*'s deny moved them.
+    def _repin(self, container: str, bundle: StateBundle, target: str) -> None:
+        """Seed the running pinned sets with the bundle's, after a change of a deny of *target*.
 
-        *held* is what the bundle pinned before the change.  When it pins
-        the same now, nothing is sent.  Otherwise the pinned sets are flushed
-        and seeded again in one nft transaction, so an address that another
-        entry still pins never leaves its set.  A container without pinned
-        sets has nothing to swap (``_has_no_pinned_sets``).
+        For a deny with pins to move
+        ([`pins_of`][terok_shield.state.StateBundle.pins_of]).  The pinned
+        sets are flushed and seeded again in one nft transaction, so an
+        address that another entry still pins never leaves its set.  The
+        transaction does not depend on what the sets held, so a second one
+        repairs what a failed one left.  A container without pinned sets has
+        nothing to swap (``_has_no_pinned_sets``).
 
         Raises:
             RuntimeError: When nft cannot.  The bundle holds the change, so
@@ -1399,12 +1407,10 @@ class HookMode:
                 ruleset keeps the earlier pins until then, and the message
                 says so.
         """
-        pinned = bundle.read_pinned_allows()
-        if pinned == list(held):
-            return
         try:
             self._runner.nft_via_nsenter(
-                container, stdin=flush_pinned_sets() + _pinned_elements(pinned)
+                container,
+                stdin=flush_pinned_sets() + _pinned_elements(bundle.read_pinned_allows()),
             )
         except (ExecError, OSError) as exc:
             if self._has_no_pinned_sets(container, exc):
@@ -2577,6 +2583,9 @@ def _override_elements(seeds: Sequence[OverrideSeed], now: float) -> str:
 def _override_target(target: str) -> str:
     """*target* as a live override records it — or a refusal saying why no override can carry it.
 
+    A name comes back in lowercase: the tier files it so, and the resolver
+    keys its answer so.
+
     Raises:
         ValueError: For ``localhost`` and the container's host aliases (all
             host-service grants, ``+localhost:PORT``), a ``*.`` wildcard (it
@@ -2595,7 +2604,7 @@ def _override_target(target: str) -> str:
         raise ValueError(
             f"{target} is a wildcard: an override opens addresses, and a wildcard names none"
         )
-    return safe_ip(target) if is_ip(target) else target
+    return safe_ip(target) if is_ip(target) else target.lower()
 
 
 def _check_override_addresses(
