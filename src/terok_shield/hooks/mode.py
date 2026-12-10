@@ -1115,12 +1115,13 @@ class HookMode:
         A deny that is flipped gives a project allow of the name its pinned
         allow back (``_set_name``).
 
-        No-op when the container runs no dnsmasq (the static IP-level allow
+        No-op on a tier that runs no dnsmasq (the static IP-level allow
         already happened via ``allow_ip()``).
 
         Raises:
-            RuntimeError: With the overlay written and dnsmasq reloaded, when
-                nft cannot swap the running pinned sets.
+            RuntimeError: With the overlay written, when dnsmasq does not
+                restart on it or none runs to take it, and, with dnsmasq
+                reloaded, when nft cannot swap the running pinned sets.
         """
         self._set_name(container, "+", domain)
 
@@ -1134,11 +1135,12 @@ class HookMode:
         pinned allow, in the bundle, in the ruleset that a start replays and
         in the running ruleset (``_set_name``).
 
-        No-op when the container runs no dnsmasq.
+        No-op on a tier that runs no dnsmasq.
 
         Raises:
-            RuntimeError: With the overlay written and dnsmasq reloaded, when
-                nft cannot swap the running pinned sets.
+            RuntimeError: With the overlay written, when dnsmasq does not
+                restart on it or none runs to take it, and, with dnsmasq
+                reloaded, when nft cannot swap the running pinned sets.
         """
         self._set_name(container, "-", domain)
 
@@ -1158,7 +1160,10 @@ class HookMode:
         after a failed swap sends the swap again.  dnsmasq is restarted
         after the lock is released.  It is restarted even when the swap
         failed, so a deny always gets its sinkhole, and the failure of the
-        swap is raised last.
+        swap is raised last.  A running container whose dnsmasq is gone
+        fails the verb the same way: the entry is on record, and no resolver
+        serves it.  A stopped one runs none by nature, and its next start
+        reads the config.
         """
         sd = self._config.state_dir.resolve()
         if not _runs_dnsmasq(sd):
@@ -1174,7 +1179,8 @@ class HookMode:
                 except RuntimeError as exc:
                     unswapped = exc
         try:
-            self._reload_dnsmasq(container, sd)
+            if not (self._reload_dnsmasq(container, sd) or self._is_stopped(container)):
+                raise RuntimeError(_NO_DNSMASQ.format(container=container))
         except (RuntimeError, ExecError, OSError) as exc:
             if unswapped is None:
                 raise
@@ -1186,7 +1192,10 @@ class HookMode:
         """Regenerate the dnsmasq config and restart dnsmasq to load it.
 
         The config is rewritten either way; with no dnsmasq running (PID file
-        absent) nothing is relaunched, and the result is ``False``.
+        absent) nothing is relaunched, and the result is ``False``.  That is
+        the normal state of a stopped container, whose next start reads the
+        config.  On a running one nothing serves the config, and the caller
+        must say so (``_NO_DNSMASQ``).
         Raises RuntimeError if dnsmasq is dead (stale PID) or fails to restart.
         """
         upstream = self._read_upstream_dns()
@@ -1476,6 +1485,10 @@ class HookMode:
         """
         if isinstance(failure, ExecError) and _nothing_to_delete(failure):
             return True
+        return self._is_stopped(container)
+
+    def _is_stopped(self, container: str) -> bool:
+        """Whether podman's record says that *container* runs no process; ``False`` when it cannot say."""
         try:
             return self.confirmed_posture(container) is ShieldState.OFFLINE
         except (RuntimeError, OSError):
@@ -1677,7 +1690,8 @@ class HookMode:
         """
         if not is_ip(target) and _runs_dnsmasq(sd):
             try:
-                self._reload_dnsmasq(container, sd)
+                if not self._reload_dnsmasq(container, sd):
+                    raise RuntimeError(_NO_DNSMASQ.format(container=container))
             except (RuntimeError, ExecError, OSError) as exc:
                 held = f"{unrecorded}; and " if unrecorded is not None else ""
                 raise RuntimeError(
@@ -2220,10 +2234,7 @@ class HookMode:
             )
             return
         if not reloaded:
-            idle = (
-                f"no dnsmasq runs for {container} (no PID file), so nothing serves the new "
-                "config until its next start, which reads it from disk"
-            )
+            idle = f"{_NO_DNSMASQ.format(container=container)}, which reads it from disk"
             if strict:
                 raise RuntimeError(idle)
             logger.warning(idle)

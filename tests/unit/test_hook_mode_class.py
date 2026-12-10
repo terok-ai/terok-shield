@@ -3283,6 +3283,23 @@ def test_live_override_dnsmasq_reload_failure_says_the_address_grant_holds(
     )
 
 
+def test_live_override_says_when_no_dnsmasq_runs_to_open_the_name(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """An override is live only: a dnsmasq that is gone leaves the name sinkholed, and it says so."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    _override_cache_answers(harness, f"{VAULT_HOST} {TEST_IP3}\n")
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False),
+        pytest.raises(RuntimeError, match="holds by address.*no dnsmasq runs for test-ctr"),
+    ):
+        harness.mode.override("test-ctr", VAULT_HOST, _SOON_ISO, reason=_REASON)
+
+
 def test_authoring_drops_an_expired_override_and_says_why(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
@@ -6129,6 +6146,42 @@ def test_a_failed_restart_alone_reaches_the_caller_as_it_is(
         harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
 
     assert raised.value is dead
+
+
+@pytest.mark.parametrize(
+    ("verb", "action"),
+    [pytest.param("allow_domain", "+", id="allow"), pytest.param("deny_domain", "-", id="deny")],
+)
+def test_a_name_verb_fails_on_a_running_container_whose_dnsmasq_is_gone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, action: str
+) -> None:
+    """The entry is on record, but no resolver serves it: the verb does not pass for a success."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False),
+        pytest.raises(RuntimeError, match="no dnsmasq runs for test-ctr"),
+    ):
+        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
+
+    assert bundle.policy_live.read_text() == f"{action}{TEST_DOMAIN}\n"
+
+
+def test_a_deny_reports_a_failed_swap_and_a_dnsmasq_that_is_gone_together(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A dnsmasq that is gone is a failed restart like any other: it joins the failed swap."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=False),
+        pytest.raises(
+            RuntimeError,
+            match="could not swap the pinned sets.*and dnsmasq could not reload: no dnsmasq runs",
+        ),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
 
 
 def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
