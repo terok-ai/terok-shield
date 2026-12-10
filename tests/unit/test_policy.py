@@ -81,6 +81,35 @@ def test_accepts_valid_targets(target: str) -> None:
     assert parse_policy(f"+{target}") == [PolicyEntry("+", target)]
 
 
+@pytest.mark.parametrize(
+    ("line", "entry"),
+    [
+        pytest.param(f"-{TEST_DOMAIN.upper()}", PolicyEntry("-", TEST_DOMAIN), id="name"),
+        pytest.param(f"+*.{TEST_DOMAIN2.title()}", PolicyEntry("+", WILDCARD), id="wildcard"),
+        pytest.param(
+            f"+[{IPV6_ULA.upper()}]:{PINNED_PORT}",
+            PolicyEntry("+", IPV6_ULA, PINNED_PORT),
+            id="ipv6-port",
+        ),
+        pytest.param(
+            f"+{LOCALHOST_GRANT.upper()}",
+            PolicyEntry("+", LOCALHOST, LOCALHOST_GRANT_PORT),
+            id="localhost-grant",
+        ),
+    ],
+)
+def test_a_target_is_filed_in_lowercase(line: str, entry: PolicyEntry) -> None:
+    """DNS compares names without regard to case, so every spelling of a host is one target."""
+    assert parse_policy(line) == [entry]
+
+
+def test_a_marker_keeps_its_case() -> None:
+    """Only the target is folded: a marker carries the operator's own words."""
+    assert parse_policy(f"+{TEST_DOMAIN.upper()} %{REASON_MARKER}=Vendor-Outage") == [
+        PolicyEntry("+", TEST_DOMAIN, meta={REASON_MARKER: "Vendor-Outage"})
+    ]
+
+
 def test_parses_ipv4_port() -> None:
     """A trailing ``:port`` on an IPv4/host target is split off."""
     assert parse_policy(f"+{TEST_IP1}:8080") == [PolicyEntry("+", TEST_IP1, 8080)]
@@ -308,6 +337,12 @@ def test_port_of_refuses_a_port_out_of_range() -> None:
         pytest.param(f"{LAN_HOST}:{PINNED_PORT}", LAN_HOST, PINNED_PORT, id="ipv4-port"),
         pytest.param(f"[{IPV6_ULA}]:{PINNED_PORT}", IPV6_ULA, PINNED_PORT, id="ipv6-port"),
         pytest.param(LOCALHOST_GRANT, LOCALHOST, LOCALHOST_GRANT_PORT, id="localhost-grant"),
+        pytest.param(
+            f"{TEST_DOMAIN.upper()}:{PINNED_PORT}", TEST_DOMAIN, PINNED_PORT, id="name-in-capitals"
+        ),
+        pytest.param(
+            LOCALHOST_GRANT.upper(), LOCALHOST, LOCALHOST_GRANT_PORT, id="localhost-in-capitals"
+        ),
     ],
 )
 def test_validate_project_allow_returns_the_host_and_port_the_tier_holds(

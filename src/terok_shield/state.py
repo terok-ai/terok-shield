@@ -237,6 +237,10 @@ def read_name_resolution(cache: Path) -> dict[str, list[str]] | None:
     is absent or written in the flat one-address-per-line form, which keeps
     no names — a caller treats that as nothing resolved, never as addresses
     it could pin to any name.
+
+    A name reads in lowercase, the form the policy parser files a target in,
+    so a tier's entry finds its line.  A bundle that an earlier release wrote
+    keeps the names as they were authored.
     """
     if not cache.is_file():
         return None
@@ -247,7 +251,7 @@ def read_name_resolution(cache: Path) -> dict[str, list[str]] | None:
         name, *addresses = line.split()
         if not addresses:
             return None
-        mapping.setdefault(name, []).extend(addresses)
+        mapping.setdefault(name.lower(), []).extend(addresses)
     return mapping
 
 
@@ -598,14 +602,10 @@ class EffectivePolicy:
         ([`pinned_allows`][terok_shield.state.pinned_allows]), so dnsmasq
         must not learn from them: an address set opens every port.  It still
         has to resolve them for the workload.
-
-        The denied names are compared without regard to case, as DNS
-        compares names.  A name listed here takes the sinkhole off that very
-        name, so a deny in another spelling must still drop it.
         """
-        denied = {e.target.lower() for e in self._denies()}
+        denied = {e.target for e in self._denies()}
         held = (e for e in self.project_allow if e.action == "+" and e.port is not None)
-        return _dedup(domain_targets([e for e in held if e.target.lower() not in denied]))
+        return _dedup(domain_targets([e for e in held if e.target not in denied]))
 
     def resolve_only_domains(self, now: float | None = None) -> list[str]:
         """Names dnsmasq resolves and never learns from: overrides and port allows.

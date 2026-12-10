@@ -5058,6 +5058,21 @@ def test_a_port_entry_for_a_denied_name_spelled_another_way_stays_sinkholed(
     assert f"server=/{VAULT_HOST}/" not in conf
 
 
+def test_a_host_allow_for_a_denied_name_spelled_another_way_stays_sinkholed(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A deny in capitals refuses the same name: dnsmasq sinkholes it and learns no address for it."""
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    harness.mode.refresh(
+        "test", [], security_deny=[VAULT_HOST.upper()], provider_allow=[VAULT_HOST, TEST_DOMAIN]
+    )
+
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"nftset=/{VAULT_HOST}/" not in conf
+
+
 def test_only_the_project_tiers_own_names_are_resolved_for_a_pin(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:

@@ -17,6 +17,10 @@ markers carry optional metadata (``reason``, ``expires``, ``from``,
 ``first``/``last``, ``hits``); ``#`` starts a free-text comment that the
 parser ignores entirely.  Blank and comment-only lines are skipped.
 
+A target is filed in lowercase.  DNS compares names without regard to case,
+so every spelling of a name is one target: ``-API.Example.ORG`` refuses the
+host that ``+api.example.org`` allows.
+
 ``%expires`` is the one marker the shield enforces, on the t10 override tier:
 a date (``2026-06-09``) keeps the entry valid *through* that day, until the
 host's local midnight that ends it; a full ISO-8601 timestamp
@@ -227,7 +231,7 @@ def port_of(target: str) -> int | None:
     Raises:
         ValueError: For an unterminated ``[`` or a port outside 1..65535.
     """
-    return _split_port(target.strip())[1]
+    return _host_and_port(target.strip())[1]
 
 
 def is_ip(target: str) -> bool:
@@ -255,7 +259,7 @@ def _parse_line(body: str) -> PolicyEntry:
     if not head or head[0] not in "+-":
         raise ValueError("entry must start with '+' (allow) or '-' (deny)")
     action: Action = head[0]  # type: ignore[assignment]
-    target, port = _split_port(head[1:])
+    target, port = _host_and_port(head[1:])
     if not target:
         raise ValueError("empty target")
     if target == LOCALHOST:
@@ -286,8 +290,14 @@ def _parse_markers(markers: list[str]) -> dict[str, str]:
     return meta
 
 
-def _split_port(spec: str) -> tuple[str, int | None]:
-    """Split an optional ``:port``, handling bracketed and bare IPv6 literals."""
+def _host_and_port(spec: str) -> tuple[str, int | None]:
+    """*spec* as the host a tier files, and the optional ``:port`` it carries.
+
+    A tier files a host in lowercase, and an IPv6 literal without its
+    brackets.  Every reader of target text goes through here, so two
+    spellings of one name never become two targets.
+    """
+    spec = spec.lower()
     if spec.startswith("["):  # [ipv6] or [ipv6]:port
         host, sep, rest = spec[1:].partition("]")
         if not sep:
@@ -348,13 +358,14 @@ def validate_project_allow(target: str) -> tuple[str, int | None]:
     does, and reads an entry's port by the split the grammar makes.
 
     Returns:
-        The host as the tier files it — an IPv6 literal without its brackets
-        — and the port the entry holds it to, ``None`` for the whole host.
+        The host as the tier files it — in lowercase, an IPv6 literal without
+        its brackets — and the port the entry holds it to, ``None`` for the
+        whole host.
 
     Raises:
         ValueError: Saying which rule *target* breaks.
     """
-    host, port = _split_port(target)
+    host, port = _host_and_port(target)
     if host == LOCALHOST:
         _validate_localhost("+", port)
         return host, port

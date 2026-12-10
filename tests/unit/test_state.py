@@ -371,7 +371,7 @@ def test_port_allow_domains_drops_a_denied_name_however_it_is_spelled(
 ) -> None:
     """DNS compares names without regard to case, and so does the deny of a port entry's name.
 
-    The name below the denied one is another name: it stays, as it is spelled.
+    The name below the denied one is another name: it stays.
     """
     bundle = StateBundle(tmp_path)
     bundle.policy_dir.mkdir()
@@ -379,7 +379,36 @@ def test_port_allow_domains_drops_a_denied_name_however_it_is_spelled(
         f"+{allowed}:{PINNED_PORT}\n+{VAULT_SUBDOMAIN.upper()}:{PINNED_PORT}\n"
     )
     bundle.tier_path("security_deny").write_text(f"-{denied}\n")
-    assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN.upper()]
+    assert bundle.read_effective().port_allow_domains() == [VAULT_SUBDOMAIN]
+
+
+@pytest.mark.parametrize(
+    ("denied", "allowed"),
+    [
+        pytest.param(VAULT_HOST.upper(), VAULT_HOST, id="deny-in-capitals"),
+        pytest.param(VAULT_HOST, VAULT_HOST.upper(), id="allow-in-capitals"),
+    ],
+)
+def test_a_deny_refuses_the_allow_of_its_name_however_either_is_spelled(
+    tmp_path: Path, denied: str, allowed: str
+) -> None:
+    """One name in two spellings is one target: the deny wins, and dnsmasq learns nothing for it."""
+    bundle = StateBundle(tmp_path)
+    bundle.policy_dir.mkdir()
+    bundle.tier_path("provider_allow").write_text(f"+{allowed}\n+{TEST_DOMAIN}\n")
+    bundle.tier_path("security_deny").write_text(f"-{denied}\n")
+    effective = bundle.read_effective()
+    assert effective.allow_domains() == [TEST_DOMAIN]
+    assert effective.deny_domains() == [VAULT_HOST]
+
+
+def test_a_runtime_allow_flips_a_deny_of_the_name_in_another_spelling(tmp_path: Path) -> None:
+    """The overlay holds one entry for a name, however the two verbs spelled it."""
+    bundle = StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    bundle.overlay_set("-", TEST_DOMAIN.upper())
+    bundle.overlay_set("+", TEST_DOMAIN)
+    assert bundle.read_tier(bundle.policy_live) == [PolicyEntry("+", TEST_DOMAIN)]
 
 
 def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
@@ -1271,6 +1300,20 @@ def test_name_resolution_round_trips_and_leaves_out_unresolved_names(tmp_path: P
         render_name_resolution({TEST_DOMAIN: [TEST_IP1, IPV6_CLOUDFLARE], TEST_DOMAIN2: []})
     )
     assert read_name_resolution(cache) == {TEST_DOMAIN: [TEST_IP1, IPV6_CLOUDFLARE]}
+
+
+def test_a_name_resolution_cache_reads_its_names_in_lowercase(tmp_path: Path) -> None:
+    """A tier entry is filed in lowercase, and it finds the line of a cache that kept the capitals."""
+    cache = tmp_path / "names.ips"
+    cache.write_text(f"{TEST_DOMAIN.upper()} {TEST_IP1}\n")
+    assert read_name_resolution(cache) == {TEST_DOMAIN: [TEST_IP1]}
+
+
+def test_an_override_seeds_from_a_cache_that_kept_its_name_in_capitals(tmp_path: Path) -> None:
+    """A bundle an earlier release wrote spells a name as authored; its override stays open."""
+    bundle = _override_bundle(tmp_path, f"+{TEST_DOMAIN.upper()}\n")
+    bundle.override_resolved.write_text(f"{TEST_DOMAIN.upper()} {TEST_IP1}\n")
+    assert bundle.read_override_seeds() == [OverrideSeed(TEST_IP1, None)]
 
 
 def test_name_resolution_skips_blank_lines(tmp_path: Path) -> None:
