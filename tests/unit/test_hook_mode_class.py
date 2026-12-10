@@ -36,7 +36,13 @@ from terok_shield.config import (
 )
 from terok_shield.dns import dnsmasq
 from terok_shield.dns.resolver import DnsResolver
-from terok_shield.hooks.mode import OVERRIDE_NEEDS_RULESET, WINDOW_NEEDS_UP, HookMode, _covered
+from terok_shield.hooks.mode import (
+    _BUNDLE_ALONE_CHANGED,
+    OVERRIDE_NEEDS_RULESET,
+    WINDOW_NEEDS_UP,
+    HookMode,
+    _covered,
+)
 from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
     DNSMASQ_BIND_DEFAULT,
@@ -6901,6 +6907,62 @@ def test_reload_refuses_a_ruleset_it_does_not_recognise_before_anything_changes(
     assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
     assert _stdins(harness) == []
     harness.dns.resolve_names_and_cache.assert_not_called()
+
+
+def _reload_where_podman_cannot_say(
+    harness: HookModeHarness, *, readings_before: int
+) -> RuntimeError:
+    """Reload *harness*'s container, with podman unable to say whether it runs at one reading.
+
+    *readings_before* postures are read from the ruleset first; the next one
+    comes back empty, and podman's own record cannot be read either.  The error
+    the reload raises is returned.
+    """
+    locked = ExecError(["podman", "inspect"], 125, "database is locked")
+    harness.runner.podman_inspect.side_effect = locked
+    _podman_container_exists_exits(harness, _PODMAN_CANNOT_LOOK)
+    harness.runner.nft_via_nsenter.return_value = ""
+    harness.profiles.compose_profiles.return_value = []
+    readings = [ShieldState.DOWN] * readings_before + [ShieldState.OFFLINE]
+    with (
+        mock.patch.object(HookMode, "shield_state", side_effect=readings),
+        mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True),
+        pytest.raises(RuntimeError, match="podman cannot say whether it is running") as ctx,
+    ):
+        harness.mode.reload("test-ctr", [])
+    return ctx.value
+
+
+def test_reload_says_nothing_was_changed_when_podman_cannot_say_at_its_first_reading(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Before the bundle is written the reload can simply be tried again, and the error says so."""
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
+
+    error = _reload_where_podman_cannot_say(harness, readings_before=0)
+
+    assert str(error).endswith("nothing was changed, so try again")
+    assert [e.target for e in bundle.read_effective().project_allow] == [TEST_DOMAIN]
+
+
+@pytest.mark.parametrize(
+    "readings_before",
+    [
+        pytest.param(1, id="the-reading-after-the-refresh"),
+        pytest.param(2, id="the-reading-in-the-rebuild-step"),
+    ],
+)
+def test_reload_says_the_bundle_was_written_when_podman_cannot_say_at_a_later_reading(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, readings_before: int
+) -> None:
+    """After the bundle is written the error ends with what the reload had changed by then."""
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+
+    error = _reload_where_podman_cannot_say(harness, readings_before=readings_before)
+
+    assert str(error).endswith(_BUNDLE_ALONE_CHANGED)
+    assert "nothing was changed" not in str(error)
 
 
 def test_reload_refuses_a_port_it_would_not_enforce_and_leaves_the_table_alone(

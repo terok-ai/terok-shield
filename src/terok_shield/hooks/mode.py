@@ -491,14 +491,14 @@ class HookMode:
 
         Raises:
             RuntimeError: When the running ruleset is not one the shield
-                recognises — the message says whether the bundle was written
-                by then — when podman cannot say whether the container runs,
+                recognises, or podman cannot say whether the container runs
+                — the message says whether the bundle was written by then —
                 when the rebuild fails, or, once the ruleset is rebuilt,
                 when dnsmasq did not take the new config.
             ValueError: When an entry carries a port the ruleset would not
                 enforce, before any tier is written.
         """
-        self._posture_to_keep(container, changed="nothing was changed")
+        self._posture_to_keep(container)
         self.refresh(
             container,
             profiles,
@@ -596,16 +596,19 @@ class HookMode:
             ) from exc
         return posture
 
-    def _posture_to_keep(self, container: str, *, changed: str) -> ShieldState:
+    def _posture_to_keep(self, container: str, *, changed: str | None = None) -> ShieldState:
         """The posture a reload rebuilds in; a ruleset the shield does not recognise is refused.
 
-        Such a ruleset cannot be rebuilt as what it was.  *changed* ends the
-        refusal: what the reload had changed when it read the posture.
+        Such a ruleset cannot be rebuilt as what it was.  *changed* says what
+        the reload had changed when it read the posture, ``None`` for
+        nothing.  It ends the refusal, and the error of a podman that cannot
+        say whether the container runs.
         """
-        posture = self.confirmed_posture(container)
+        posture = self.confirmed_posture(container, changed=changed)
         if posture is ShieldState.ERROR:
             raise RuntimeError(
-                f"{container} runs, but its ruleset is not one the shield recognises: {changed}"
+                f"{container} runs, but its ruleset is not one the shield recognises: "
+                f"{changed or 'nothing was changed'}"
             )
         return posture
 
@@ -2425,7 +2428,7 @@ class HookMode:
         """Query the live nft ruleset to determine the container's shield state."""
         return self.inspect(container).state
 
-    def confirmed_posture(self, container: str) -> ShieldState:
+    def confirmed_posture(self, container: str, *, changed: str | None = None) -> ShieldState:
         """The posture allow and revoke route on: OFFLINE only when podman says no process runs.
 
         An empty listing reads as OFFLINE, and so does one that failed:
@@ -2447,8 +2450,9 @@ class HookMode:
 
         Raises:
             RuntimeError: When podman cannot say whether the container runs
-                either — before the caller changes anything, so the change
-                can simply be tried again.
+                either.  *changed* ends the message: what the caller had
+                changed by then.  ``None`` is nothing, so the change can
+                simply be tried again.
         """
         posture = self.shield_state(container)
         if posture is not ShieldState.OFFLINE:
@@ -2460,7 +2464,7 @@ class HookMode:
                 return ShieldState.OFFLINE
             raise RuntimeError(
                 f"{container}'s ruleset could not be read, and podman cannot say whether it "
-                f"is running ({exc}): nothing was changed, so try again"
+                f"is running ({exc}): {changed or 'nothing was changed, so try again'}"
             ) from exc
         return ShieldState.OFFLINE if pid.strip() in ("", "0") else ShieldState.ERROR
 
