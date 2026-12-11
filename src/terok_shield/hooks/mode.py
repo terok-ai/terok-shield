@@ -2040,8 +2040,8 @@ class HookMode:
                 stdin += f"\n{seeds}"
             self._runner.nft_via_nsenter(container, stdin=stdin)
 
-            # Carry learned IPs across the rebuild before a live deny can remove one.
-            # DOWN does not evaluate them, but a later UP snapshots this table.
+            # Carry learned IPs across the rebuild before a live deny can remove one:
+            # DOWN logs their traffic ALLOWED, and a later UP snapshots this table.
             self._restore_allow_sets(container, snapshot, skip=())
 
         # The nft plane is already complete. Synchronize its DNS companion
