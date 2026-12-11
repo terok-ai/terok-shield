@@ -70,12 +70,12 @@ The mechanism:
   deny sets are enforced even in the DOWN posture (`shield down`); only
   DISENGAGED (`shield down --disengage`) lifts them, together with every
   range reject
-- On deny: remove from the `t40_project_allow` set, add to the
+- On deny: remove from each t40 set, add to the
   `t20_security_deny` set, upsert `-target` into `policy/live`
 - On allow: refuse outright when the security tier refuses the target (by
   name, by a domain above it, or by any address it resolves to — see *Tier
-  authority* below); otherwise lift the operator's own runtime deny from the
-  `t20_security_deny` set if there is one, add to the `t40_project_allow` set,
+  authority* below); otherwise add to the untimed t40 set, lift the
+  operator's own runtime deny from `t20_security_deny` if there is one,
   and upsert `+target` into `policy/live` (flipping any prior deny of the same
   target).  A stopped container gets the `policy/live` upsert alone, which its
   next start applies.
@@ -84,9 +84,9 @@ The mechanism:
   and its addresses from the `t20_security_deny` set, unless another deny still
   holds them; otherwise refuse.  A private address opens through a pinned
   project allow or a t10 override, never through the allow sets.
-- On reload (`shield_up`): compute the effective allow IPs as the composed
-  `policy/` tiers plus the runtime overlay, minus the security-deny tier, and
-  repopulate the deny sets from the composed denies
+- On every rebuild: seed t40 from the policy and runtime overlay. Only
+  `dnsmasq-live` has learned addresses to carry across a change of posture.
+  A policy reload discards them.
 
 Policy composition happens in `state.py` (`StateBundle.read_effective_ips()`)
 before ruleset generation; `nft/rules.py` receives a flat IP list with denied
@@ -131,7 +131,7 @@ across state files are reliable regardless of input notation (e.g.
 │   ├── 10-override                #   → nft set t10_override      (break-glass allow, above the deny)
 │   ├── 20-security-deny           #   → nft set t20_security_deny (vault hosts + operator deny)
 │   ├── 30-provider-allow          #   → nft set t30_provider_allow (provider egress + curated lists)
-│   ├── 40-project-allow           #   → nft set t40_project_allow (the operator's own allows: git remote + custom; the tier that pins)
+│   ├── 40-project-allow           #   → t40 (the operator's own allows: git remote + custom; the tier that pins)
 │   └── live                       #   runtime allow/deny overlay (folded into its owning tiers)
 ├── resolved.ips                   # derived: resolved allow IPs (the t40 set seed; every tier but dnsmasq-live)
 ├── override_resolved.ips          # derived: one line per t10 override name, with the addresses it resolved to
@@ -212,9 +212,8 @@ deny_ip(container, ip)
 │
 ├── safe_ip(ip)                 validate + normalize
 │
-├── nft delete element          remove from t40_project_allow set
-│   (best-effort, catch         (IP may not be in set if
-│    ExecError)                  already denied earlier)
+├── nft delete element          remove each t40 copy independently
+│   (best-effort)               (either one may be absent)
 │
 ├── nft add element             add to t20_security_deny_v4/v6 set
 │   (best-effort)               (blocks dnsmasq re-allow)
@@ -233,13 +232,11 @@ allow_ip(container, ip)
 ├── ip in the security tier?    literal t20 entry or deny_resolved.ips
 │   └── yes → SecurityTierRefusal  (nothing changes: break-glass only)
 │
+├── nft add element             t40_project_seed on dnsmasq-live,
+│                               t40_project_allow elsewhere
+│
 ├── ip denied by the operator?  policy/live "-" or live_deny_resolved.ips
 │   └── yes → nft delete from t20_security_deny set     (un-deny)
-│
-├── nft add element             add to t40_project_allow set
-│                               (with a ten-year timeout on the
-│                                live tier, so it does not expire
-│                                with the learned addresses)
 │
 └── upsert +ip into policy/live (flips any prior deny of this IP)
 ```

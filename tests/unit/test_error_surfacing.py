@@ -17,13 +17,14 @@ import pytest
 
 from terok_shield.audit import AuditLogger
 from terok_shield.cli.main import _load_config_file
+from terok_shield.config import DnsTier
 from terok_shield.config_file import ShieldFileConfig
 from terok_shield.dns.dnsmasq import generate_config
 from terok_shield.nft.constants import DNSMASQ_BIND_DEFAULT, PASTA_DNS
 from terok_shield.run import ExecError
 from terok_shield.state import StateBundle
 
-from ..testnet import TEST_DOMAIN, TEST_DOMAIN2
+from ..testnet import TEST_DOMAIN, TEST_DOMAIN2, TEST_IP1
 
 # ── cli._load_config_file warnings ─────────────────────
 
@@ -305,18 +306,27 @@ class TestDenyIpWarnings:
 
         assert len(caplog.records) == 0
 
+    @pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.DNSMASQ_LIVE, None])
     def test_unexpected_exec_error_logs_warning(
         self,
         hook_mode: tuple[mock.MagicMock, object],
         caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
+        tier: DnsTier | None,
     ) -> None:
-        """Unexpected ExecError messages generate a warning."""
+        """Report each failed deletion. Without a recorded tier, try both sets."""
         runner, mode = hook_mode
+        if tier is not None:
+            StateBundle(tmp_path).dns_tier.write_text(tier.value)
         runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: permission denied")
 
         with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
+            mode.deny_ip("test-ctr", TEST_IP1)  # type: ignore[union-attr]
 
-        assert len(caplog.records) == 1
-        assert "nft delete element failed" in caplog.records[0].message
-        assert "192.0.2.1" in caplog.records[0].message
+        assert len(caplog.records) == (1 if tier is DnsTier.LOOKUP else 2)
+        assert "t40_project_allow_v4" in caplog.text
+        if tier is not DnsTier.LOOKUP:
+            assert "t40_project_seed_v4" in caplog.text
+        for record in caplog.records:
+            assert "nft delete element failed" in record.message
+            assert TEST_IP1 in record.message

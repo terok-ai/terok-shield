@@ -137,6 +137,7 @@ def test_allow_ip_records_in_overlay(
 ) -> None:
     """allow_ip() records ``+ip`` in the runtime overlay (policy/live)."""
     harness = make_hook_mode(state_dir=tmp_path)
+    StateBundle(tmp_path).dns_tier.write_text(DnsTier.GETENT.value)
     harness.runner.nft_via_nsenter.return_value = ""
 
     harness.mode.allow_ip("test-ctr", TEST_IP1)

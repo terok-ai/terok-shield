@@ -493,8 +493,10 @@ class Shield:
                 whole host, and only a project allow is held to a port.
             RuntimeError: When neither the ruleset nor podman says whether the
                 container runs — with nothing changed — or a stopped
-                container's bundle was never prepared by a launch.  Also, on
-                a running container with the addresses already added, when
+                container's bundle was never prepared by a launch.  A live
+                grant needs a recorded DNS tier and, on ``dnsmasq-live``, a
+                ruleset that separates grants from learned addresses.
+                Also, on a running container with the addresses already added, when
                 its dnsmasq cannot reload to follow the name, or nft cannot
                 put back the pinned allow that a deny of the name took; and
                 with a deny already lifted from the bundle, when the running
@@ -797,10 +799,13 @@ class Shield:
     def reset(self, container: str) -> None:
         """Forget DNS-learned allow state, keeping the authored policy seeds.
 
-        The live tier accumulates every IP the workload legitimately
-        resolved; ``reset`` returns the allow sets to their just-launched
-        contents (policy literals only) without touching the deny tier or
-        the operator's runtime overlay.
+        Flush only the addresses dnsmasq learned.  Policy, runtime
+        grants and denies stay in place.  Other tiers have no learned
+        state to forget.
+
+        Raises:
+            RuntimeError: When the DNS tier is unknown or the live tier
+                has no running ruleset with separate policy sets.
         """
         self._mode.shield_reset(container)
         self.audit.log_event(container, "shield_reset")
