@@ -3,6 +3,7 @@
 
 """Tests for the HookMode class."""
 
+import errno
 import fcntl
 import itertools
 import json
@@ -6848,19 +6849,28 @@ def test_reload_reports_a_rebuild_that_failed_on_no_quarantine(
     assert "stays as it is" not in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(_NO_SUCH_SET, id="nft"),
+        pytest.param(PermissionError(errno.EACCES, "Permission denied"), id="os"),
+    ],
+)
 def test_reload_reports_a_failed_rebuild_and_a_dnsmasq_that_is_gone_together(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, error: Exception
 ) -> None:
-    """Neither failure hides the other: the caller hears both in one message."""
+    """Neither failure hides the other: the caller hears both in one message, whatever failed."""
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
     with pytest.raises(
         RuntimeError,
         match=f"the rebuild of test-ctr's ruleset failed.*{_RESTART_APPLIES}; and no dnsmasq runs",
-    ):
+    ) as raised:
         _reload_with_a_failing_step(
-            harness, "shield_up", _NO_SUCH_SET, quarantined=False, dnsmasq_runs=False
+            harness, "shield_up", error, quarantined=False, dnsmasq_runs=False
         )
+
+    assert raised.value.__cause__.__cause__ is error
 
 
 @pytest.mark.parametrize(

@@ -588,7 +588,7 @@ class HookMode:
                 )
             if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
                 self.arm_window(container, f"{left}s")
-        except (ExecError, RuntimeError) as exc:
+        except (ExecError, RuntimeError, OSError) as exc:
             if self.shield_state(container) is ShieldState.QUARANTINE:
                 return ShieldState.QUARANTINE
             raise RuntimeError(
