@@ -1129,41 +1129,26 @@ class HookMode:
     # ── Live operations (domain) ───────────────────────
 
     def allow_domain(self, container: str, domain: str) -> None:
-        """Record ``+domain`` in the runtime overlay and reload dnsmasq.
+        """Record ``+domain`` on every tier and restore any project pins a runtime deny removed.
 
-        The overlay (``policy/live``) flips any prior deny of *domain* and
-        survives reloads; the dnsmasq restart picks up the new ``nftset=``
-        line so future IP rotations of *domain* are auto-populated.  The
-        IP-level allow (nft set update) is handled separately by ``allow_ip()``.
-        A deny that is flipped gives a project allow of the name its pinned
-        allow back (``_set_name``).
-
-        No-op on a tier that runs no dnsmasq (the static IP-level allow
-        already happened via ``allow_ip()``).
+        A tier that resolves names on the host includes the name at the next
+        refresh.  On the live tier dnsmasq learns its addresses as they change.
 
         Raises:
-            RuntimeError: With the overlay written, when dnsmasq does not
-                restart on it or none runs to take it, and, with dnsmasq
-                reloaded, when nft cannot swap the running pinned sets.
+            RuntimeError: With the overlay written, when nft cannot swap the
+                pinned sets or a dnsmasq tier cannot reload its resolver.
         """
         self._set_name(container, "+", domain)
 
     def deny_domain(self, container: str, domain: str) -> None:
-        """Record ``-domain`` in the runtime overlay and reload dnsmasq.
+        """Record ``-domain`` on every tier and remove the name's project pins.
 
-        Counterpart of ``allow_domain()``: the dnsmasq restart picks up the
-        ``local=`` sinkhole, so *domain* stops resolving (NXDOMAIN) and the
-        deny fails fast in the DNS plane instead of timing out against the
-        filter.  A deny wins by name: a project allow of *domain* loses its
-        pinned allow, in the bundle, in the ruleset that a start replays and
-        in the running ruleset (``_set_name``).
-
-        No-op on a tier that runs no dnsmasq.
+        The name no longer contributes addresses to the allow sets at a
+        refresh.  A tier that runs dnsmasq also sinkholes it (NXDOMAIN).
 
         Raises:
-            RuntimeError: With the overlay written, when dnsmasq does not
-                restart on it or none runs to take it, and, with dnsmasq
-                reloaded, when nft cannot swap the running pinned sets.
+            RuntimeError: With the overlay written, when nft cannot swap the
+                pinned sets or a dnsmasq tier cannot reload its resolver.
         """
         self._set_name(container, "-", domain)
 
@@ -1174,35 +1159,33 @@ class HookMode:
         name that the project tier allows takes its pins out of the bundle,
         and an allow that flips the deny puts them back
         ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]).
-        So, for a name with pins to move
-        ([`pins_of`][terok_shield.state.StateBundle.pins_of]), the ruleset
-        that a plain start replays is written again, and the running pinned
-        sets are seeded with the bundle's (``_repin``).  Both are done every
-        time, also when the overlay held the entry already: the bundle does
-        not say what the running sets hold, so the verb that is repeated
-        after a failed swap sends the swap again.  dnsmasq is restarted
-        after the lock is released.  It is restarted even when the swap
-        failed, so a deny always gets its sinkhole, and the failure of the
-        swap is raised last.  A running container whose dnsmasq is gone
-        fails the verb the same way: the entry is on record, and no resolver
-        serves it.  A stopped one runs none by nature, and its next start
-        reads the config.
+        Every project name can have a pin in the running sets or in the
+        ruleset a plain start replays.  A refresh of the resolution cache
+        alone can lose sight of a private address that both still hold.
+        Reconcile both even on a repeated verb, so a retry repairs a failed
+        swap.
+
+        Where the tier runs dnsmasq, restart it outside the lock even
+        after a failed swap, so the deny still gets its sinkhole.  Report
+        both failures if neither step succeeds.  A missing dnsmasq is an
+        error only on a running container: a stopped one reads the config
+        at its next start.
         """
         sd = self._config.state_dir.resolve()
-        if not _runs_dnsmasq(sd):
-            return
         bundle = StateBundle(sd)
         unswapped: RuntimeError | None = None
         with bundle.change():
             bundle.overlay_set(action, domain)
-            if bundle.pins_of(domain):
+            if domain.lower() in bundle.read_effective().pinned_names():
                 self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
                 try:
                     self._repin(container, bundle, domain)
                 except RuntimeError as exc:
                     unswapped = exc
         try:
-            if not (self._reload_dnsmasq(container, sd) or self._is_stopped(container)):
+            if _runs_dnsmasq(sd) and not (
+                self._reload_dnsmasq(container, sd) or self._is_stopped(container)
+            ):
                 raise RuntimeError(_NO_DNSMASQ.format(container=container))
         except (RuntimeError, ExecError, OSError) as exc:
             if unswapped is None:
@@ -1468,9 +1451,7 @@ class HookMode:
     def _repin(self, container: str, bundle: StateBundle, target: str) -> None:
         """Seed the running pinned sets with the bundle's, after a change of a deny of *target*.
 
-        For a deny with pins to move
-        ([`pins_of`][terok_shield.state.StateBundle.pins_of]).  The pinned
-        sets are flushed and seeded again in one nft transaction, so an
+        The pinned sets are flushed and seeded again in one nft transaction, so an
         address that another entry still pins never leaves its set.  The
         transaction does not depend on what the sets held, so a second one
         repairs what a failed one left.  A container without pinned sets has
@@ -2972,9 +2953,8 @@ def _nothing_to_delete(error: ExecError) -> bool:
 def _runs_dnsmasq(state_dir: Path) -> bool:
     """True when the container runs a per-container dnsmasq, or recorded no tier yet.
 
-    ``allow_domain`` / ``deny_domain`` reload that dnsmasq.  On the lookup
-    and getent tiers the static IP-level allow/deny in ``allow_ip`` /
-    ``deny_ip`` already ran, and there is no dnsmasq to reload.
+    A name changes the policy on every tier.  Only the dnsmasq tiers
+    also need their resolver reloaded.
     """
     tier = StateBundle(state_dir).read_dns_tier()
     return tier is None or tier.runs_dnsmasq

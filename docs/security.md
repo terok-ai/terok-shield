@@ -163,15 +163,13 @@ keeps one shape: an entry adds set elements, never a rule.
   the deny resolved to, and the name can move to an address it never held, so
   the entry has no pin while the deny stands. A runtime deny takes the pin
   out of the running sets and out of the ruleset that a plain start replays
-  at once, and every rebuild leaves it out. The
-  security tier is on record by name on every DNS tier. A runtime `deny` of a
-  name is on record by name on the `dnsmasq-*` tiers; on `lookup` and
-  `getent` it is on record by address, and wins by address only. A deny of a
+  at once, and every rebuild leaves it out. This holds on every DNS tier,
+  for the security tier and for the operator's runtime denies. A deny of a
   parent domain does not take a `host:port` name below it out of DNS: dnsmasq
   lets the more specific name through, as it does for a whole-host allow, and
-  the packet filter decides by address. The operator's own runtime deny is
-  theirs to take back: a live `allow` of the same target lifts it and grants
-  nothing, and the lift puts the pin back, so the pin opens the host again.
+  the packet filter decides by address. A live `allow` of the same name
+  reverses the operator's own deny. For a private target it restores the
+  existing pins without granting anything new.
 - **A pin does not follow DNS.** It holds the addresses of the last launch,
   restart or reload; a tier that resolves names once refreshes them at `up`
   and `down` too. A `host:port` entry for a name behind a rotating CDN can
@@ -276,13 +274,12 @@ above t10 regardless.
 
 ### The deny on tiers without dnsmasq
 
-The security tier denies vault-relayed provider hosts by *address*, so that
-the deny holds in the DOWN posture and against direct-IP access. On the
-`dnsmasq-*` tiers the names are also sinkholed in DNS, so an address a vault
-host rotates to is never even learned. On `lookup` and `getent` nothing
-sinkholes them: the deny holds only the addresses the names resolved to, and
-an address they rotate to escapes it — while the shield is down, or while up
-through an allowlisted name that shares the address or an open bypass window.
+Both security-tier and runtime denies exclude the name from new allow
+resolutions and project pins. The packet filter blocks the addresses the
+deny resolved to, even in DOWN and against direct-IP access. Only the
+`dnsmasq-*` tiers also sinkhole the name in DNS. On `lookup` and `getent` a
+new address may still be reachable while the shield is down, or while up
+through another grant or an open bypass window.
 Shield narrows the gap (`shield up` / `down` re-resolve caches older than an
 hour or than the policy before they rebuild) and names it: the log, an audit
 `note` and the CLI verbs say which denied names it holds by resolved address

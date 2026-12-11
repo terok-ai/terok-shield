@@ -23,7 +23,7 @@ from terok_shield.commands import COMMANDS, is_container_arg, needs_container, s
 from terok_shield.config import DnsTier, ShieldConfig, ShieldReading, ShieldState
 from terok_shield.nft.constants import PASTA_DNS, PASTA_HOST_LOOPBACK_MAP
 from terok_shield.policy import LOCALHOST
-from terok_shield.state import StateBundle
+from terok_shield.state import RotationRisk, StateBundle
 from terok_shield.verbs._common import format_seconds
 from terok_shield.verbs.control import (
     _ESTABLISHED_KEEP_RUNNING,
@@ -779,7 +779,23 @@ def _pinned_shield(state_dir: Path) -> mock.MagicMock:
 
 
 class TestRotationWarning:
-    """``up`` / ``down`` say what the tier pins — on stderr, worded for the posture."""
+    """``up``, ``down`` and ``status`` say what the tier pins — on stderr, worded for the posture."""
+
+    @pytest.mark.parametrize("posture", [ShieldState.UP, ShieldState.DOWN])
+    def test_status_names_both_runtime_and_security_denies_on_stderr(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], posture: ShieldState
+    ) -> None:
+        """A runtime deny replaces the allow warning for that name, not the status line."""
+        shield = _pinned_shield(tmp_path)
+        StateBundle(tmp_path).overlay_set("-", TEST_DOMAIN)
+        shield.inspect.return_value = ShieldReading(state=posture)
+
+        _handle_status(shield, container="ctr")
+
+        out, err = capsys.readouterr()
+        assert out == f"{posture.value}\n"
+        risk = RotationRisk(tier=DnsTier.LOOKUP, deny=(VAULT_HOST, TEST_DOMAIN))
+        assert err.splitlines() == risk.lines(posture)
 
     def test_up_names_every_pinned_kind(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

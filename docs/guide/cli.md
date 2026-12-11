@@ -131,7 +131,8 @@ terok-shield status my-container
 Both come from one `nft -T list table` inside the container — the listing that
 classifies the posture already holds the window set — and the countdown is the
 kernel's own, in whole seconds. The library call is `Shield.inspect(container)`,
-which returns both as a `ShieldReading`.
+which returns both as a `ShieldReading`. [DNS rotation warnings](modes.md#pinned-names-and-the-rotation-warning)
+for the current posture go to stderr, leaving stdout for the state line.
 
 ## resolve
 
@@ -270,15 +271,15 @@ logged but do not prevent the deny from being persisted) and added to the
 overlay, so it persists across `up`/`down` cycles and container restarts and
 flips any prior allow of the same target.
 
-A deny of a name wins by name too. On a `dnsmasq-*` tier the name itself is
-recorded and sinkholed, and a project allow of that name loses its
-[pin](../security.md#the-pinned-allow) at once: the name stays closed when it
-moves to an address the deny never resolved. On `lookup` and `getent` the
-deny holds the resolved addresses only, and the name keeps its pin: the pin
-is closed at a denied address and open at any other, such as the address
-that a later reload pins. There, deny that address too, or take the entry out
-of the project's allow list. Like an [allow](#allow) of a name, the verb
-fails on a running container whose dnsmasq is gone.
+Every tier records the name as well as its addresses. A project allow of
+that name loses its [pins](../security.md#the-pinned-allow) immediately.
+A restart or reload cannot give it a new address while the deny stands.
+To reverse the deny, [allow](#allow) the same name.
+
+On the `dnsmasq-*` tiers the name also stops resolving. Like an allow, the
+verb fails on a running container whose dnsmasq is gone. On `lookup` and
+`getent` the name still resolves: another grant, an open bypass window or
+a lowered shield can still admit a new address.
 
 A name that resolves to no address when the deny is given is not denied at
 all: the command fails with `No IPs denied`, and a pin of the name stays.
@@ -322,7 +323,7 @@ address.
 
 On `lookup` and `getent`, a plain `down` prints to stderr the denied names
 whose deny now holds only the addresses they resolved to: down accepts by
-default, so an address a vault host rotates to is accepted. Before it
+default, so a new public address can be accepted. Before it
 rebuilds, `down` re-resolves the caches older than an hour or than the policy,
 so that deny holds the current addresses. See
 [Pinned names](modes.md#pinned-names-and-the-rotation-warning).
