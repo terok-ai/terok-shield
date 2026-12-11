@@ -19,6 +19,7 @@ Orchestrates collaborators per lifecycle phase:
 """
 # WAYPOINT: Shield (__init__)
 
+import contextlib
 import functools
 import ipaddress
 import logging
@@ -562,7 +563,9 @@ class HookMode:
         Only a quarantine can land between the reading and the rebuild,
         because it takes no lock.  The rebuild then fails as a whole
         (``_KEEP_QUARANTINE``), and so does every step after it.  That
-        quarantine is the posture the container holds.
+        quarantine is the posture the container holds.  A posture that
+        cannot be read after a failed step explains nothing away: the
+        step's error stands.
 
         Nothing slow runs here.  The names are resolved and dnsmasq is
         restarted before, and the rebuild is told so (*reloading*).
@@ -588,9 +591,10 @@ class HookMode:
                 )
             if window_closes is not None and (left := int(window_closes - time.monotonic())) >= 1:
                 self.arm_window(container, f"{left}s")
-        except (ExecError, RuntimeError) as exc:
-            if self.shield_state(container) is ShieldState.QUARANTINE:
-                return ShieldState.QUARANTINE
+        except (ExecError, RuntimeError, OSError) as exc:
+            with contextlib.suppress(OSError):
+                if self.shield_state(container) is ShieldState.QUARANTINE:
+                    return ShieldState.QUARANTINE
             raise RuntimeError(
                 f"the rebuild of {container}'s ruleset failed ({exc}): {_RESTART_APPLIES}"
             ) from exc
@@ -2040,8 +2044,8 @@ class HookMode:
                 stdin += f"\n{seeds}"
             self._runner.nft_via_nsenter(container, stdin=stdin)
 
-            # Carry learned IPs across the rebuild before a live deny can remove one.
-            # DOWN does not evaluate them, but a later UP snapshots this table.
+            # Carry learned IPs across the rebuild before a live deny can remove one:
+            # DOWN logs their traffic ALLOWED, and a later UP snapshots this table.
             self._restore_allow_sets(container, snapshot, skip=())
 
         # The nft plane is already complete. Synchronize its DNS companion
