@@ -6772,11 +6772,14 @@ def _reload_with_a_failing_step(
     *,
     quarantined: bool,
     dnsmasq_runs: bool = True,
+    unreadable: bool = False,
 ) -> ShieldState:
     """Reload an UP container with an open window while ``HookMode.<step>`` raises *error*.
 
     With *quarantined* the table reads QUARANTINE from the failure on, as it
-    does when a quarantine is what made the step fail.
+    does when a quarantine is what made the step fail.  With *unreadable*
+    reading the table raises *error* from the failure on, as it does when
+    the host is out of what both need.
     """
     failed = False
 
@@ -6786,6 +6789,8 @@ def _reload_with_a_failing_step(
         raise error
 
     def _read(_container: str) -> ShieldReading:
+        if failed and unreadable:
+            raise error
         if failed and quarantined:
             return ShieldReading(state=ShieldState.QUARANTINE, bypass_remaining=None)
         return ShieldReading(state=ShieldState.UP, bypass_remaining=120)
@@ -6868,6 +6873,28 @@ def test_reload_reports_a_failed_rebuild_and_a_dnsmasq_that_is_gone_together(
     ) as raised:
         _reload_with_a_failing_step(
             harness, "shield_up", error, quarantined=False, dnsmasq_runs=False
+        )
+
+    assert raised.value.__cause__.__cause__ is error
+
+
+def test_reload_reports_a_failed_rebuild_whose_posture_cannot_be_read(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """A posture that cannot be read after the failure explains nothing away.
+
+    Out of file descriptors, the quarantine check fails as the rebuild did.
+    The rebuild's error stands, with the way out and the dnsmasq fault.
+    """
+    harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    error = OSError(errno.EMFILE, "Too many open files")
+
+    with pytest.raises(
+        RuntimeError,
+        match=f"the rebuild of test-ctr's ruleset failed.*{_RESTART_APPLIES}; and no dnsmasq runs",
+    ) as raised:
+        _reload_with_a_failing_step(
+            harness, "shield_up", error, quarantined=False, dnsmasq_runs=False, unreadable=True
         )
 
     assert raised.value.__cause__.__cause__ is error
