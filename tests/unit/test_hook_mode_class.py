@@ -390,6 +390,23 @@ def test_no_grant_or_flush_without_a_recorded_dns_tier(
     harness.runner.nft_via_nsenter.assert_not_called()
 
 
+def test_allow_ip_propagates_a_failed_grant_without_lifting_the_deny(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """A refused write is not a missing set: report it without probing the table."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", TEST_IP1)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with pytest.raises(ExecError) as raised:
+        harness.mode.allow_ip("test-ctr", TEST_IP1)
+
+    assert raised.value is _NFT_REFUSED
+    harness.runner.nft_via_nsenter.assert_called_once()
+    assert TEST_IP1 in bundle.read_denied_ips()
+
+
 def test_allow_ip_on_a_mixed_table_leaves_the_deny_in_place(
     make_hook_mode: HookModeHarnessFactory,
 ) -> None:
