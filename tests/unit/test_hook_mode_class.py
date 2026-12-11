@@ -48,12 +48,11 @@ from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
     DNSMASQ_BIND_DEFAULT,
     DNSMASQ_BIND_KRUN,
-    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
 )
-from terok_shield.nft.rules import RulesetBuilder, add_elements_dual, flush_pinned_sets
+from terok_shield.nft.rules import RulesetBuilder, add_learned_elements_dual, flush_pinned_sets
 from terok_shield.policy import LOCALHOST, expiry_deadline
 from terok_shield.run import ExecError, ShieldNeedsSetup
 from terok_shield.state import SecurityTierRefusal, StateBundle, read_name_resolution
@@ -338,6 +337,7 @@ def test_allow_and_deny_use_expected_nft_set(
 ) -> None:
     """allow_ip()/deny_ip() target the correct nft set for each address family."""
     harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.LOOKUP)
 
     getattr(harness.mode, method)("test-ctr", ip)
 
@@ -353,6 +353,7 @@ def test_allow_persists_and_deduplicates_overlay(
 ) -> None:
     """allow_ip() records ``+ip`` in the overlay without duplicate lines."""
     harness = make_hook_mode(config=make_config())
+    _launched(harness.config.state_dir, DnsTier.LOOKUP)
 
     harness.mode.allow_ip("test-ctr", TEST_IP1)
     harness.mode.allow_ip("test-ctr", TEST_IP1)
@@ -361,24 +362,80 @@ def test_allow_persists_and_deduplicates_overlay(
     assert lines.count(f"+{TEST_IP1}") == 1
 
 
-def test_allow_ip_gives_the_element_the_permanent_timeout_in_dnsmasq_tier(
-    make_hook_mode: HookModeHarnessFactory,
-    make_config: ConfigFactory,
+@pytest.mark.parametrize(("ip", "fam"), [(TEST_IP1, "v4"), (IPV6_CLOUDFLARE, "v6")])
+def test_allow_ip_seeds_only_the_untimed_set_on_the_live_tier(
+    make_hook_mode: HookModeHarnessFactory, ip: str, fam: str
 ) -> None:
-    """allow_ip() keeps the address past the default timeout of the live set.
+    """An address dnsmasq also learns keeps its independent policy grant."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
 
-    An element with no timeout of its own takes that default, and nft sends
-    ``timeout 0s`` as none at all: the allow would run out with the
-    addresses that dnsmasq learned.
-    """
-    harness = make_hook_mode(config=make_config())
-    sd = harness.config.state_dir.resolve()
-    StateBundle(sd).dns_tier.write_text(f"{DnsTier.DNSMASQ_LIVE.value}\n")
+    harness.mode.allow_ip("test-ctr", ip)
 
-    harness.mode.allow_ip("test-ctr", TEST_IP1)
+    (grant,) = _nft_calls(harness)
+    assert grant[-2:] == (f"t40_project_seed_{fam}", f"{{ {ip} }}")
 
-    element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
-    assert element_arg == f"{{ {TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}"
+
+@pytest.mark.parametrize("verb", ["allow_ip", "shield_reset"])
+def test_no_grant_or_flush_without_a_recorded_dns_tier(
+    make_hook_mode: HookModeHarnessFactory, verb: str
+) -> None:
+    """Without the tier, t40_project_allow could hold either policy or DNS answers."""
+    harness = make_hook_mode()
+    with pytest.raises(RuntimeError, match="no persisted DNS tier"):
+        if verb == "allow_ip":
+            harness.mode.allow_ip("test-ctr", TEST_IP1)
+        else:
+            harness.mode.shield_reset("test-ctr")
+    harness.runner.nft_via_nsenter.assert_not_called()
+
+
+def test_allow_ip_on_a_mixed_table_leaves_the_deny_in_place(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """An old live table cannot take a permanent grant until a reload separates its sets."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", TEST_IP1)
+    harness.runner.nft_via_nsenter.side_effect = [_NO_SUCH_SET, RulesetBuilder().build_up()]
+
+    with pytest.raises(RuntimeError, match="reload"):
+        harness.mode.allow_ip("test-ctr", TEST_IP1)
+
+    assert not _deny_set_deletes(harness.runner)
+    assert TEST_IP1 in bundle.read_denied_ips()
+
+
+@pytest.mark.parametrize(("ip", "fam"), [(TEST_IP1, "v4"), (IPV6_CLOUDFLARE, "v6")])
+def test_deny_ip_evicts_both_kinds_of_allow_even_when_one_is_absent(
+    make_hook_mode: HookModeHarnessFactory, ip: str, fam: str
+) -> None:
+    """A missing policy seed must not stop eviction of a learned address or the t20 deny."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    harness.runner.nft_via_nsenter.side_effect = [_NO_SUCH_SET, "", ""]
+
+    harness.mode.deny_ip("test-ctr", ip)
+
+    seed, learned, deny = _nft_calls(harness)
+    assert "delete" in seed and f"t40_project_seed_{fam}" in seed
+    assert "delete" in learned and f"t40_project_allow_{fam}" in learned
+    assert "add" in deny and f"t20_security_deny_{fam}" in deny
+    assert ip in bundle.read_denied_ips()
+
+
+@pytest.mark.parametrize("listing", ["", RulesetBuilder.build_quarantine()])
+def test_reset_does_not_mistake_a_missing_policy_table_for_the_old_layout(
+    make_hook_mode: HookModeHarnessFactory,
+    listing: str,
+) -> None:
+    """No allow sets means there is no policy to reload."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    harness.runner.nft_via_nsenter.return_value = listing
+    with pytest.raises(RuntimeError, match="no running project allow sets"):
+        harness.mode.shield_reset("test-ctr")
+    assert not any(_stdins(harness))
 
 
 def test_allow_ip_writes_no_timeout_without_dnsmasq_tier(
@@ -429,7 +486,7 @@ def test_allow_after_deny_clears_deny(
 ) -> None:
     """allow_ip() flips a denied IP back to allowed in the overlay."""
     harness = make_hook_mode(config=make_config())
-    bundle = StateBundle(harness.config.state_dir)
+    bundle = _launched(harness.config.state_dir, DnsTier.LOOKUP)
     bundle.overlay_set("-", TEST_IP1)
     bundle.overlay_set("-", TEST_IP2)
 
@@ -1044,22 +1101,17 @@ def test_shield_down_builds_down_ruleset(
     harness = make_hook_mode()
     # Mock DNS reading so _container_ruleset returns the mock ruleset
     harness.mode._container_ruleset = lambda _c: harness.ruleset
-    # shield_state() call (list_rules) + allow-set snapshot (v4+v6) + apply + verify
     harness.runner.nft_via_nsenter.side_effect = [
-        "table inet terok_shield {}",  # shield_state() → list_rules
-        "",  # snapshot t40_project_allow_v4 (empty)
-        "",  # snapshot t40_project_allow_v6 (empty)
+        "table inet terok_shield {}",  # current table
         "",  # apply down ruleset
         "bad output" if verify_errors else "valid output",  # verify
     ]
     harness.ruleset.build_down.return_value = "down ruleset"
     harness.ruleset.verify_down.return_value = verify_errors
-    # shield_state() uses verify_down/verify_up to classify
-    harness.ruleset.verify_up.return_value = []
 
     if expected_message is None:
         harness.mode.shield_down("test-ctr", disengaged=disengaged)
-        assert harness.runner.nft_via_nsenter.call_count == 5
+        assert harness.runner.nft_via_nsenter.call_count == 3
         harness.ruleset.build_down.assert_called_once_with(disengaged=disengaged)
         assert harness.ruleset.verify_down.call_args == mock.call(
             "valid output", disengaged=disengaged
@@ -1072,9 +1124,9 @@ def test_shield_down_builds_down_ruleset(
 @pytest.mark.parametrize(
     ("allowed_ips", "verify_errors", "expected_calls"),
     [
-        pytest.param([], [], 5, id="no-cached-ips"),
-        pytest.param([TEST_IP1], [], 6, id="readds-cached-ips"),
-        pytest.param([], ["error"], 5, id="verification-failure"),
+        pytest.param([], [], 3, id="no-cached-ips"),
+        pytest.param([TEST_IP1], [], 4, id="readds-cached-ips"),
+        pytest.param([], ["error"], 3, id="verification-failure"),
     ],
 )
 def test_shield_up_reapplies_hook_ruleset(
@@ -1086,21 +1138,17 @@ def test_shield_up_reapplies_hook_ruleset(
 ) -> None:
     """shield_up() restores hook mode, optionally re-adding effective IPs.
 
-    Call sequence: shield_state list, allow-set snapshot (v4+v6), apply,
-    optional element re-add, verify list — the empty snapshot yields no
-    restore call.
+    One listing supplies the current table and its learned addresses.
+    Only a non-empty policy needs a seed after the table is applied.
     """
     harness = make_hook_mode(config=make_config())
     if allowed_ips:
         write_lines(StateBundle(harness.config.state_dir).resolved_cache, allowed_ips)
     # Mock DNS reading so _container_ruleset returns the mock ruleset
     harness.mode._container_ruleset = lambda _c: harness.ruleset
-    # shield_state() call (list_rules) returns existing table (UP state)
     harness.runner.nft_via_nsenter.side_effect = [
-        "table inet terok_shield {}",  # shield_state() → list_rules
-        "",  # snapshot t40_project_allow_v4 (empty)
-        "",  # snapshot t40_project_allow_v6 (empty)
-        *[""] * (expected_calls - 4),  # apply + optional elements
+        "table inet terok_shield {}",  # current table
+        *[""] * (expected_calls - 2),  # apply + optional elements
         "valid output" if not verify_errors else "bad output",  # verify
     ]
     harness.ruleset.build_up.return_value = "up ruleset"
@@ -1108,8 +1156,6 @@ def test_shield_up_reapplies_hook_ruleset(
     harness.ruleset.add_elements_dual.return_value = (
         f"add element {TEST_IP1}" if allowed_ips else ""
     )
-    # For shield_state() classification — report UP so delete table is prepended
-    harness.ruleset.verify_down.return_value = ["not down"]
 
     if verify_errors:
         with pytest.raises(RuntimeError):
@@ -1119,159 +1165,94 @@ def test_shield_up_reapplies_hook_ruleset(
     assert harness.runner.nft_via_nsenter.call_count == expected_calls
 
 
-def _snapshot_output(elements: str) -> str:
-    """Realistic ``nft list set`` output carrying *elements*."""
-    return (
-        "table inet terok_shield {\n"
-        "\tset t40_project_allow_v4 {\n"
-        "\t\ttype ipv4_addr\n"
-        "\t\tflags interval,timeout\n"
-        "\t\ttimeout 30m\n"
-        f"\t\telements = {{ {elements} }}\n"
-        "\t}\n"
-        "}\n"
+def _snapshot_output(elements: str, *, mixed: bool = False) -> str:
+    """The live table with learned IPv4 addresses, optionally from before the split."""
+    listing = RulesetBuilder(set_timeout="30m").build_up()
+    if mixed:
+        listing = "\n".join(line for line in listing.splitlines() if "t40_project_seed" not in line)
+    return listing.replace(
+        "set t40_project_allow_v4 { type ipv4_addr; flags interval, timeout; timeout 30m; }",
+        "set t40_project_allow_v4 {\n"
+        "        type ipv4_addr\n"
+        "        flags interval,timeout\n"
+        "        timeout 30m\n"
+        f"        elements = {{ {elements} }}\n"
+        "    }",
     )
 
 
-_PERMANENT_AS_LISTED = f"timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} expires 3649d23h59m58s112ms"
-"""How ``nft list set`` prints the timeout of an element the shield seeded to stay."""
-
-
-def _restore_stdins(runner_mock: mock.Mock) -> list[str]:
-    """Every non-empty stdin batch passed to nft_via_nsenter."""
-    calls = runner_mock.nft_via_nsenter.call_args_list
-    return [s for c in calls if (s := c.kwargs.get("stdin"))]
-
-
-def test_shield_up_restores_learned_elements(
-    make_hook_mode: HookModeHarnessFactory,
-    make_config: ConfigFactory,
+@pytest.mark.parametrize(
+    ("transition", "kwargs"),
+    [("up", {}), ("down", {}), ("down", {"disengaged": True})],
+    ids=["up", "down", "disengaged"],
+)
+def test_a_rebuild_reseeds_policy_and_restores_only_learned_addresses(
+    make_hook_mode: HookModeHarnessFactory, transition: str, kwargs: dict[str, bool]
 ) -> None:
-    """A down/up round trip must never forget dnsmasq-learned allow-set state.
+    """Policy and learned copies may overlap.  A denied address stays out of both."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.write_tier("project_allow", f"+{TEST_IP1}\n")
+    bundle.overlay_set("+", TEST_IP2)
+    bundle.overlay_set("-", TEST_IP4)
+    listing = _snapshot_output(
+        f"{TEST_IP1} timeout 30m expires 2m, {TEST_IP3} expires 3s, {TEST_IP4} timeout 30m"
+    )
+    harness.runner.nft_via_nsenter.return_value = (
+        listing if transition == "up" else RulesetBuilder(set_timeout="30m").build_down(**kwargs)
+    )
+    with mock.patch.object(HookMode, "_list_table", return_value=listing):
+        getattr(harness.mode, f"shield_{transition}")("test-ctr", **kwargs)
 
-    The snapshot taken before the table rebuild is replayed after it, minus
-    entries the rebuild re-adds itself (effective seeds) and minus denied
-    entries (deny_ip() evicted them from the allow set deliberately).
-    """
-    harness = make_hook_mode(config=make_config())
-    bundle = StateBundle(harness.config.state_dir)
-    write_lines(bundle.resolved_cache, [TEST_IP1])  # effective seed
-    bundle.overlay_set("-", TEST_IP4)  # denied while down
-    harness.mode._container_ruleset = lambda _c: harness.ruleset
-    harness.runner.nft_via_nsenter.side_effect = [
-        "table inet terok_shield {}",  # shield_state()
-        _snapshot_output(
-            f"{TEST_IP1} {_PERMANENT_AS_LISTED}, {TEST_IP3} timeout 30m expires 2m, "
-            f"{TEST_IP4} timeout 30m"
-        ),  # snapshot v4
-        "",  # snapshot v6
-        "",  # apply hook ruleset
-        "",  # re-add effective IPs
-        "",  # repopulate deny sets
-        "",  # restore learned elements
-        "valid output",  # verify
-    ]
-    harness.ruleset.build_up.return_value = "up ruleset"
-    harness.ruleset.verify_up.return_value = []
-    harness.ruleset.verify_down.return_value = ["not down"]
-    harness.ruleset.add_elements_dual.return_value = f"add element {TEST_IP1}"
-
-    harness.mode.shield_up("test-ctr")
-
-    restore = next(s for s in _restore_stdins(harness.runner) if "t40_project_allow_v4" in s)
-    assert f"{TEST_IP3} timeout 30m" in restore  # learned survives, full timeout re-granted
-    assert TEST_IP1 not in restore  # seed re-added by the rebuild, not the restore
-    assert TEST_IP4 not in restore  # denied stays evicted
+    writes = "".join(_stdins(harness))
+    assert f"t40_project_seed_v4 {{ {TEST_IP1}, {TEST_IP2} }}" in writes
+    assert add_learned_elements_dual([TEST_IP1, TEST_IP3]) in writes
+    assert not any(
+        "timeout" in line for line in writes.splitlines() if line.startswith("add element")
+    )
+    if transition == "down":
+        assert "t40_project_seed_v4 {" in _stdins(harness)[0]
+        assert TEST_IP2 in _stdins(harness)[0]
 
 
-def test_shield_down_carries_allow_sets_into_down_table(
-    make_hook_mode: HookModeHarnessFactory,
-    make_config: ConfigFactory,
+@pytest.mark.parametrize("tier", list(DnsTier))
+def test_a_rebuild_never_mistakes_a_policy_seed_for_a_learned_address(
+    make_hook_mode: HookModeHarnessFactory, tier: DnsTier
 ) -> None:
-    """shield_down() replays the full allow-set snapshot into the down table.
+    """Neither an old mixed table nor a static tier carries stale policy into the new table."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, tier)
+    bundle.overlay_set("+", TEST_IP2)
+    builder = RulesetBuilder(set_timeout="30m" if tier.live else "")
+    harness.runner.nft_via_nsenter.return_value = builder.build_up()
+    old = _snapshot_output(f"{TEST_IP1} timeout 30m, {TEST_IP3} timeout 3650d", mixed=tier.live)
 
-    The down posture does not evaluate the sets, but the later ``shield up``
-    snapshots this table — dropping them here would forget every learned IP
-    after one down/up round trip.
-    """
-    harness = make_hook_mode(config=make_config())
-    harness.mode._container_ruleset = lambda _c: harness.ruleset
-    harness.runner.nft_via_nsenter.side_effect = [
-        "table inet terok_shield {}",  # shield_state()
-        _snapshot_output(
-            f"{TEST_IP1} {_PERMANENT_AS_LISTED}, {TEST_IP3} timeout 30m"
-        ),  # snapshot v4
-        "",  # snapshot v6
-        "",  # apply down ruleset
-        "",  # restore allow sets
-        "valid output",  # verify
-    ]
-    harness.ruleset.build_down.return_value = "down ruleset"
-    harness.ruleset.verify_down.return_value = []
-    harness.ruleset.verify_up.return_value = []
+    with mock.patch.object(HookMode, "_list_table", return_value=old):
+        harness.mode.shield_up("test-ctr")
 
-    harness.mode.shield_down("test-ctr")
-
-    restore = next(s for s in _restore_stdins(harness.runner) if "t40_project_allow_v4" in s)
-    assert f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in restore
-    assert f"{TEST_IP3} timeout 30m" in restore
+    writes = "".join(_stdins(harness))
+    assert TEST_IP1 not in writes and TEST_IP3 not in writes
+    assert builder.add_elements_dual([TEST_IP2]) in writes
 
 
 def test_shield_up_survives_restore_failure(
     make_hook_mode: HookModeHarnessFactory,
-    make_config: ConfigFactory,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failed allow-set restore is logged, never raised.
-
-    Coming up with a cold allow set (the workload re-learns via DNS) beats
-    staying down because a restore batch was rejected.
-    """
-    harness = make_hook_mode(config=make_config())
-    harness.mode._container_ruleset = lambda _c: harness.ruleset
+    """A failed restore is logged: a cold learned set beats staying down."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
     harness.runner.nft_via_nsenter.side_effect = [
-        "table inet terok_shield {}",  # shield_state()
-        _snapshot_output(f"{TEST_IP3} timeout 30m"),  # snapshot v4
-        "",  # snapshot v6
-        "",  # apply hook ruleset
-        ExecError(["nft"], 1, "conflict"),  # restore fails
-        "valid output",  # verify
+        _snapshot_output(f"{TEST_IP3} timeout 30m"),
+        "",
+        ExecError(["nft"], 1, "conflict"),
+        RulesetBuilder(set_timeout="30m").build_up(),
     ]
-    harness.ruleset.build_up.return_value = "up ruleset"
-    harness.ruleset.verify_up.return_value = []
-    harness.ruleset.verify_down.return_value = ["not down"]
-    harness.ruleset.add_elements_dual.return_value = ""
 
     with caplog.at_level(logging.WARNING):
-        harness.mode.shield_up("test-ctr")  # must not raise
+        harness.mode.shield_up("test-ctr")
 
     assert any("restore failed" in r.message for r in caplog.records)
-
-
-def test_shield_down_tolerates_unsnapshottable_sets(
-    make_hook_mode: HookModeHarnessFactory,
-    make_config: ConfigFactory,
-) -> None:
-    """A failed set listing (older ruleset, missing set) yields an empty snapshot.
-
-    The transition proceeds with nothing to restore — never an error.
-    """
-    harness = make_hook_mode(config=make_config())
-    harness.mode._container_ruleset = lambda _c: harness.ruleset
-    harness.runner.nft_via_nsenter.side_effect = [
-        "table inet terok_shield {}",  # shield_state()
-        ExecError(["nft"], 1, "No such file or directory"),  # snapshot v4 fails
-        ExecError(["nft"], 1, "No such file or directory"),  # snapshot v6 fails
-        "",  # apply down ruleset
-        "valid output",  # verify
-    ]
-    harness.ruleset.build_down.return_value = "down ruleset"
-    harness.ruleset.verify_down.return_value = []
-    harness.ruleset.verify_up.return_value = []
-
-    harness.mode.shield_down("test-ctr")
-
-    assert not [s for s in _restore_stdins(harness.runner) if "add element" in s]
 
 
 def test_covered_matches_overlap_and_ignores_garbage() -> None:
@@ -1284,24 +1265,44 @@ def test_covered_matches_overlap_and_ignores_garbage() -> None:
     assert not _covered(TEST_IP1, [TEST_IP3])
 
 
-def test_shield_reset_flushes_and_reseeds_allow_sets(
-    make_hook_mode: HookModeHarnessFactory,
-    make_config: ConfigFactory,
-) -> None:
-    """shield_reset() drops learned state and re-seeds literals in one transaction."""
-    harness = make_hook_mode(config=make_config())
-    write_lines(StateBundle(harness.config.state_dir).resolved_cache, [TEST_IP1])
-    harness.mode._container_ruleset = lambda _c: harness.ruleset
-    harness.ruleset.add_elements_dual.return_value = f"add element {TEST_IP1}\n"
+def test_shield_reset_flushes_only_the_learned_sets(make_hook_mode: HookModeHarnessFactory) -> None:
+    """The policy and any live grants stay in place without a reseed."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("+", TEST_IP1)
+    harness.runner.nft_via_nsenter.return_value = _snapshot_output(TEST_IP1)
 
     harness.mode.shield_reset("test-ctr")
 
-    harness.ruleset.add_elements_dual.assert_called_once_with([TEST_IP1])
-    (stdin,) = _restore_stdins(harness.runner)
-    assert "flush set inet terok_shield t40_project_allow_v4" in stdin
-    assert "flush set inet terok_shield t40_project_allow_v6" in stdin
-    # Re-seed rides the same transaction — literals never blink out.
-    assert stdin.index("flush set") < stdin.index(f"add element {TEST_IP1}")
+    assert "".join(_stdins(harness)) == (
+        f"flush set {NFT_TABLE} t40_project_allow_v4\nflush set {NFT_TABLE} t40_project_allow_v6\n"
+    )
+    assert TEST_IP1 in bundle.read_effective_ips()
+
+
+def test_shield_reset_refuses_to_flush_a_mixed_table(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """A reload must separate the grants first or a reset would remove them."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+    harness.runner.nft_via_nsenter.return_value = _snapshot_output(TEST_IP1, mixed=True)
+
+    with pytest.raises(RuntimeError, match="reload"):
+        harness.mode.shield_reset("test-ctr")
+
+    assert not any(_stdins(harness))
+
+
+@pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT, DnsTier.DNSMASQ_STATIC])
+def test_shield_reset_has_nothing_to_forget_on_a_static_tier(
+    make_hook_mode: HookModeHarnessFactory, tier: DnsTier
+) -> None:
+    """The only t40 sets here hold policy, not learned addresses."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, tier)
+    harness.mode.shield_reset("test-ctr")
+    harness.runner.nft_via_nsenter.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1420,25 +1421,15 @@ def test_shield_quarantine_on_offline_applies_without_delete(
     assert "delete table" not in stdin_arg
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "expected", "method_name"),
-    [
-        pytest.param({}, "up ruleset", "build_up", id="default-up-preview"),
-        pytest.param(
-            {"down": True, "disengaged": True}, "down ruleset", "build_down", id="down-preview"
-        ),
-    ],
-)
-def test_preview_delegates_to_ruleset_builder(
-    make_hook_mode: HookModeHarnessFactory,
-    kwargs: dict[str, bool],
-    expected: str,
-    method_name: str,
+@pytest.mark.parametrize("down", [False, True])
+def test_preview_matches_the_live_tier_without_profiles(
+    make_hook_mode: HookModeHarnessFactory, down: bool
 ) -> None:
-    """preview() delegates to the right ruleset builder entry point."""
+    """Even a preview without profiles declares the live tier's two kinds of allow."""
     harness = make_hook_mode()
-    getattr(harness.ruleset, method_name).return_value = expected
-    assert harness.mode.preview(**kwargs) == expected
+    builder = RulesetBuilder(set_timeout="30m")
+    expected = builder.build_down(disengaged=True) if down else builder.build_up()
+    assert harness.mode.preview(down=down, disengaged=down) == expected
 
 
 @pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
@@ -1463,7 +1454,7 @@ def test_preview_composes_profiles_into_the_live_tier_ruleset(
     harness.profiles.compose_profiles.assert_called_once_with(["llm"])
     assert f"tcp dport 8080 ip daddr {PASTA_HOST_LOOPBACK_MAP} accept" in ruleset
     assert f"tcp dport {LOCALHOST_GRANT_PORT} ip daddr {PASTA_HOST_LOOPBACK_MAP} accept" in ruleset
-    assert f"add element inet terok_shield t40_project_allow_v4 {{ {TEST_IP1} }}" in ruleset
+    assert f"add element inet terok_shield t40_project_seed_v4 {{ {TEST_IP1} }}" in ruleset
     assert TEST_DOMAIN not in ruleset
     assert ("policy accept" in ruleset) is down
     harness.runner.run.assert_not_called()
@@ -1773,6 +1764,7 @@ def test_container_ruleset_returns_builder_with_dns(
     from terok_shield.nft.rules import RulesetBuilder
 
     harness = make_hook_mode()
+    StateBundle(harness.config.state_dir).dns_tier.write_text(DnsTier.GETENT.value)
     harness.runner.podman_inspect.return_value = "12345"
     harness.runner.run.return_value = "nameserver 10.0.2.3\n"
 
@@ -2338,20 +2330,12 @@ class TestContainerRulesetDnsTier:
         ruleset = harness.mode._container_ruleset("test-ctr")
         assert ruleset._set_timeout == ""
 
-    def test_no_tier_file_no_timeout(self, make_hook_mode: HookModeHarnessFactory) -> None:
-        """When dns.tier file is absent, no timeout (backward compat)."""
+    def test_no_tier_file_no_rebuild(self, make_hook_mode: HookModeHarnessFactory) -> None:
+        """A rebuild must never let a running dnsmasq write to an untimed policy set."""
         harness = make_hook_mode()
-        sd = harness.config.state_dir.resolve()
-        StateBundle(sd).ensure_dirs()
 
-        harness.runner.podman_inspect.return_value = "42"
-        harness.runner.run.side_effect = [
-            "nameserver 169.254.1.1\n",
-            "",
-        ]
-
-        ruleset = harness.mode._container_ruleset("test-ctr")
-        assert ruleset._set_timeout == ""
+        with pytest.raises(RuntimeError, match="no persisted DNS tier"):
+            harness.mode._container_ruleset("test-ctr")
 
 
 # ── Additional coverage tests ─────────────────────────────
@@ -2692,7 +2676,8 @@ def test_shield_down_installs_both_deny_families_and_override_atomically(
     bundle.write_tier("security_deny", f"-{TEST_IP1}\n-{IPV6_CLOUDFLARE}\n")
     bundle.write_tier("override", f"+{TEST_IP2}\n")
 
-    with mock.patch.object(HookMode, "shield_state", return_value=initial):
+    listing = RulesetBuilder().build_up() if initial == ShieldState.UP else ""
+    with mock.patch.object(HookMode, "_list_table", return_value=listing):
         harness.mode.shield_down("test-ctr")
 
     (transaction,) = [stdin for stdin in _stdins(harness) if stdin]
@@ -2711,7 +2696,7 @@ def test_shield_down_cannot_publish_without_reading_deny_seed(
     harness.mode._container_ruleset = lambda _c: harness.ruleset
     harness.ruleset.build_down.return_value = "down ruleset"
     with (
-        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.OFFLINE),
+        mock.patch.object(HookMode, "_list_table", return_value=""),
         mock.patch.object(StateBundle, "read_denied_ips", side_effect=OSError("unreadable")),
         pytest.raises(OSError, match="unreadable"),
     ):
@@ -2731,7 +2716,7 @@ def test_shield_down_failed_transaction_does_not_attempt_later_seed(
     bundle.ensure_dirs()
     bundle.write_tier("security_deny", f"-{TEST_IP1}\n")
     with (
-        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.OFFLINE),
+        mock.patch.object(HookMode, "_list_table", return_value=""),
         pytest.raises(ExecError),
     ):
         harness.mode.shield_down("test-ctr")
@@ -4142,7 +4127,7 @@ def test_a_policy_change_cannot_finish_inside_a_rebuild_snapshot(
         with take_lock(state):
             yield
 
-    def _write(_container: str, *args: str, stdin: str | None = None) -> str:
+    def _write(_container: str, *args: str, stdin: str | None = None, **_kwargs: object) -> str:
         if stdin or (args and args[0] in ("add", "delete")):
             writes.append("rebuild" if get_ident() == rebuilding_thread else mutation)
             assert _lock_held(bundle)
@@ -4234,9 +4219,14 @@ def test_a_live_change_holds_the_lock_at_its_kernel_step(
     change: Callable[[HookMode], None],
 ) -> None:
     """Each verb that moves the ruleset is one change: no rebuild publishes between its steps."""
-    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
     held: list[bool] = []
-    harness.runner.nft_via_nsenter.side_effect = lambda *_a, **_kw: held.append(_lock_held(bundle))
+
+    def _nft(*_a: str, **_kw: str) -> str:
+        held.append(_lock_held(bundle))
+        return RulesetBuilder(set_timeout="30m").build_up()
+
+    harness.runner.nft_via_nsenter.side_effect = _nft
 
     with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
         change(harness.mode)
@@ -4295,10 +4285,10 @@ def test_a_lift_reads_the_posture_and_empties_the_deny_set_as_one_change(
 def test_a_rebuild_reads_what_it_publishes_and_what_it_replaces_under_the_lock(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, transition: str
 ) -> None:
-    """The ruleset and the posture are read where the table is published: no change lands between.
+    """The ruleset and the listing are read where the table is published: no change lands between.
 
     The ruleset carries the loopback ports the policy grants, and the
-    posture says whether there is a table to delete first.
+    listing says whether there is a table to delete first.
     """
     harness, bundle = _transition_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
     read: list[tuple[str, bool]] = []
@@ -4307,15 +4297,15 @@ def test_a_rebuild_reads_what_it_publishes_and_what_it_replaces_under_the_lock(
         read.append(("ruleset", _lock_held(bundle)))
         return harness.ruleset
 
-    def _posture(_container: str) -> ShieldState:
-        read.append(("posture", _lock_held(bundle)))
-        return ShieldState.UP
+    def _listing(_container: str) -> str:
+        read.append(("listing", _lock_held(bundle)))
+        return RulesetBuilder().build_up()
 
     harness.mode._container_ruleset = _ruleset
-    with mock.patch.object(HookMode, "shield_state", side_effect=_posture):
+    with mock.patch.object(HookMode, "_list_table", side_effect=_listing):
         getattr(harness.mode, f"shield_{transition}")("test-ctr")
 
-    assert read == [("ruleset", True), ("posture", True)]
+    assert read == [("ruleset", True), ("listing", True)]
 
 
 @pytest.mark.parametrize(("verb", "action"), [("allow_domain", "+"), ("deny_domain", "-")])
@@ -5655,7 +5645,7 @@ def test_a_port_entry_opens_its_port_and_not_its_host(
 
     ruleset = bundle.ruleset.read_text()
     assert _PORT_SEED in ruleset
-    assert "t40_project_allow_v4 {" not in ruleset.split("\n}\n", 1)[1]
+    assert "t40_project_" not in ruleset.split("\n}\n", 1)[1]
     assert TEST_DOMAIN not in bundle.dnsmasq_conf.read_text()
 
 
@@ -6333,7 +6323,7 @@ def test_preview_pins_the_literals_and_leaves_the_names_out(
 
     assert _LAN_HOST_SEED in ruleset
     assert _PORT_SEED in ruleset
-    assert _pinned_seed("t40_project_allow_v4", LAN_HOST, TEST_IP2) in ruleset
+    assert _pinned_seed("t40_project_seed_v4", LAN_HOST, TEST_IP2) in ruleset
     assert LAN_DOMAIN not in ruleset
     harness.dns.resolve_names_and_cache.assert_not_called()
 
@@ -6480,9 +6470,9 @@ def test_reload_carries_nothing_that_the_container_learned_under_the_old_policy(
     step took it out, and for good when that step failed.
     """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
-    learned = [("t40_project_allow_v4", TEST_IP99, "")]
-
-    with mock.patch.object(HookMode, "_snapshot_allow_sets", return_value=learned):
+    harness.ruleset.build_up.return_value = RulesetBuilder(set_timeout="30m").build_up()
+    harness.ruleset.build_down.return_value = RulesetBuilder(set_timeout="30m").build_down()
+    with mock.patch.object(HookMode, "_list_table", return_value=_snapshot_output(TEST_IP99)):
         _held, steps = _reload(harness, posture)
 
     assert not any(TEST_IP99 in step for step in steps)
@@ -6503,17 +6493,18 @@ def test_reload_seeds_the_allow_sets_of_a_lowered_shield_with_its_table(
 ) -> None:
     """A lowered shield tags by the allow sets what a raised one would accept.
 
-    Its ordinary rebuild copies them from the table it replaces.  A reload
-    copies nothing, so it seeds them from the new policy, in the
-    transaction that publishes the table: no connection to an allowed
+    The reload seeds them from the new policy in the transaction
+    that publishes the table: no connection to an allowed
     address is recorded as accepted only because the shield is down.
     """
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
-    harness.ruleset.add_elements_dual.side_effect = add_elements_dual
+    harness.ruleset.add_elements_dual.side_effect = RulesetBuilder(
+        set_timeout="30m"
+    ).add_elements_dual
 
     _held, steps = _reload(harness, posture, project_allow=(TEST_IP1,))
 
-    (seeded,) = [step for step in steps if add_elements_dual([TEST_IP1]) in step]
+    (seeded,) = [step for step in steps if f"t40_project_seed_v4 {{ {TEST_IP1} }}" in step]
     assert publication in seeded
 
 
@@ -6522,11 +6513,13 @@ def test_reload_seeds_the_allow_sets_of_a_raised_shield_once(
 ) -> None:
     """A raised shield gets the seeds of the new policy from its rebuild, and from no step after."""
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
-    harness.ruleset.add_elements_dual.side_effect = add_elements_dual
+    harness.ruleset.add_elements_dual.side_effect = RulesetBuilder(
+        set_timeout="30m"
+    ).add_elements_dual
 
     _held, steps = _reload(harness, ShieldState.UP, project_allow=(TEST_IP1,))
 
-    assert [add_elements_dual([TEST_IP1]) in step for step in steps].count(True) == 1
+    assert sum(f"t40_project_seed_v4 {{ {TEST_IP1} }}" in step for step in steps) == 1
 
 
 def test_reload_leaves_a_quarantined_ruleset_as_it_is(
@@ -6679,7 +6672,7 @@ def test_reload_is_one_authoring_that_rebuilds_as_one_change(
     assert _locks("dnsmasq") == [(False, True)] * restarts
     assert _locks("sync") == [(False, True)]
     assert _locks("posture") == [(False, True), (False, True), (True, True)]
-    assert set(_locks("window")) == {(True, True)}
+    assert set(_locks("window")) == ({(True, True)} if posture is ShieldState.UP else set())
     assert len(_locks("nft")) >= 2 + (window is not None)  # the rebuild, its check, the window
     assert set(_locks("nft")) == {(True, True)}
     assert not _lock_held(bundle)
@@ -6758,7 +6751,7 @@ def test_an_operators_posture_change_replaces_a_quarantine(
     """``shield up`` and ``down`` are how a quarantine is lifted: their rebuild carries no guard."""
     harness, _bundle = _transition_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
 
-    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.QUARANTINE):
+    with mock.patch.object(HookMode, "_list_table", return_value=RulesetBuilder.build_quarantine()):
         getattr(harness.mode, f"shield_{transition}")("test-ctr", **kwargs)
 
     (publication,) = [stdin for stdin in _stdins(harness) if f"{transition} ruleset" in stdin]

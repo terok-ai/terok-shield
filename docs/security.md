@@ -83,7 +83,7 @@ only ever open; `verify_quarantine()` checks the blackout ruleset. `shield up` /
 │  │  │  (applied by OCI hook)                 │  │   │
 │  │  │                                        │  │   │
 │  │  │  policy: DROP                          │  │   │
-│  │  │  allow: DNS, lo, @t40_project_allow    │  │   │
+│  │  │  allow: DNS, lo, t40 sets              │  │   │
 │  │  │  gateway/loopback ports: literal IPs   │  │   │
 │  │  │  reject: @t20_security_deny, private   │  │   │
 │  │  └────────────────────────────────────────┘  │   │
@@ -325,19 +325,20 @@ a name until the next refresh.
 
 ### Dual-stack (IPv4 + IPv6)
 
-The firewall operates in dual-stack mode using nftables `inet` tables, which
-handle both IPv4 and IPv6 within the same ruleset. Two parallel allow sets
-are maintained:
+The nftables `inet` table handles both address families. Each t40 set has
+an IPv4 (`_v4`) and an IPv6 (`_v6`) version.
 
-- `t40_project_allow_v4` (`type ipv4_addr; flags interval;`) — IPv4 allowlist
-- `t40_project_allow_v6` (`type ipv6_addr; flags interval;`) — IPv6 allowlist
+| DNS tier | Policy addresses and runtime grants | Addresses learned by dnsmasq |
+|---|---|---|
+| `dnsmasq-live` | `t40_project_seed`, no timeout | `t40_project_allow`, 30-minute timeout |
+| All other tiers | `t40_project_allow`, no timeout | None |
 
-On the live tier the project-allow sets also carry a `timeout` flag and a
-default of 30 minutes, so dnsmasq-learned entries auto-expire. An address
-that the policy names itself must stay, so the shield adds it with a
-timeout of ten years, which every rebuild starts again: nft has a word for
-*never* only from version 1.1.1, and it sends `timeout 0s` as no timeout at
-all, which leaves the element on the default. Parallel `t20_security_deny_v4` /
+Both kinds of allow have the same priority, below the deny set and the
+private-range rejects. The same address can be in both sets. A lookup,
+expiry or reset affects only the learned copy. Even a dnsmasq started
+before the upgrade still writes to the timed set, never to the policy set.
+
+Parallel `t20_security_deny_v4` /
 `t20_security_deny_v6` sets hold explicitly denied destinations. The
 `t10_override` and `bypass_window` sets always carry the `timeout` flag with
 no default: each element brings its own timeout, or none at all. The
