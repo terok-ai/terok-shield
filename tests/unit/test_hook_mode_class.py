@@ -6060,6 +6060,36 @@ def test_a_deny_retires_a_pin_even_after_the_name_resolves_to_a_public_address(
     assert _LAN_HOST_SEED not in bundle.ruleset.read_text()
 
 
+@pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT])
+def test_allow_releases_only_addresses_held_by_the_name_alone(
+    make_hook_mode: HookModeHarnessFactory, tier: DnsTier
+) -> None:
+    """A reload denied an extra answer that today's lookup no longer returns.
+
+    Drop it from the running deny set and the ruleset a plain start replays,
+    even for a name with no project pins. Other denies keep their addresses.
+    """
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, tier)
+    bundle.write_tier("security_deny", f"-{TEST_IP2}\n-{RFC1918_CIDR_192}\n")
+    bundle.overlay_set("-", TEST_DOMAIN)
+    bundle.overlay_set("-", TEST_DOMAIN2)
+    bundle.overlay_set("-", TEST_IP4)
+    bundle.live_deny_resolved.write_text(
+        f"{TEST_DOMAIN} {TEST_IP1} {TEST_IP2} {TEST_IP3} {TEST_IP4} {LAN_HOST}\n"
+        f"{TEST_DOMAIN2} {TEST_IP3}\n"
+    )
+    harness.mode._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
+    assert TEST_IP1 in bundle.ruleset.read_text()
+
+    harness.mode.allow_domain("test-ctr", TEST_DOMAIN)
+
+    (delete,) = _deny_set_deletes(harness.runner)
+    assert TEST_IP1 in delete
+    assert TEST_IP1 not in bundle.ruleset.read_text()
+    assert bundle.read_denied_ips() == {TEST_IP2, TEST_IP3, TEST_IP4, RFC1918_CIDR_192}
+
+
 @pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
 def test_a_name_outside_the_project_tier_sends_nft_nothing(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str

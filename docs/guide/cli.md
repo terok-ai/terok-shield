@@ -186,7 +186,10 @@ terok-shield allow my-container 203.0.113.10
 If `target` is a domain name, it is resolved to IPs automatically.
 Changes take effect immediately. The allow is persisted to the `policy/live`
 overlay (as a `+` line) and survives `down`/`up` posture cycles. If you denied
-the target earlier, the allow flips that verdict automatically.
+the target earlier, the allow flips that verdict automatically. On `lookup`
+and `getent`, the next refresh resolves the allowed name again. An address
+blocked only by that name's cached deny is released. Separate denies of
+previous addresses stay in effect.
 
 A live `allow` opens a whole host. A target with a port (`host:22`) is refused:
 a port is enforced on a project allow only, which the launch pins — see

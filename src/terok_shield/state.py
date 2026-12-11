@@ -105,24 +105,26 @@ def _read_cached_ips(cache: Path) -> list[str]:
     return [line.strip() for line in cache.read_text().splitlines() if line.strip()]
 
 
-def _read_resolved_addresses(cache: Path) -> list[str]:
-    """Every address a deny cache holds, in either form it may be written in.
+def _read_resolved_addresses(cache: Path, *, denied_names: set[str] | None = None) -> list[str]:
+    """The addresses a deny cache holds for names still denied.
 
     The deny caches are name-keyed — a name, then its addresses, one line
     each ([`read_name_resolution`][terok_shield.state.read_name_resolution]) —
-    and the t20 seed wants their addresses alone.  Whatever parses as an
-    address counts and a name never does, so a cache in the flat
+    and the t20 seed wants their addresses alone.  A lookup can finish
+    after the operator lifts a runtime deny, so check the name against
+    the overlay when reading its answers.  A cache in the flat
     one-address-per-line form, as a running container may still hold, keeps
     denying until its next refresh rewrites it.
     """
     if not cache.is_file():
         return []
-    return [
-        token
-        for line in cache.read_text().splitlines()
-        for token in line.split()
-        if _canonical_ip(token) is not None
-    ]
+    addresses: list[str] = []
+    for line in cache.read_text().splitlines():
+        tokens = line.split()
+        if denied_names is not None and len(tokens) > 1 and tokens[0].lower() not in denied_names:
+            continue
+        addresses.extend(token for token in tokens if _canonical_ip(token) is not None)
+    return addresses
 
 
 def _bare_name(name: str) -> str:
@@ -1465,6 +1467,10 @@ class StateBundle:
         if not path.is_file() or path.read_text() != content:
             _replace_text(path, content)
 
+    def write_ruleset(self, text: str) -> None:
+        """Publish the complete ruleset atomically for a concurrent container start."""
+        _replace_text(self.ruleset, text)
+
     def write_dnsmasq_conf(self, text: str) -> None:
         """Replace the dnsmasq config atomically.
 
@@ -1711,10 +1717,14 @@ class StateBundle:
         denied *domain* must keep denying by address across every rebuild, or
         the down posture would silently un-deny it.
         """
+        effective = self.read_effective()
+        answers = _read_resolved_addresses(
+            self.live_deny_resolved, denied_names=set(effective.live_deny_targets())
+        )
         return (
-            set(self.read_effective().deny_ips())
+            set(effective.deny_ips())
             | set(_read_resolved_addresses(self.deny_resolved))
-            | set(_read_resolved_addresses(self.live_deny_resolved))
+            | set(answers)
         )
 
     def read_live_denied_ips(self) -> set[str]:
@@ -1725,7 +1735,10 @@ class StateBundle:
         among them, and nothing a live allow does takes them out of the set.
         """
         denies = [e for e in self.read_tier(self.policy_live) if e.action == "-"]
-        return set(ip_targets(denies)) | set(_read_resolved_addresses(self.live_deny_resolved))
+        answers = _read_resolved_addresses(
+            self.live_deny_resolved, denied_names=set(domain_targets(denies))
+        )
+        return set(ip_targets(denies)) | set(answers)
 
     def read_security_tier(self, extra_addresses: Iterable[str] = ()) -> SecurityTier:
         """The t20 security tier this bundle records, as a [`SecurityTier`][terok_shield.state.SecurityTier] matcher.

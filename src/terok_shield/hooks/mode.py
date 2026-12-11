@@ -1025,7 +1025,7 @@ class HookMode:
             ruleset += add_override_elements_dual(permanent)
         if denied_ips:
             ruleset += add_deny_elements_dual(denied_ips)
-        bundle.ruleset.write_text(ruleset)
+        bundle.write_ruleset(ruleset)
         # Overrides that expire stay out of ruleset.nft: the OCI hook times
         # them from their deadlines whenever it applies the ruleset.
         bundle.override_expiry.write_text(
@@ -1135,8 +1135,9 @@ class HookMode:
         refresh.  On the live tier dnsmasq learns its addresses as they change.
 
         Raises:
-            RuntimeError: With the overlay written, when nft cannot swap the
-                pinned sets or a dnsmasq tier cannot reload its resolver.
+            RuntimeError: With the overlay written, when nft cannot release
+                a denied address or swap the pinned sets, or a dnsmasq tier
+                cannot reload its resolver.
         """
         self._set_name(container, "+", domain)
 
@@ -1165,6 +1166,10 @@ class HookMode:
         Reconcile both even on a repeated verb, so a retry repairs a failed
         swap.
 
+        A reload can have denied addresses the name no longer resolves
+        to.  Release those an allow takes out of the deny seed, even for
+        a name with no pins.  Another deny of the same address still wins.
+
         Where the tier runs dnsmasq, restart it outside the lock even
         after a failed swap, so the deny still gets its sinkhole.  Report
         both failures if neither step succeeds.  A missing dnsmasq is an
@@ -1173,26 +1178,32 @@ class HookMode:
         """
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
-        unswapped: RuntimeError | None = None
+        nft_failure: RuntimeError | None = None
         with bundle.change():
+            denied = bundle.read_live_denied_ips() if action == "+" else set()
             bundle.overlay_set(action, domain)
-            if domain.lower() in bundle.read_effective().pinned_names():
+            remaining = bundle.read_denied_ips() if denied else set()
+            released = sorted(ip for ip in denied - remaining if not _covered(ip, remaining))
+            repin = domain.lower() in bundle.read_effective().pinned_names()
+            if repin or released:
                 self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
                 try:
-                    self._repin(container, bundle, domain)
+                    self._delete_from_deny_set(container, domain, released)
+                    if repin:
+                        self._repin(container, bundle, domain)
                 except RuntimeError as exc:
-                    unswapped = exc
+                    nft_failure = exc
         try:
             if _runs_dnsmasq(sd) and not (
                 self._reload_dnsmasq(container, sd) or self._is_stopped(container)
             ):
                 raise RuntimeError(_NO_DNSMASQ.format(container=container))
         except (RuntimeError, ExecError, OSError) as exc:
-            if unswapped is None:
+            if nft_failure is None:
                 raise
-            raise RuntimeError(f"{unswapped}; and dnsmasq could not reload: {exc}") from exc
-        if unswapped is not None:
-            raise unswapped
+            raise RuntimeError(f"{nft_failure}; and dnsmasq could not reload: {exc}") from exc
+        if nft_failure is not None:
+            raise nft_failure
 
     def _reload_dnsmasq(self, container: str, state_dir: Path) -> bool:
         """Regenerate the dnsmasq config and restart dnsmasq to load it.
