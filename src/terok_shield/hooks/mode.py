@@ -60,7 +60,6 @@ from ..nft.constants import (
     DNSMASQ_BIND_KRUN,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
-    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_SET_TIMEOUT_DNSMASQ,
     NFT_TABLE,
     NFT_TABLE_NAME,
@@ -74,7 +73,7 @@ from ..nft.constants import (
 from ..nft.rules import (
     RulesetBuilder,
     add_deny_elements_dual,
-    add_elements_dual,
+    add_learned_elements_dual,
     add_override_elements_dual,
     add_pinned_elements_dual,
     arm_bypass_window,
@@ -82,9 +81,10 @@ from ..nft.rules import (
     disarm_bypass_window,
     flush_override_sets,
     flush_pinned_sets,
-    parse_set_elements,
+    has_project_seeds,
+    learned_addresses,
     parse_window_expiry,
-    restore_elements,
+    project_allow_sets,
     safe_ip,
 )
 from ..podman_info.info import PodmanInfo, parse_podman_info
@@ -631,13 +631,7 @@ class HookMode:
                 (``pre_start`` never ran for this state dir).
         """
         sd = self._config.state_dir.resolve()
-        tier = StateBundle(sd).read_dns_tier()
-        if tier is None:
-            raise RuntimeError(
-                "shield bundle has no persisted DNS tier — "
-                "pre_start never completed for this container"
-            )
-        return self._resolve_policy(sd, tier, force=force)
+        return self._resolve_policy(sd, _require_dns_tier(StateBundle(sd)), force=force)
 
     @_one_authoring
     def _author_policy(
@@ -1286,13 +1280,15 @@ class HookMode:
         in the t20 security tier is refused — never deleted from the deny set,
         where it would stay lifted until the next rebuild.  Only the
         operator's own runtime deny (a ``-`` entry of ``policy/live``, or an
-        address one of its denied names resolved to) is lifted before the
-        address joins the t40 allow set.  The check reads the bundle as it
+        address one of its denied names resolved to) is lifted once the
+        address joins the t40 policy set.  The check reads the bundle as it
         stands; [`check_security_tier`][terok_shield.hooks.mode.HookMode.check_security_tier]
         is the caller's place to add a fresh resolution.
 
         Raises:
             SecurityTierRefusal: When *ip* falls in the security tier.
+            RuntimeError: When the DNS tier is unknown or the live table
+                still mixes policy seeds and learned addresses.
         """
         ip = safe_ip(ip)
         sd = self._config.state_dir.resolve()
@@ -1300,27 +1296,26 @@ class HookMode:
         if (refusal := bundle.read_security_tier().refusal(ip)) is not None:
             raise refusal
 
-        # Un-deny: lift the operator's own runtime deny of this address.
+        # Until the grant lands, leave the operator's deny in place.
+        live = _require_dns_tier(bundle).live
+        seed, *_ = project_allow_sets(live=live)
+        try:
+            self._runner.nft_via_nsenter(
+                container,
+                "add",
+                "element",
+                "inet",
+                NFT_TABLE_NAME,
+                self._set_for_ip(seed, ip),
+                f"{{ {ip} }}",
+            )
+        except ExecError as exc:
+            if live and _missing_element_or_set(exc):
+                self._require_project_seeds(container)
+            raise
+
         if ip in bundle.read_live_denied_ips():
-            nft_cmd = delete_deny_elements_dual([ip])
-            if nft_cmd:
-                self._nft_apply_best_effort(container, nft_cmd)
-
-        # The live set has a default timeout (30 m), which an element without a
-        # timeout of its own takes: WORKAROUND(nft-no-never-timeout).
-        tier = bundle.read_dns_tier()
-        live = tier is not None and tier.live
-        element = f"{{ {ip} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}" if live else f"{{ {ip} }}"
-
-        self._runner.nft_via_nsenter(
-            container,
-            "add",
-            "element",
-            "inet",
-            "terok_shield",
-            self._set_for_ip(ip),
-            element,
-        )
+            self._nft_apply_best_effort(container, delete_deny_elements_dual([ip]))
         # Persist to the runtime overlay (flips any prior deny of this IP).
         bundle.overlay_set("+", ip)
 
@@ -1457,7 +1452,7 @@ class HookMode:
                 try:
                     self._runner.nft_via_nsenter(container, *command.split())
                 except (ExecError, OSError) as exc:
-                    if isinstance(exc, ExecError) and _nothing_to_delete(exc):
+                    if isinstance(exc, ExecError) and _missing_element_or_set(exc):
                         continue
                     raise RuntimeError(
                         f"the deny of {target} is out of the bundle, so the next shield up or "
@@ -1506,7 +1501,7 @@ class HookMode:
         and the next start seeds the bundle's pins.  When podman cannot say,
         the failure stands.
         """
-        if isinstance(failure, ExecError) and _nothing_to_delete(failure):
+        if isinstance(failure, ExecError) and _missing_element_or_set(failure):
             return True
         return self._is_stopped(container)
 
@@ -1933,7 +1928,7 @@ class HookMode:
     def deny_ip(self, container: str, ip: str) -> None:
         """Live-deny an IP for a running container via nsenter.
 
-        Removes from the nft allow set (best-effort), adds to the nft deny set,
+        Removes from each nft allow set (best-effort), adds to the nft deny set,
         and records ``-ip`` in ``policy/live`` so the deny sticks across
         ``shield up`` / restart and flips any prior allow.
         """
@@ -1942,20 +1937,23 @@ class HookMode:
         bundle = StateBundle(sd)
 
         with bundle.change():
-            # Best-effort nft delete (IP may not be in the set)
-            try:
-                self._runner.nft_via_nsenter(
-                    container,
-                    "delete",
-                    "element",
-                    "inet",
-                    "terok_shield",
-                    self._set_for_ip(ip),
-                    f"{{ {ip} }}",
-                )
-            except ExecError as e:
-                if not _nothing_to_delete(e):
-                    logger.warning("nft delete element failed for %s: %s", ip, e)
+            # Delete separately: the address may be absent from either set.
+            tier = bundle.read_dns_tier()
+            for base in project_allow_sets(live=tier is None or tier.live):
+                name = self._set_for_ip(base, ip)
+                try:
+                    self._runner.nft_via_nsenter(
+                        container,
+                        "delete",
+                        "element",
+                        "inet",
+                        NFT_TABLE_NAME,
+                        name,
+                        f"{{ {ip} }}",
+                    )
+                except ExecError as e:
+                    if not _missing_element_or_set(e):
+                        logger.warning("nft delete element failed for %s in %s: %s", ip, name, e)
 
             # Add to nft deny set (prevents dnsmasq from re-allowing)
             nft_cmd = add_deny_elements_dual([ip])
@@ -1965,9 +1963,21 @@ class HookMode:
             # Persist before any rebuild can snapshot the policy.
             bundle.overlay_set("-", ip)
 
-    def _set_for_ip(self, ip: str) -> str:
-        """Return the tier-40 project-allow nft set for an IP address (by family)."""
-        return f"{TIER_PROJECT_ALLOW}_v4" if is_ipv4(ip) else f"{TIER_PROJECT_ALLOW}_v6"
+    @staticmethod
+    def _set_for_ip(base: str, ip: str) -> str:
+        """Return the set of *ip*'s family."""
+        return f"{base}_v4" if is_ipv4(ip) else f"{base}_v6"
+
+    def _require_project_seeds(self, container: str) -> None:
+        """Refuse to change the mixed allow sets of a live table from before the split."""
+        listing = self._list_table(container)
+        if f"set {TIER_PROJECT_ALLOW}_v4 {{" not in listing:
+            raise RuntimeError(f"no running project allow sets found for {container}")
+        if not has_project_seeds(listing):
+            raise RuntimeError(
+                f"{container}'s ruleset lacks separate policy seeds; "
+                "reload the policy or run shield up and try again"
+            )
 
     def _nft_apply_best_effort(self, container: str, nft_cmd: str) -> None:
         """Run multi-line nft commands via nsenter, swallowing errors."""
@@ -2007,9 +2017,7 @@ class HookMode:
         lock.  Its names are resolved and its dnsmasq is restarted already,
         so neither is done here, where the lock would wait on it.  It carries
         no learned address across: an address learned under an entry that the
-        new policy dropped must not come back.  So the allow sets are seeded
-        from the bundle, with the table, where every other rebuild copies
-        them from the table it replaces.  And it replaces a policy ruleset
+        new policy dropped must not come back.  And it replaces a policy ruleset
         only: a quarantine that landed after the reload read the posture
         stays, and the transaction fails (``_KEEP_QUARANTINE``).
         """
@@ -2023,30 +2031,16 @@ class HookMode:
         with bundle.change():
             ruleset = self._container_ruleset(container)
             rs = ruleset.build_down(disengaged=disengaged)
-            current = self.shield_state(container)
-            if current == ShieldState.OFFLINE:
-                stdin = rs
-            else:
-                stdin = f"delete table {NFT_TABLE}\n{rs}"
-            if reloading:
-                stdin = _KEEP_QUARANTINE + stdin
-            snapshot = (
-                []
-                if reloading or current == ShieldState.OFFLINE
-                else self._snapshot_allow_sets(container)
-            )
-            seeds = "" if disengaged else add_deny_elements_dual(sorted(bundle.read_denied_ips()))
+            denied_ips = sorted(bundle.read_denied_ips())
+            seeds = "" if disengaged else add_deny_elements_dual(denied_ips)
             seeds += _override_elements(bundle.read_override_seeds(), time.time())
             seeds += _pinned_elements(bundle.read_pinned_allows())
-            if reloading:
-                seeds += ruleset.add_elements_dual(bundle.read_effective_ips())
-            if seeds:
-                stdin += f"\n{seeds}"
-            self._runner.nft_via_nsenter(container, stdin=stdin)
-
-            # Carry learned IPs across the rebuild before a live deny can remove one:
-            # DOWN logs their traffic ALLOWED, and a later UP snapshots this table.
-            self._restore_allow_sets(container, snapshot, skip=())
+            if ips := bundle.read_effective_ips():
+                seeds += ruleset.add_elements_dual(ips)
+            snapshot = self._publish_table(
+                container, rs + seeds, live=ruleset.live, reloading=reloading
+            )
+            self._restore_allow_sets(container, snapshot, skip=denied_ips)
 
         # The nft plane is already complete. Synchronize its DNS companion
         # without reopening the transaction or duplicating interval elements.
@@ -2098,8 +2092,9 @@ class HookMode:
         The rebuild is ``delete table`` + re-apply, which would forget every
         dnsmasq-learned allow-set element — a container coming out of the down
         posture would suddenly lose IPs its workload already resolved (clients
-        cache answers, so they do not necessarily re-query).  The allow sets
-        are therefore snapshotted before the rebuild and restored after it.
+        cache answers, so they do not necessarily re-query).  Only these
+        learned addresses come from the old table.  The bundle supplies
+        the policy seeds on every tier.
 
         On a tier that pins names, caches older than an hour are re-resolved
         before anything changes (``_refresh_pinned_names``): a container raised after hours down would otherwise come up seeded
@@ -2127,41 +2122,23 @@ class HookMode:
         if not reloading:
             self._refresh_pinned_names(sd)
 
-        with StateBundle(sd).change():
+        bundle = StateBundle(sd)
+        with bundle.change():
             ruleset = self._container_ruleset(container)
             rs = ruleset.build_up()
-            current = self.shield_state(container)
-            if current == ShieldState.OFFLINE:
-                stdin = rs
-            else:
-                stdin = f"delete table {NFT_TABLE}\n{rs}"
-            if reloading:
-                stdin = _KEEP_QUARANTINE + stdin
-            snapshot = (
-                []
-                if reloading or current == ShieldState.OFFLINE
-                else self._snapshot_allow_sets(container)
-            )
-            denied_ips = sorted(StateBundle(sd).read_denied_ips())
+            denied_ips = sorted(bundle.read_denied_ips())
             seeds = add_deny_elements_dual(denied_ips)
-            seeds += _pinned_elements(StateBundle(sd).read_pinned_allows())
-            self._runner.nft_via_nsenter(container, stdin=stdin + seeds)
+            seeds += _pinned_elements(bundle.read_pinned_allows())
+            snapshot = self._publish_table(
+                container, rs + seeds, live=ruleset.live, reloading=reloading
+            )
 
-            # Re-add effective IPs (allowed minus denied)
-            unique_ips = StateBundle(sd).read_effective_ips()
-            if unique_ips:
-                elements_cmd = ruleset.add_elements_dual(unique_ips)
-                if elements_cmd:
+            if ips := bundle.read_effective_ips():
+                if elements_cmd := ruleset.add_elements_dual(ips):
                     self._runner.nft_via_nsenter(container, stdin=elements_cmd)
 
-            # Repopulate the t10 override set from the bundle
             self._reseed_override(container, sd)
-
-            # Restore the snapshot, minus everything the rebuild already re-added
-            # (a duplicate/overlapping element would abort the nft transaction)
-            # and minus denied entries (deny_ip() removed them from the allow set
-            # deliberately — a down/up round trip must not resurrect them).
-            self._restore_allow_sets(container, snapshot, skip=[*unique_ips, *denied_ips])
+            self._restore_allow_sets(container, snapshot, skip=denied_ips)
 
         # Gateway addresses are baked into the ruleset — no repopulation needed.
         self._note_pinned_allows(container, sd)
@@ -2183,21 +2160,20 @@ class HookMode:
 
     @_one_change
     def shield_reset(self, container: str) -> None:
-        """Forget learned allow-set state — back to the just-launched contents.
+        """Forget only what dnsmasq learned, leaving policy and live grants in place.
 
-        Flushes both tier-40 project-allow sets and re-seeds them from the
-        effective policy in a single nft transaction, so authored literals
-        never blink out.  dnsmasq-learned IPs vanish until the workload
-        resolves the corresponding names again; the operator overlay
-        (``policy/live``) and the deny tier are untouched.
+        A static tier has nothing to forget.  A live table that still
+        mixes grants and learned addresses needs a reload before a reset
+        can safely flush either family.
         """
-        sd = self._config.state_dir.resolve()
-        ruleset = self._container_ruleset(container)
+        bundle = StateBundle(self._config.state_dir.resolve())
+        if not _require_dns_tier(bundle).live:
+            return
+        self._require_project_seeds(container)
         stdin = (
             f"flush set {NFT_TABLE} {TIER_PROJECT_ALLOW}_v4\n"
             f"flush set {NFT_TABLE} {TIER_PROJECT_ALLOW}_v6\n"
         )
-        stdin += ruleset.add_elements_dual(StateBundle(sd).read_effective_ips())
         self._runner.nft_via_nsenter(container, stdin=stdin)
 
     def _reseed_override(self, container: str, sd: Path) -> None:
@@ -2262,48 +2238,37 @@ class HookMode:
                 raise RuntimeError(idle)
             logger.warning(idle)
 
-    # ── Allow-set snapshot/restore (down/up round trips) ─
+    def _publish_table(
+        self, container: str, table: str, *, live: bool, reloading: bool
+    ) -> list[str]:
+        """Replace the policy table and return the learned addresses worth keeping.
 
-    def _snapshot_allow_sets(self, container: str) -> list[tuple[str, str, str]]:
-        """Dump the tier-40 allow sets as ``(set_name, ip, timeout)`` rows.
-
-        Captures seeds and dnsmasq-learned elements right before a table
-        rebuild.  A missing table or set yields no rows — there was nothing
-        to keep.  (Tiers 10/20 are re-seeded from the bundle by the
-        rebuild instead — they have no *learned*
-        state to preserve.  Tier 30 has no runtime population yet; extend
-        this snapshot when it gains one.)
+        The listing that tells us whether there is a table to replace
+        also holds the addresses dnsmasq learned.  Keep them only across
+        changes of posture on the live tier.  A reload changes policy;
+        no address learned under the old policy may outlive it.
         """
-        rows: list[tuple[str, str, str]] = []
-        for fam in ("v4", "v6"):
-            name = f"{TIER_PROJECT_ALLOW}_{fam}"
-            try:
-                out = self._runner.nft_via_nsenter(
-                    container, "list", "set", "inet", NFT_TABLE_NAME, name
-                )
-            except ExecError:
-                continue
-            rows += [(name, ip, timeout) for ip, timeout in parse_set_elements(out)]
-        return rows
+        current = self._list_table(container)
+        if current.strip():
+            table = f"delete table {NFT_TABLE}\n{table}"
+        if reloading:
+            table = _KEEP_QUARANTINE + table
+        self._runner.nft_via_nsenter(container, stdin=table)
+        if reloading or not live:
+            return []
+        return learned_addresses(current)
 
     def _restore_allow_sets(
-        self, container: str, rows: list[tuple[str, str, str]], *, skip: Iterable[str]
+        self, container: str, addresses: list[str], *, skip: Iterable[str]
     ) -> None:
-        """Re-add snapshot *rows*, minus IPs already covered by *skip* entries.
+        """Restore learned addresses except those the deny set covers.
 
-        *skip* holds the IPs/CIDRs the rebuild re-added through its own
-        channels — restoring one of those would collide inside the nft
-        transaction (a duplicate or overlapping interval aborts the whole
-        batch).  Restore failure is logged, never raised: coming up with a
-        cold allow set beats staying stuck in the down posture.
+        A cold learned set beats staying down if the restore fails.
+        The workload learns the addresses again on its next DNS query.
         """
-        keep = [row for row in rows if not _covered(row[1], skip)]
-        if not keep:
+        stdin = add_learned_elements_dual([ip for ip in addresses if not _covered(ip, skip)])
+        if not stdin:
             return
-        by_set: dict[str, list[tuple[str, str]]] = {}
-        for name, ip, timeout in keep:
-            by_set.setdefault(name, []).append((ip, timeout))
-        stdin = "".join(restore_elements(name, els) for name, els in by_set.items())
         try:
             self._runner.nft_via_nsenter(container, stdin=stdin)
         except ExecError as exc:
@@ -2324,13 +2289,11 @@ class HookMode:
         ports, and refuses the rest of the host's loopback above t10, at the
         address the container really uses.
         """
-        upstream = self._read_upstream_dns()
-        dns = upstream if upstream else self._read_container_dns(container)
-
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
-        tier = bundle.read_dns_tier()
-        set_timeout = NFT_SET_TIMEOUT_DNSMASQ if tier is not None and tier.live else ""
+        set_timeout = NFT_SET_TIMEOUT_DNSMASQ if _require_dns_tier(bundle).live else ""
+        upstream = self._read_upstream_dns()
+        dns = upstream if upstream else self._read_container_dns(container)
 
         if self._gateways is None:
             self._gateways = bundle.read_gateways()
@@ -2533,9 +2496,9 @@ class HookMode:
     ) -> str:
         """Generate the ruleset that would be applied to a container.
 
-        With *profiles*, the ruleset the hook applies on the live tier at
-        ``createRuntime``: their ``+localhost:PORT`` grants join the
-        preamble, their literal IPs seed the t40 project-allow set, and the
+        Show the live tier at ``createRuntime``.  With *profiles*, their
+        ``+localhost:PORT`` grants join the preamble, their literal IPs
+        seed the untimed t40 sets, and the
         literals the project tier pins — a private address, an address with
         a port — seed the pinned-allow sets.  Domains are left out on purpose:
         the live tier never resolves them at apply time (dnsmasq learns them
@@ -2550,14 +2513,16 @@ class HookMode:
         composed = self._profiles.compose_profiles(list(profiles))
         _refuse_unenforced_ports(project=composed, others=())
         entries = parse_policy("".join(f"+{e}\n" for e in composed))
-        builder = self._ruleset
-        if grants := localhost_ports(entries):
-            ports = (*self._config.loopback_ports, *grants)
-            builder = RulesetBuilder(loopback_ports=tuple(dict.fromkeys(ports)))
+        ports = (*self._config.loopback_ports, *localhost_ports(entries))
+        builder = RulesetBuilder(
+            loopback_ports=tuple(dict.fromkeys(ports)), set_timeout=NFT_SET_TIMEOUT_DNSMASQ
+        )
         ruleset = builder.build_down(disengaged=disengaged) if down else builder.build_up()
         whole_hosts = ip_targets([entry for entry in entries if entry.port is None])
         return (
-            ruleset + add_elements_dual(whole_hosts) + _pinned_elements(pinned_allows(entries, {}))
+            ruleset
+            + builder.add_elements_dual(whole_hosts)
+            + _pinned_elements(pinned_allows(entries, {}))
         )
 
 
@@ -2611,9 +2576,7 @@ def _host_alias_args(address: str) -> list[str]:
 def _covered(ip: str, skip: Iterable[str]) -> bool:
     """True when *ip* overlaps any IP/CIDR entry of *skip*.
 
-    Overlap matters, not just equality: re-adding a snapshot element that
-    intersects an interval the rebuild already re-added would abort the
-    whole nft restore transaction.  Unparseable *skip* entries are ignored.
+    A deny can cover a whole subnet.  Unparseable *skip* entries are ignored.
     """
     addr = ipaddress.ip_network(ip, strict=False)
     for entry in skip:
@@ -2963,8 +2926,19 @@ def _write_in_place(path: Path, text: str) -> None:
         path.write_text(text)
 
 
-def _nothing_to_delete(error: ExecError) -> bool:
-    """Whether nft failed a delete or a flush only because the element, or its set, is not there."""
+def _require_dns_tier(bundle: StateBundle) -> DnsTier:
+    """Never guess whether dnsmasq writes to the project allow sets."""
+    tier = bundle.read_dns_tier()
+    if tier is None:
+        raise RuntimeError(
+            "shield bundle has no persisted DNS tier — "
+            "pre_start never completed or the tier is unreadable"
+        )
+    return tier
+
+
+def _missing_element_or_set(error: ExecError) -> bool:
+    """Whether nft reports an absent element or set."""
     stderr = str(error).lower()
     return any(said in stderr for said in ("no such file", "element does not exist", "not in set"))
 

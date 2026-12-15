@@ -264,8 +264,8 @@ terok-shield deny my-container example.com
 # Denied example.com (<resolved-ip>) for my-container
 ```
 
-The IP is removed from the nft `t40_project_allow` set (if present; errors are
-logged but do not prevent the deny from being persisted) and added to the
+Shield removes the IP from the policy and learned allow sets if present
+(best-effort, independently of each other) and adds it to the
 `t20_security_deny` set. The deny is recorded as a `-` line in the `policy/live`
 overlay, so it persists across `up`/`down` cycles and container restarts and
 flips any prior allow of the same target.
@@ -337,10 +337,9 @@ terok-shield up <container>
 
 Re-applies the deny-all ruleset and restores the effective allow IPs
 (the composed `policy/` tiers with the runtime overlay, minus the
-security-deny tier). Allow-set state the container learned through dnsmasq
-survives the transition — a down/up round trip never forgets IPs the
-workload already resolved. Break-glass overrides are re-seeded timed to what
-is left of their expiry.
+security-deny tier). A normal down/up round trip preserves the addresses
+dnsmasq learned, except those covered by a deny. They get a fresh 30-minute
+timeout. Break-glass overrides keep only the time left until their expiry.
 
 On a tier that resolves names itself, `up` first re-resolves the caches older
 than an hour or than the policy, then prints to stderr the names the tier
@@ -615,18 +614,15 @@ promoted at all.
 
 ## reset
 
-Forget DNS-learned allow-set state, returning the allow sets to their
-just-launched contents.
+Forget the addresses dnsmasq learned without removing explicit grants.
 
 ```bash
 terok-shield reset <container>
 ```
 
-The live tier accumulates every IP the workload legitimately resolved
-(elements also age out on their own via the set timeout). `reset` drops
-that learned state in one transaction while re-seeding the authored policy
-literals, and touches neither the deny tier nor runtime `allow`/`deny`
-overlay entries. The workload re-earns its state on its next DNS queries.
+On `dnsmasq-live`, `reset` flushes both learned sets in one transaction.
+The next lookup can add the address back. The policy sets, deny tier and
+runtime overlay stay untouched. Other tiers have no learned state to reset.
 
 ## preview
 
