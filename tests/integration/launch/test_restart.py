@@ -13,10 +13,14 @@ persist across stop/start — see #121, #122).
 import os
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
-from terok_shield import Shield, ShieldConfig, ShieldState
+from terok_shield import DnsTier, Shield, ShieldConfig, ShieldState
+from terok_shield.nft.constants import NFT_TABLE_NAME, SET_PINNED_PORT_ALLOW
+from terok_shield.state import StateBundle
+from tests.testnet import LAN_DOMAIN, LAN_HOST, PINNED_PORT, RFC1918_HOST
 
 from ..conftest import CTR_PREFIX, IMAGE, _podman_rm, hooks_unavailable, nft_missing, podman_missing
 from ..helpers import start_shielded_container
@@ -104,5 +108,50 @@ class TestRestartPersistence:
             )
             assert "policy drop" in rules_after, "Expected deny-all policy after restart"
 
+        finally:
+            _podman_rm(name)
+
+    @pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT])
+    def test_denied_name_stays_unpinned_across_restart_and_rotation(
+        self, shield_env: Path, monkeypatch: pytest.MonkeyPatch, tier: DnsTier
+    ) -> None:
+        """Without dnsmasq, the deny takes the pin out of both the running and replayed rulesets.
+
+        A reload sees the name at a new address. Only lifting the deny returns its port pin.
+        """
+        name = f"{CTR_PREFIX}-{tier.value}-{os.getpid()}"
+        sd = shield_env / "containers" / name
+        shield = Shield(ShieldConfig(state_dir=sd))
+        project = (f"{LAN_DOMAIN}:{PINNED_PORT}",)
+        lookup = tier is DnsTier.LOOKUP
+        answer = mock.Mock(return_value=[LAN_HOST])
+        monkeypatch.setattr(shield.runner, "has", lambda tool: lookup and tool == "dig")
+        monkeypatch.setattr(shield.runner, "lookup_all" if lookup else "getent_hosts", answer)
+
+        def pinned_ports() -> str:
+            """The running pinned port set, even after a restart changes the container's PID."""
+            return shield.runner.nft_via_nsenter(
+                name, "list", "set", "inet", NFT_TABLE_NAME, f"{SET_PINNED_PORT_ALLOW}_v4"
+            )
+
+        _podman_rm(name)
+        try:
+            args = shield.pre_start(name, project_allow=project)
+            assert StateBundle(sd).read_dns_tier() is tier
+            start_shielded_container(name, args, IMAGE)
+            assert LAN_HOST in pinned_ports()
+
+            assert shield.deny(name, LAN_DOMAIN) == [LAN_HOST]
+            assert LAN_HOST not in pinned_ports()
+            subprocess.run(
+                ["podman", "restart", "-t", "0", name], check=True, capture_output=True, timeout=30
+            )
+            assert LAN_HOST not in pinned_ports()
+
+            answer.return_value = [RFC1918_HOST]
+            assert shield.reload(name, project_allow=project) is ShieldState.UP
+            assert RFC1918_HOST not in pinned_ports()
+            assert shield.allow(name, LAN_DOMAIN).lifted
+            assert RFC1918_HOST in pinned_ports()
         finally:
             _podman_rm(name)
