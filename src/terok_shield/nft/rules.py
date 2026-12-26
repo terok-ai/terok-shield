@@ -17,7 +17,7 @@ tier (a ``Pass``).  Tier order *is* the authority order::
     t10 override      accept @override           (break-glass, above the deny)
     t20 security-deny reject @deny               (vault hosts + operator deny)
     pinned allow      accept @pinned             (project LAN hosts, host:port pairs)
-    t20 private       reject @PRIVATE_RANGES     (RFC1918 + ULA)
+    t20 private       reject @PRIVATE_RANGES     (RFC1918 + RFC6598 + ULA)
     t30/40 allow      accept @allow              (provider + project)
     bypass window     accept @bypass_window      (kernel-timed allow-all)
     terminal          reject (log BLOCKED)
@@ -61,7 +61,7 @@ import ipaddress
 import re
 import textwrap
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from .constants import (
     ALLOWED_LOG_PREFIX,
@@ -77,6 +77,7 @@ from .constants import (
     PASTA_HOST_LOOPBACK_MAP,
     PRIVATE_LOG_PREFIX,
     PRIVATE_RANGES,
+    PRIVATE_RANGES_ADDED,
     SET_BYPASS_WINDOW,
     SET_PINNED_ALLOW,
     SET_PINNED_PORT_ALLOW,
@@ -214,6 +215,9 @@ class RulesetBuilder:
         ranges, so a LAN host the project allows stays reachable in plain
         DOWN.  The timed window has no place here: it only ever widens UP.
 
+        Plain DOWN refuses DNS to any other server than the forwarder, unless
+        an allow tier names it: the names a task looks up keep to one path.
+
         Args:
             disengaged: If True (DISENGAGED), enforce nothing: no hard-deny
                 floor, no deny set, no private-range rejects — every
@@ -251,6 +255,7 @@ class RulesetBuilder:
             (
                 self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),
                 self._project_accept(),
+                *(() if disengaged else (self._foreign_dns_reject(),)),
                 self._down_catch_all(),
             )
         )
@@ -285,15 +290,18 @@ class RulesetBuilder:
 
     # ── Verification ───────────────────────────────────
 
-    def verify_up(self, nft_output: str) -> list[str]:
+    def verify_up(self, nft_output: str, *, exact: bool = True) -> list[str]:
         """Check applied UP ruleset invariants.  Returns errors (empty = OK).
 
         Expects output from ``nft list table inet terok_shield`` (scoped to the
         managed table), not ``nft list ruleset``.  Verifies the table header,
-        ``policy drop``, both chains, the reject type, every tier set, the
+        the policy of each chain, the reject type, every tier set, the
         terminal deny-all rule, both range-reject floors and — for a builder
         that knows the slirp4netns gateway — the host-loopback reject above
-        t10.  It also checks that the timed window, if open, is timed: a window
+        t10.  The rules themselves must be the ones this builder generates, in
+        its order; ``exact=False`` allows what another builder's table may hold,
+        for reading back a running container's (details at ``_verify_rules``).
+        It also checks that the timed window, if open, is timed: a window
         element with no timeout is a permanent allow-all below the deny tiers,
         so a ruleset carrying one is not the UP posture, whatever else it holds.
 
@@ -305,9 +313,12 @@ class RulesetBuilder:
         errors: list[str] = []
         if f"table {NFT_TABLE}" not in nft_output:
             errors.append(f"managed table '{NFT_TABLE}' not found in output")
-        if "policy drop" not in nft_output:
+        if _read_chain(nft_output, "output").policy != "drop":
             errors.append("policy is not drop")
+        if _read_chain(nft_output, "input").policy != "drop":
+            errors.append("input policy is not drop")
         errors.extend(self._verify_common(nft_output))
+        errors.extend(self._verify_rules(nft_output, self.build_up(), exact=exact))
         # Terminal deny-all: a standalone log+reject with the BLOCKED prefix
         # (no daddr selector, unlike the tier rules).  Require the ``reject``
         # verdict on the same rule so a regression to a silent ``drop`` fails
@@ -320,19 +331,23 @@ class RulesetBuilder:
             errors.append("terminal reject-all rule missing")
         errors.extend(self._verify_ranges(nft_output, self._gateways(), "Host-loopback"))
         errors.extend(self._verify_ranges(nft_output, HARD_DENY_RANGES, "Hard-deny"))
-        errors.extend(self._verify_ranges(nft_output, PRIVATE_RANGES, "Private-range"))
+        errors.extend(self._verify_ranges(nft_output, _private_floor(exact), "Private-range"))
         if _window_never_expires(nft_output):
             errors.append("bypass window holds an element with no timeout (a permanent allow-all)")
         return errors
 
-    def verify_down(self, nft_output: str, *, disengaged: bool = False) -> list[str]:
+    def verify_down(
+        self, nft_output: str, *, disengaged: bool = False, exact: bool = True
+    ) -> list[str]:
         """Check applied DOWN-posture ruleset invariants.  Returns errors (empty = OK).
 
         Verifies the table header, ``policy accept`` on output / ``drop`` on
-        input, both chains, every tier set, and the DOWN nflog prefix.
+        input, both chains, every tier set, the DOWN nflog prefix, and the
+        rules as [`verify_up`][terok_shield.nft.rules.RulesetBuilder.verify_up]
+        does, *exact* included.
         Plain DOWN must carry both range-reject floors, and the host-loopback
         reject when the builder knows the slirp4netns gateway; DISENGAGED
-        must carry neither floor nor the deny-set reject — a partially applied
+        must carry neither floor, nor the deny-set and DNS rejects — a partially applied
         ruleset that keeps any reject must not pass as DISENGAGED.
 
         The ``ALLOWED`` accepts ahead of the catch-all are left unchecked on
@@ -344,23 +359,32 @@ class RulesetBuilder:
         errors: list[str] = []
         if f"table {NFT_TABLE}" not in nft_output:
             errors.append(f"managed table '{NFT_TABLE}' not found in output")
-        if "policy accept" not in nft_output:
+        if _read_chain(nft_output, "output").policy != "accept":
             errors.append("output policy is not accept")
-        if "policy drop" not in nft_output:
+        if _read_chain(nft_output, "input").policy != "drop":
             errors.append("input policy is not drop")
         errors.extend(self._verify_common(nft_output, expect_reject=not disengaged))
+        generated = self.build_down(disengaged=disengaged)
+        errors.extend(self._verify_rules(nft_output, generated, exact=exact))
         if DOWN_LOG_PREFIX not in nft_output:
             errors.append("down nflog prefix missing")
-        floors = ((HARD_DENY_RANGES, "Hard-deny"), (PRIVATE_RANGES, "Private-range"))
         if disengaged:
-            for nets, label in floors:
+            for nets, label in (
+                (HARD_DENY_RANGES, "Hard-deny"),
+                (PRIVATE_RANGES, "Private-range"),
+            ):
                 errors.extend(self._verify_ranges_absent(nft_output, nets, label))
             if re.search(rf"@{TIER_SECURITY_DENY}_v[46]\b.*\breject\b", nft_output):
                 errors.append("deny-set reject rule present in DISENGAGED ruleset")
+            errors.extend(
+                f"DNS reject rule present in DISENGAGED ruleset: {rule}"
+                for rule in _read_chain(nft_output, "output").rules
+                if rule.refuses and rule.match in _FOREIGN_DNS
+            )
         else:
             errors.extend(self._verify_ranges(nft_output, self._gateways(), "Host-loopback"))
-            for nets, label in floors:
-                errors.extend(self._verify_ranges(nft_output, nets, label))
+            errors.extend(self._verify_ranges(nft_output, HARD_DENY_RANGES, "Hard-deny"))
+            errors.extend(self._verify_ranges(nft_output, _private_floor(exact), "Private-range"))
         return errors
 
     @staticmethod
@@ -551,6 +575,11 @@ class RulesetBuilder:
         """Emit the terminal default-deny rule with NFLOG audit (BLOCKED prefix)."""
         return f'        log group {NFLOG_GROUP} prefix "{BLOCKED_LOG_PREFIX}: " counter {_REJECT}'
 
+    @classmethod
+    def _foreign_dns_reject(cls) -> str:
+        """Emit UP's terminal reject for the DNS ports alone, plain and encrypted."""
+        return "\n".join(f"        {match} {cls._terminal().lstrip()}" for match in _FOREIGN_DNS)
+
     @staticmethod
     def _down_catch_all() -> str:
         """Emit the DOWN postures' catch-all: log what no allow tier took (DOWN prefix).
@@ -571,6 +600,44 @@ class RulesetBuilder:
             for fam in ("v4", "v6"):
                 if f"set {base}_{fam} {{" not in nft_output:
                     errors.append(f"{base}_{fam} set missing")
+        return errors
+
+    @staticmethod
+    def _verify_rules(nft_output: str, generated: str, *, exact: bool) -> list[str]:
+        """Check that each live chain holds *generated*'s rules, in *generated*'s order.
+
+        Order is authority here, so a rule counts only in its place: an accept
+        moved above a deny tier is an error, like one nobody generated.  A
+        reject that is gone, or no longer where it was, is one too.  A missing
+        accept is not: without it the table only refuses more.
+
+        *exact* is for a table this very builder just applied.  Without it the
+        table may be another builder's — a running container's, read back by a
+        status poll that knows neither its ports nor its gateway, and applied
+        by an earlier release perhaps.  Then a reject the builder does not know
+        passes, since it only tightens, and so does an accept of the control
+        plane ahead of every reject; a reject that joined the generated ones
+        in a later release may be absent.
+        """
+        errors: list[str] = []
+        for name in ("output", "input"):
+            pending = list(_read_chain(generated, name).rules)
+            live = _read_chain(nft_output, name).rules
+            missing: list[_Rule] = []
+            guarded = False
+            for rule in live:
+                if rule in pending:
+                    place = pending.index(rule)
+                    missing += pending[:place]
+                    del pending[: place + 1]
+                elif exact or not (rule.refuses or (not guarded and rule.opens_control_plane)):
+                    errors.append(f"{name} chain: unexpected or misplaced rule: {rule}")
+                guarded = guarded or rule.refuses
+            errors.extend(
+                f"{name} chain: reject missing or misplaced: {rule}"
+                for rule in (*missing, *pending)
+                if rule.refuses and (exact or not rule.joined_later)
+            )
         return errors
 
     @staticmethod
@@ -776,6 +843,104 @@ def parse_window_expiry(nft_output: str) -> int | None:
     """
     match = _EXPIRES_RE.search(_set_block(nft_output, f"{SET_BYPASS_WINDOW}_v4"))
     return None if match is None else int(match.group(1))
+
+
+def _private_floor(exact: bool) -> tuple[str, ...]:
+    """The private ranges a table must refuse: all of them, or those every release refused."""
+    return tuple(net for net in PRIVATE_RANGES if exact or net not in PRIVATE_RANGES_ADDED)
+
+
+# What nft prints around a rule's match and verdict, none of it deciding a
+# packet: the counter, and the log statement, whose attributes nft versions
+# print in different orders.
+_COUNTER_RE = re.compile(r"\bcounter(?: packets \d+ bytes \d+)?")
+_LOG_RE = re.compile(r'\blog(?: (?:group \d+|prefix "[^"]*"))+')
+_VERDICT_RE = re.compile(
+    r"(?:^|\s)(accept|drop|reject)(?: with icmpx (?:type )?admin-prohibited)?$"
+)
+_CT_STATE_RE = re.compile(r"\bct state (\S+)")
+_CHAIN_HEAD_RE = re.compile(r"type filter hook (\w+) priority [^;]+; policy (\w+);")
+_CONTROL_PLANE_RE = re.compile(r"(?:tcp|udp) dport (\d+) ip6? daddr (\S+)")
+_DNS_PORT = "53"
+_DNS_OVER_TLS_PORT = "853"  # DNS over QUIC too
+_FOREIGN_DNS = tuple(
+    f"{proto} dport {port}" for port in (_DNS_PORT, _DNS_OVER_TLS_PORT) for proto in ("udp", "tcp")
+)
+"""The matches of the DOWN posture's DNS reject; the preamble has accepted the forwarder by then."""
+
+
+class _Rule(NamedTuple):
+    """What a chain rule does — its match and its verdict — however nft prints it."""
+
+    match: str
+    verdict: str
+
+    def __str__(self) -> str:
+        """The rule as an operator would look for it in a listing."""
+        return " ".join(filter(None, self)) or "(empty)"
+
+    @classmethod
+    def parse(cls, line: str) -> "_Rule":
+        """Read one listed rule, dropping what does not decide a packet."""
+        text = " ".join(_LOG_RE.sub("", _COUNTER_RE.sub("", line)).split())
+        text = _CT_STATE_RE.sub(lambda m: f"ct state {','.join(sorted(m[1].split(',')))}", text)
+        verdict = _VERDICT_RE.search(text)
+        if verdict is None:
+            return cls(text, "")
+        return cls(text[: verdict.start()].strip(), verdict[1])
+
+    @property
+    def refuses(self) -> bool:
+        """Whether a packet the rule matches goes no further."""
+        return self.verdict in ("reject", "drop")
+
+    @property
+    def opens_control_plane(self) -> bool:
+        """Whether the rule accepts what a preamble does: DNS, or one port of a host-side address."""
+        found = _CONTROL_PLANE_RE.fullmatch(self.match)
+        if found is None or self.verdict != "accept":
+            return False
+        port, address = found.groups()
+        try:
+            target = ipaddress.ip_network(address)
+        except ValueError:
+            return False
+        return target.num_addresses == 1 and (port == _DNS_PORT or not target.is_global)
+
+    @property
+    def joined_later(self) -> bool:
+        """Whether a table that an earlier release applied may lack the rule."""
+        return self.match in _FOREIGN_DNS or any(
+            self.match == f"{'ip' if _is_v4(net) else 'ip6'} daddr {net}"
+            for net in PRIVATE_RANGES_ADDED
+        )
+
+
+class _Chain(NamedTuple):
+    """A base chain as a listing shows it: its policy and its rules, in order."""
+
+    policy: str = ""
+    rules: tuple[_Rule, ...] = ()
+
+
+def _read_chain(nft_output: str, name: str) -> _Chain:
+    """Read base chain *name* from a table listing.
+
+    A chain that is absent, or not attached to the hook it is named for, reads
+    as one with no policy: it decides nothing.
+    """
+    lines = iter([line.strip() for line in nft_output.splitlines()])
+    if f"chain {name} {{" not in lines:  # leaves the iterator just past the header
+        return _Chain()
+    head = _CHAIN_HEAD_RE.fullmatch(next(lines, ""))
+    policy = head[2] if head is not None and head[1] == name else ""
+    rules: list[_Rule] = []
+    for line in lines:
+        if line == "}":
+            break
+        if line:
+            rules.append(_Rule.parse(line))
+    return _Chain(policy, tuple(rules))
 
 
 def _window_never_expires(nft_output: str) -> bool:

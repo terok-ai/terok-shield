@@ -17,7 +17,7 @@ rootless Podman's user namespace.
 
 - Default-deny outbound connectivity
 - Allowlist-based access to specific destinations (domains or IPs)
-- Block private-range traffic (RFC 1918 + RFC 4193, plus link-local
+- Block private-range traffic (RFC 1918 + RFC 6598 + RFC 4193, plus link-local
   RFC 3927 / RFC 4291) unless explicitly allowlisted (prevent lateral movement)
 - Audit log all firewall events
 - Fail closed on any hook failure
@@ -25,7 +25,12 @@ rootless Podman's user namespace.
 **Non-goals:**
 
 - Inbound filtering (containers are not exposed)
-- DNS exfiltration through allowed resolvers
+- DNS exfiltration through allowed resolvers. The runtime's DNS forwarder
+  answers any process in the container, so dnsmasq's filter and query log cover
+  the lookups that go through dnsmasq. Ports 53 and 853 of any other server are
+  refused in UP and in plain DOWN, unless an allow tier names the server. DNS
+  over HTTPS has no port of its own: UP refuses it with every other unlisted
+  destination, DOWN cannot tell it from web traffic
 - Host kernel / container-escape attacks
 - Application-layer inspection
 
@@ -55,8 +60,8 @@ integer — and a line that fails is skipped, so a malformed entry can only take
 an override away.
 
 **Self-verification:** `RulesetBuilder.verify_up()` checks post-apply
-invariants: managed table present, drop policy, both chains, reject type,
-dual-stack allow and deny sets declared, all private ranges (RFC 1918/3927 +
+invariants: managed table present, the policy of each chain, reject type,
+dual-stack allow and deny sets declared, all private ranges (RFC 1918/3927/6598 +
 RFC 4193/4291) blocked, terminal deny rule with the `BLOCKED` log prefix,
 and — for a slirp4netns container — the reject of its gateway above t10.
 `verify_down()` checks accept policy on output, drop on input, the `DOWN`
@@ -66,8 +71,14 @@ postures log `ALLOWED` ahead of their catch-all are deliberately not
 verified: they shape the audit trail, not what is enforced, and a down table
 applied before they existed must still read as its posture. The pinned-allow
 sets and accepts are not verified in any posture, for the same reason: they
-only ever open; `verify_quarantine()` checks the blackout ruleset. `shield up` / `down` /
-`quarantine` run the matching verifier after applying and raise on any error.
+only ever open. Beyond these, both verifiers compare the rules of each chain
+with the ones the builder generates, in order: a rule it did not generate, and
+a reject that is missing or out of its place, is an error. A status poll reads
+a running container's table with a builder that did not apply it, so there a
+port of the control plane, an unknown reject, and the absence of a reject that a
+later release added are no errors. `verify_quarantine()` checks the blackout
+ruleset. `shield up` / `down` / `quarantine` run the matching verifier after
+applying and raise on any error.
 
 ## Trust boundaries
 
@@ -112,7 +123,7 @@ preamble (lo, established, DNS, infra ports, +localhost grants) → t00 hard-den
 
 **Rule ordering rationale:** tier order *is* the authority order — an
 `accept`/`reject` is a terminal verdict, so the first tier that matches wins.
-The security-deny tier (`@t20_security_deny_v4`/`_v6`, plus the RFC 1918 /
+The security-deny tier (`@t20_security_deny_v4`/`_v6`, plus the RFC 1918 / RFC 6598 /
 RFC 4193 private-range rejects) sits *above* the provider- and project-allow
 tiers, so an explicit deny wins over an allow, and an allow set never opens a
 private-range host. Two things do: the break-glass override tier

@@ -80,6 +80,7 @@ RFC1918_CIDR_10: str = "10.0.0.0/8"  # Broad RFC1918 CIDR (prefix <= 16)
 RFC1918_CIDR_192: str = "192.168.1.0/24"  # Narrow RFC1918 CIDR (prefix > 16)
 LAN_HOST = "192.168.1.50"  # A LAN host inside RFC1918_CIDR_192 — what a pinned allow opens
 LAN_DOMAIN = "buildbox.lan.example"  # A name the host's resolver answers with LAN_HOST
+SHARED_SPACE_HOST = "100.64.0.9"  # A host in RFC 6598 space, as an overlay network numbers them
 PINNED_PORT = 2222  # The port a ``host:port`` project allow is held to
 PINNED_PORT2 = 8443  # A second port, for one host with several port entries
 LINK_LOCAL_DNS = "169.254.0.1"  # Link-local DNS forwarder (pasta-style)
@@ -126,6 +127,7 @@ BLOCKED_TARGET_HTTP = (
     f"http://{BLOCKED_TARGET_IP}/"  # No HTTP server on port 80; for assert_blocked only
 )
 BLOCKED_TARGET_DNS_PORT = 53  # DNS port (always open on BLOCKED_TARGET_IP)
+BLOCKED_TARGET_HTTPS_PORT = 443  # Open there too; the DOWN posture refuses the DNS port
 
 # ── Connectivity check targets (non-allowed, respond on HTTP/HTTPS) ──
 # Purpose-built endpoints for internet reachability testing while the shield is down.
@@ -176,6 +178,7 @@ EXPECTED_PRIVATE_RANGES: tuple[str, ...] = (
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
+    "100.64.0.0/10",
     "169.254.0.0/16",
     "fc00::/7",
     "fe80::/10",

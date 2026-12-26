@@ -71,7 +71,7 @@ terok-shield run my-container -- --rm -it -e FOO=bar alpine:latest sh
 
 From inside the container, only the allowed destinations are reachable.
 All other outbound traffic is rejected with an ICMP error. Allowlisting
-private-range addresses (RFC 1918, RFC 4193) or large CIDRs generates a
+private-range addresses (RFC 1918, RFC 6598, RFC 4193) or large CIDRs generates a
 notice in the audit log.
 
 ## Allow or deny destinations at runtime

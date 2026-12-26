@@ -2454,12 +2454,14 @@ class HookMode:
         if not self._ruleset.verify_quarantine(output):
             return ShieldState.QUARANTINE
 
-        if not self._ruleset.verify_down(output, disengaged=False):
+        # The table is the container's own: its ports, its gateway, and the
+        # release that applied it are not this builder's, hence ``exact=False``.
+        if not self._ruleset.verify_down(output, disengaged=False, exact=False):
             return ShieldState.DOWN
-        if not self._ruleset.verify_down(output, disengaged=True):
+        if not self._ruleset.verify_down(output, disengaged=True, exact=False):
             return ShieldState.DISENGAGED
 
-        if not self._ruleset.verify_up(output):
+        if not self._ruleset.verify_up(output, exact=False):
             return ShieldState.UP
 
         return ShieldState.ERROR

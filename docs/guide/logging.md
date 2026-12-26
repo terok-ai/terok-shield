@@ -54,7 +54,7 @@ what [`harvest`](cli.md#harvest) reads back:
 | `bypass` | Accepted through the open timed window |
 | `down` | Accepted only because the shield is down — the UP posture would have refused it |
 | `security_deny` | Refused by the t20 deny set: the security tier (vault-relayed hosts) or the operator's runtime deny |
-| `private_range` | Refused by a range floor: the hard-deny floor (link-local, IMDS) or a private range (RFC 1918, RFC 4193) |
+| `private_range` | Refused by a range floor: the hard-deny floor (link-local, IMDS) or a private range (RFC 1918, RFC 6598, RFC 4193) |
 
 Accepts by the allow tiers are not recorded: they are the bulk of all
 traffic, and the kernel log keeps them (`TEROK_SHIELD_ALLOWED`) for anyone who
@@ -90,7 +90,7 @@ prefixes:
 |--------|---------|
 | `TEROK_SHIELD_ALLOWED:` | New connection accepted by an allow tier — t10 override, t30 provider, t40 project — in any posture (not rate-limited; established traffic is accepted earlier in the chain and not logged) |
 | `TEROK_SHIELD_DENIED:` | Packet rejected by the t20 deny set: the security tier (vault-relayed provider hosts) and the operator's runtime denies |
-| `TEROK_SHIELD_PRIVATE:` | Packet rejected by a range floor: the hard-deny floor (IPv4 link-local including IMDS, IPv6 link-local, the AWS IPv6 IMDS, and under slirp4netns the gateway — the host's own loopback — past the ports the preamble opens) or a private range (RFC 1918, RFC 4193) |
+| `TEROK_SHIELD_PRIVATE:` | Packet rejected by a range floor: the hard-deny floor (IPv4 link-local including IMDS, IPv6 link-local, the AWS IPv6 IMDS, and under slirp4netns the gateway — the host's own loopback — past the ports the preamble opens) or a private range (RFC 1918, RFC 6598, RFC 4193) |
 | `TEROK_SHIELD_BLOCKED:` | Packet rejected by the terminal default-deny rule (unclassified), or dropped in quarantine |
 | `TEROK_SHIELD_BYPASS:` | Packet accepted through the timed bypass window |
 | `TEROK_SHIELD_DOWN:` | New connection accepted only because the shield is down (DOWN or DISENGAGED posture) — the allow tiers log `ALLOWED` ahead of it, so this is what UP would have refused |

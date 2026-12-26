@@ -293,7 +293,7 @@ keep the name closed, take its entry out of the project's allow list.
 ## down
 
 Switch a container to the DOWN posture. Public traffic is accepted with
-logging; private ranges (RFC 1918/RFC 4193) remain blocked unless
+logging; private ranges (RFC 1918/RFC 6598/RFC 4193) remain blocked unless
 `--disengage` is used.
 
 ```bash
@@ -305,14 +305,15 @@ terok-shield down <container> [--disengage]
 | `container` | Container name or ID |
 | `--disengage` | Enforce nothing — lift the deny set and every range reject (DISENGAGED posture) |
 
-Plain DOWN keeps three rejects: the hard-deny floor (link-local, IMDS),
-the security-deny set, and the private ranges (RFC 1918, RFC 4193).
-`--disengage` lifts all three. The DISENGAGED posture accepts every
+Plain DOWN keeps four rejects: the hard-deny floor (link-local, IMDS),
+the security-deny set, the private ranges (RFC 1918, RFC 6598, RFC 4193), and
+the DNS ports (53, and 853 for DNS over TLS and QUIC) of any server but the
+runtime's forwarder, unless an allow tier names that server. `--disengage` lifts all four. The DISENGAGED posture accepts every
 destination and logs each new connection.
 
 Both postures still match the allow tiers first and log those accepts as
 `TEROK_SHIELD_ALLOWED`, as UP does. What reaches the closing
-`TEROK_SHIELD_DOWN` line is therefore exactly what UP would have refused, and
+`TEROK_SHIELD_DOWN` line is therefore only what UP would have refused, and
 the audit log records it as `down` — a task can run down and still be
 [harvested](#harvest).
 
@@ -370,7 +371,7 @@ terok-shield bypass <container> --off           # close it now
 While the window is open, a connection the allowlist would refuse is accepted
 instead of hitting the terminal reject. The window sits below every deny in
 the chain: the security tier (vault hosts), the private ranges (RFC 1918,
-RFC 4193) and the hard-deny floor (link-local, IMDS) all stay refused. Each
+RFC 6598, RFC 4193) and the hard-deny floor (link-local, IMDS) all stay refused. Each
 accepted connection is logged with the `TEROK_SHIELD_BYPASS` prefix and
 recorded in `audit.jsonl` as `bypass`, so what the window let through can be
 read back afterwards — and promoted into the policy if it belongs there.
@@ -601,7 +602,7 @@ are recorded as `blocked`:
 | `t40` | Nothing but the allowlist's silence | `task`, `project`, `set` |
 | `t20_operator` | The operator's own runtime deny (`policy/live`) | `task`, `project` |
 | `t20_security` | The security tier — by name, by a domain above it, or by address; vault-relayed hosts above all | `override` |
-| `t20_private` | A private range (RFC 1918, RFC 4193) | `override` |
+| `t20_private` | A private range (RFC 1918, RFC 6598, RFC 4193) | `override` |
 | `t00` | The hard-deny floor (link-local, IMDS), and the host's own loopback beside it | none — except `host_port` for `host.containers.internal` (pasta's map, or the slirp4netns gateway), which a `+localhost:PORT` grant reaches |
 
 A name behind several addresses takes the most restrictive of their tiers: a

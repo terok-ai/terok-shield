@@ -26,6 +26,7 @@ from terok_shield.nft.constants import (
     NFT_TABLE,
     PASTA_HOST_LOOPBACK_MAP,
     PRIVATE_RANGES,
+    PRIVATE_RANGES_ADDED,
 )
 from terok_shield.nft.rules import (
     RulesetBuilder,
@@ -110,7 +111,8 @@ def _add_element_command(set_name: str, *ips: str) -> str:
 
 def _dns_accept_rules(ruleset: str) -> set[str]:
     """Return the exact DNS exception lines from a rendered ruleset."""
-    return {line.strip() for line in ruleset.splitlines() if "dport 53" in line}
+    lines = (line.strip() for line in ruleset.splitlines())
+    return {line for line in lines if "dport 53" in line and line.endswith(" accept")}
 
 
 # ── safe_ip() ---------------------------------------------------------
@@ -813,6 +815,154 @@ def test_verify_up_reports_errors_for_empty_input() -> None:
     assert _builder.verify_up("")
 
 
+# ── The rules in their place: one check for every posture -----------
+
+
+def _as_listed(ruleset: str) -> str:
+    """*ruleset* the way ``nft list table`` prints it back (nft 1.1.6)."""
+    listed = re.sub(r'log group (\d+) prefix ("[^"]*")', r"log prefix \2 group \1", ruleset)
+    return listed.replace(" counter ", " counter packets 3 bytes 180 ")
+
+
+def _move(ruleset: str, rule: str, *, before: str) -> str:
+    """Move the one line holding *rule* to just before the first line holding *before*."""
+    lines = ruleset.splitlines()
+    moved = lines.pop(next(i for i, line in enumerate(lines) if rule in line))
+    lines.insert(next(i for i, line in enumerate(lines) if before in line), moved)
+    return "\n".join(lines)
+
+
+def _drop(ruleset: str, rule: str) -> str:
+    """Remove every line holding *rule*."""
+    return "\n".join(line for line in ruleset.splitlines() if rule not in line)
+
+
+_FIRST_RULE = 'oifname "lo" accept'
+_FOREIGN_ACCEPT = f"ip daddr {TEST_NET1} accept"
+_FOREIGN_DNS_RULES = tuple(
+    f"{proto} dport {port} log" for port in (53, 853) for proto in ("udp", "tcp")
+)
+
+_TAMPERED = [
+    pytest.param(
+        lambda rs: rs.replace(_FIRST_RULE, f"{_FOREIGN_ACCEPT}\n{_FIRST_RULE}", 1),
+        id="accept-added",
+    ),
+    pytest.param(
+        lambda rs: rs.replace(_FIRST_RULE, f"jump elsewhere\n{_FIRST_RULE}", 1), id="jump-added"
+    ),
+    pytest.param(
+        lambda rs: _move(rs, "ip daddr @t40_project_allow_v4", before="@t20_security_deny_v4"),
+        id="allow-above-deny",
+    ),
+    pytest.param(
+        lambda rs: _move(rs, "ip daddr @pinned_allow_v4", before=f"ip daddr {HARD_DENY_RANGES[0]}"),
+        id="pin-above-floor",
+    ),
+    pytest.param(lambda rs: _drop(rs, "ip6 daddr @t20_security_deny_v6"), id="deny-set-dropped"),
+    pytest.param(
+        lambda rs: rs.replace(
+            "hook input priority filter; policy drop", "hook input priority filter; policy accept"
+        ),
+        id="input-policy",
+    ),
+    pytest.param(
+        lambda rs: rs.replace("type filter hook output priority filter; ", ""), id="output-unhooked"
+    ),
+]
+
+
+@pytest.mark.parametrize("exact", [True, False], ids=["exact", "read-back"])
+@pytest.mark.parametrize("tamper", _TAMPERED)
+@pytest.mark.parametrize(
+    ("build", "verify"),
+    [
+        pytest.param(RulesetBuilder.build_up, RulesetBuilder.verify_up, id="up"),
+        pytest.param(RulesetBuilder.build_down, RulesetBuilder.verify_down, id="down"),
+    ],
+)
+def test_a_changed_rule_fails_verification(
+    build: Callable[..., str],
+    verify: Callable[..., list[str]],
+    tamper: Callable[[str], str],
+    exact: bool,
+) -> None:
+    """Each check takes the rules in their place, so no edit of a chain passes for the posture."""
+    applied = _as_listed(build(_builder))
+    assert verify(_builder, applied, exact=exact) == []
+    changed = tamper(applied)
+    assert changed != applied
+    assert verify(_builder, changed, exact=exact)
+
+
+def test_verify_up_reads_the_policy_of_the_output_chain_itself() -> None:
+    """An output chain that accepts is not UP, whatever policy the input chain has."""
+    opened = _builder.build_up().replace(
+        "hook output priority filter; policy drop", "hook output priority filter; policy accept"
+    )
+    assert "policy drop" in opened
+    assert "policy is not drop" in _builder.verify_up(opened)
+
+
+@pytest.mark.parametrize(
+    ("build", "verify"),
+    [
+        pytest.param(RulesetBuilder.build_up, RulesetBuilder.verify_up, id="up"),
+        pytest.param(RulesetBuilder.build_down, RulesetBuilder.verify_down, id="down"),
+    ],
+)
+def test_a_table_read_back_may_be_another_builders(
+    build: Callable[..., str], verify: Callable[..., list[str]]
+) -> None:
+    """A status poll knows neither the container's ports, nor its gateway, nor the release that applied it.
+
+    So those differences pass a read-back, and only there: a table this
+    builder applied has to be the one it generated.
+    """
+    theirs = _as_listed(build(_slirp4netns_builder()))
+    for net in PRIVATE_RANGES_ADDED:
+        theirs = _drop(theirs, f"daddr {net} ")
+    for rule in _FOREIGN_DNS_RULES:
+        theirs = _drop(theirs, rule)
+    assert verify(_builder, theirs, exact=False) == []
+    assert verify(_builder, theirs, exact=True)
+
+
+def test_a_read_back_port_opens_ahead_of_every_reject_only() -> None:
+    """The control-plane exception ends where the policy starts: below a deny tier it is a hole."""
+    port = f"tcp dport {LOCALHOST_GRANT_PORT} ip daddr {LAN_HOST} accept"
+    ruleset = _builder.build_up()
+    ahead = ruleset.replace(_FIRST_RULE, f"{_FIRST_RULE}\n{port}", 1)
+    below = ruleset.replace(
+        "ip daddr @t30_provider_allow_v4", f"{port}\nip daddr @t30_provider_allow_v4", 1
+    )
+    assert _builder.verify_up(ahead, exact=False) == []
+    assert _builder.verify_up(ahead)
+    assert _builder.verify_up(below, exact=False)
+
+
+def test_a_read_back_port_opens_for_one_address_only() -> None:
+    """DNS to whatever a set holds is not the resolver a preamble names."""
+    ruleset = _builder.build_up().replace(
+        _FIRST_RULE, f"{_FIRST_RULE}\nudp dport 53 ip daddr @t40_project_allow_v4 accept", 1
+    )
+    assert _builder.verify_up(ruleset, exact=False)
+
+
+@pytest.mark.parametrize("name", ["input", "output"])
+def test_an_emptied_chain_is_reported(name: str) -> None:
+    """The chain is there with its policy, so only its missing rules can tell."""
+    emptied = re.sub(rf"(chain {name} {{\n[^\n]*\n)[^}}]*?(\n\s*}})", r"\1\2", _builder.build_up())
+    assert emptied != _builder.build_up()
+    assert any(f"{name} chain" in error for error in _builder.verify_up(emptied, exact=False))
+
+
+def test_a_listing_cut_short_is_not_a_posture() -> None:
+    """The rules that are missing from the end count as missing, blank lines or not."""
+    cut, _, _ = _builder.build_up().partition("ip daddr @t30_provider_allow_v4")
+    assert _builder.verify_up(f"{cut}\n\n", exact=False)
+
+
 # ── build_down() ----------------------------------------------------
 
 
@@ -938,6 +1088,28 @@ def test_plain_down_keeps_the_up_tier_order_above_its_catch_all() -> None:
         rs.index("ct state new log"),
     ]
     assert order == sorted(order)
+
+
+def test_plain_down_refuses_dns_that_no_tier_allows() -> None:
+    """The DNS ports get UP's verdict: the forwarder and the allow tiers pass, any other server is blocked."""
+    lines = [line.strip() for line in RulesetBuilder(dns=LINK_LOCAL_DNS).build_down().splitlines()]
+    catch_all = next(i for i, line in enumerate(lines) if line.startswith("ct state new log"))
+    first = catch_all - len(_FOREIGN_DNS_RULES)
+    for rule, match in zip(lines[first:catch_all], _FOREIGN_DNS_RULES, strict=True):
+        assert rule.startswith(match)
+        assert BLOCKED_LOG_PREFIX in rule and " reject " in rule
+    assert "@t40_project_allow_v6" in lines[first - 1]
+
+
+@pytest.mark.parametrize("exact", [True, False], ids=["exact", "read-back"])
+def test_disengaged_accepts_dns_to_any_server(exact: bool) -> None:
+    """The posture that enforces nothing refuses no port, and a table that does is another posture."""
+    rs = _builder.build_down(disengaged=True)
+    assert not any(rule in rs for rule in _FOREIGN_DNS_RULES)
+    kept = rs.replace("ct state new log", "tcp dport 53 reject\n        ct state new log")
+    assert kept != rs
+    errors = _builder.verify_down(kept, disengaged=True, exact=exact)
+    assert any("DNS reject" in error for error in errors)
 
 
 def test_disengaged_references_neither_the_deny_set_nor_the_window() -> None:

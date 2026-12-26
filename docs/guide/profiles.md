@@ -58,7 +58,7 @@ reachable while the rest of the host and the internet remain blocked.
 ```
 
 !!! note "Private-range addresses and ports in profiles"
-    An entry that names a private address like `10.0.0.5/32` (RFC 1918, or a
+    An entry that names a private address like `10.0.0.5/32` (RFC 1918, RFC 6598, or a
     ULA address, RFC 4193), resolves to one, or carries a port is **pinned**.
     The shield resolves it on the host at launch. An entry with a port
     opens that port alone, TCP and UDP, on exactly the addresses it found.

@@ -16,7 +16,7 @@ own network namespace.
 │  │ nftables (applied by OCI hook)     │  │
 │  │ policy: DROP                       │  │
 │  │ allow: DNS, lo, t40 sets           │  │
-│  │ reject: RFC1918, RFC4193           │  │
+│  │ reject: RFC1918, RFC6598, RFC4193  │  │
 │  └────────────────────────────────────┘  │
 │                                          │
 │  Workload (CAP_NET_ADMIN dropped)        │
