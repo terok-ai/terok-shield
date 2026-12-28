@@ -28,6 +28,7 @@ from terok_shield.state import (
     RotationRisk,
     SecurityTier,
     SecurityTierRefusal,
+    ShieldRefusal,
     StateBundle,
     check_private_range,
     override_entry,
@@ -1119,9 +1120,11 @@ def test_security_tier_skips_an_unparsable_cached_address() -> None:
     assert SecurityTier(addresses=("garbage", TEST_IP1)).address_refusing(TEST_IP1) == TEST_IP1
 
 
-def test_security_tier_refusal_is_a_runtime_error() -> None:
-    """Callers that treat runtime failures alike (both CLIs) report it without special-casing."""
-    assert isinstance(SecurityTierRefusal(VAULT_HOST, entry=VAULT_HOST), RuntimeError)
+@pytest.mark.parametrize("refusal", [SecurityTierRefusal, PrivateRangeRefusal])
+def test_a_refusal_of_tier_authority_is_a_shield_refusal(refusal: type[Exception]) -> None:
+    """One class says that nothing changed.  To a caller that needs no more it is a RuntimeError."""
+    assert issubclass(refusal, ShieldRefusal)
+    assert issubclass(ShieldRefusal, RuntimeError)
 
 
 # ── the private ranges, for a live allow ──────────────────────────────────

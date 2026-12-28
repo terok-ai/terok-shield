@@ -23,12 +23,13 @@ from terok_shield import (
     Shield,
     ShieldConfig,
     ShieldReading,
+    ShieldRefusal,
     ShieldState,
     state,
 )
 from terok_shield.dns import dnsmasq
 from terok_shield.hooks.mode import HookMode
-from terok_shield.nft.constants import PASTA_DNS
+from terok_shield.nft.constants import NFT_TABLE, PASTA_DNS
 from terok_shield.run import ShieldNeedsSetup
 
 from ..testfs import AUDIT_FILENAME, NFT_BINARY
@@ -290,73 +291,129 @@ def test_reload_that_fails_is_audited_with_its_error_and_raises_it_again(
     assert "reload" not in [call.args[1] for call in harness.audit.log_event.call_args_list]
 
 
-@pytest.mark.parametrize(
-    ("method", "target", "resolver_method", "backend_method", "expected"),
-    [
-        pytest.param("allow", TEST_IP1, None, "allow_ip", [TEST_IP1], id="allow-ip"),
-        pytest.param("deny", TEST_IP1, None, "deny_ip", [TEST_IP1], id="deny-ip"),
-        pytest.param(
-            "allow",
-            TEST_DOMAIN,
-            "resolve_domains",
-            "allow_ip",
-            [TEST_IP1, TEST_IP2],
-            id="allow-domain",
-        ),
-        pytest.param(
-            "deny",
-            TEST_DOMAIN,
-            "resolve_domains",
-            "deny_ip",
-            [TEST_IP1, TEST_IP2],
-            id="deny-domain",
-        ),
-    ],
-)
-def test_allow_and_deny_resolve_targets_and_delegate(
-    make_shield: ShieldHarnessFactory,
-    method: str,
-    target: str,
-    resolver_method: str | None,
-    backend_method: str,
-    expected: list[str],
-) -> None:
-    """allow()/deny() either use the target directly or resolve domains first."""
+def test_allow_grants_every_address_of_the_target(make_shield: ShieldHarnessFactory) -> None:
+    """An address is granted as it is, a name by all its addresses at once and then as a name."""
     harness = make_shield()
     harness.dns.resolve_domains.return_value = [TEST_IP1, TEST_IP2]
 
-    result = getattr(harness.shield, method)("test-ctr", target)
+    assert harness.shield.allow("test-ctr", TEST_IP1).ips == (TEST_IP1,)
+    harness.dns.resolve_domains.assert_not_called()
+    harness.mode.allow_domain.assert_not_called()
+    harness.mode.allow_ip.reset_mock()
+    assert harness.shield.allow("test-ctr", TEST_DOMAIN).ips == (TEST_IP1, TEST_IP2)
 
-    if resolver_method is None:
-        harness.dns.resolve_domains.assert_not_called()
-    else:
-        getattr(harness.dns, resolver_method).assert_called_once_with([target])
-    assert getattr(harness.mode, backend_method).call_args_list == [
-        mock.call("test-ctr", ip) for ip in expected
-    ]
-    granted = result.ips if method == "allow" else result
-    assert list(granted) == expected
-    assert harness.audit.log_event.call_count == len(expected)
+    harness.dns.resolve_domains.assert_called_once_with([TEST_DOMAIN])
+    harness.mode.allow_ip.assert_called_once_with("test-ctr", TEST_IP1, TEST_IP2)
+    harness.mode.allow_domain.assert_called_once_with("test-ctr", TEST_DOMAIN)
+    assert harness.audit.log_event.call_count == 3
+
+
+def test_deny_hands_over_a_name_with_its_addresses(make_shield: ShieldHarnessFactory) -> None:
+    """One deny is one change.  A name without an address is no deny at all."""
+    harness = make_shield()
+    harness.dns.resolve_domains.side_effect = [[TEST_IP1, TEST_IP2], []]
+
+    assert harness.shield.deny("test-ctr", TEST_IP1) == [TEST_IP1]
+    harness.mode.deny_ip.assert_called_once_with("test-ctr", TEST_IP1)
+    assert harness.shield.deny("test-ctr", TEST_DOMAIN) == [TEST_IP1, TEST_IP2]
+    assert harness.shield.deny("test-ctr", TEST_DOMAIN2) == []
+
+    harness.mode.deny_domain.assert_called_once_with("test-ctr", TEST_DOMAIN, [TEST_IP1, TEST_IP2])
+
+
+def test_allow_of_a_name_without_an_address_changes_nothing(
+    make_shield: ShieldHarnessFactory,
+) -> None:
+    """The running ruleset has nothing to take, so the result is empty and the name goes nowhere."""
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = []
+    harness.mode.confirmed_posture.return_value = ShieldState.UP
+
+    assert harness.shield.allow("test-ctr", TEST_DOMAIN) == AllowResult(TEST_DOMAIN, ips=())
+
+    harness.mode.allow_ip.assert_not_called()
+    harness.mode.allow_domain.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+@pytest.mark.parametrize("tier", DnsTier)
+def test_allow_of_a_name_without_an_address_on_a_stopped_container(
+    make_shield: ShieldHarnessFactory, tier: DnsTier
+) -> None:
+    """A start opens the name only where its dnsmasq learns the addresses from each answer."""
+    harness = make_shield()
+    StateBundle(harness.shield.config.state_dir).dns_tier.write_text(tier.value)
+    harness.dns.resolve_domains.return_value = []
+    harness.mode.confirmed_posture.return_value = ShieldState.OFFLINE
+
+    result = harness.shield.allow("test-ctr", TEST_DOMAIN)
+
+    assert result == AllowResult(TEST_DOMAIN, live=not tier.live)
+    recorded = [mock.call("test-ctr", "allowed", dest=TEST_DOMAIN, detail="at next start")]
+    assert harness.audit.log_event.mock_calls == recorded * tier.live
+    assert harness.mode.allow_offline.mock_calls == [mock.call(TEST_DOMAIN, [])] * tier.live
 
 
 @pytest.mark.parametrize(
-    ("method", "backend_method", "target"),
+    ("fault", "raised", "said"),
     [
-        pytest.param("allow", "allow_ip", TEST_IP1, id="allow"),
-        pytest.param("deny", "deny_ip", TEST_IP1, id="deny"),
+        pytest.param(
+            ExecError(["nft"], 1, "nft failed"),
+            ShieldRefusal,
+            f"nft could not allow {TEST_DOMAIN} on test-ctr, so nothing changed: .*nft failed",
+            id="nft-refuses",
+        ),
+        pytest.param(
+            OSError("disk full"),
+            RuntimeError,
+            f"the allow of {TEST_DOMAIN} on test-ctr is not complete, so repeat it: disk full",
+            id="the-record-fails",
+        ),
     ],
 )
-def test_allow_and_deny_swallow_backend_exceptions(
-    make_shield: ShieldHarnessFactory,
-    method: str,
-    backend_method: str,
-    target: str,
+def test_an_allow_that_fails_audits_no_address(
+    make_shield: ShieldHarnessFactory, fault: Exception, raised: type[Exception], said: str
 ) -> None:
-    """allow()/deny() are best-effort when backend IP operations fail."""
+    """The addresses of a name go in together, so none of them is audited as allowed."""
     harness = make_shield()
-    getattr(harness.mode, backend_method).side_effect = ExecError(["nft"], 1, "nft failed")
-    outcome = getattr(harness.shield, method)("test-ctr", target)
-    assert list(outcome.ips if method == "allow" else outcome) == []
+    harness.dns.resolve_domains.return_value = [TEST_IP1, TEST_IP2, TEST_IP3]
+    harness.mode.allow_ip.side_effect = fault
+
+    with pytest.raises(raised, match=said) as ctx:
+        harness.shield.allow("test-ctr", TEST_DOMAIN)
+
+    assert type(ctx.value) is raised
+    harness.mode.allow_ip.assert_called_once()
+    harness.mode.allow_domain.assert_not_called()
+    harness.audit.log_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("verb", "target", "posture", "step"),
+    [
+        pytest.param("allow", TEST_DOMAIN, ShieldState.UP, "allow_domain", id="allow-the-name"),
+        pytest.param("allow", TEST_IP1, ShieldState.OFFLINE, "allow_offline", id="stopped-allow"),
+        pytest.param("allow", LAN_HOST, ShieldState.UP, "lift_deny", id="lift"),
+        pytest.param("deny", TEST_IP1, ShieldState.UP, "deny_ip", id="deny-an-address"),
+        pytest.param("deny", TEST_DOMAIN, ShieldState.UP, "deny_domain", id="deny-a-name"),
+    ],
+)
+def test_a_verdict_that_a_file_error_stops_is_reported_as_not_complete(
+    make_shield: ShieldHarnessFactory, verb: str, target: str, posture: ShieldState, step: str
+) -> None:
+    """A part of the verdict can be in place by then, so the error is no refusal."""
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = [TEST_IP1]
+    harness.mode.confirmed_posture.return_value = posture
+    getattr(harness.mode, step).side_effect = OSError("disk full")
+
+    with pytest.raises(
+        RuntimeError,
+        match=f"^the {verb} of {target} on test-ctr is not complete, so repeat it: disk full$",
+    ) as ctx:
+        getattr(harness.shield, verb)("test-ctr", target)
+
+    assert not isinstance(ctx.value, ShieldRefusal)
 
 
 @pytest.mark.parametrize("method", ["allow", "deny"])
@@ -432,6 +489,25 @@ def test_allow_refused_by_the_security_tier_grants_nothing_and_is_audited(
     assert ctx.value is refusal
     harness.mode.allow_ip.assert_not_called()
     harness.mode.allow_offline.assert_not_called()
+    harness.audit.log_event.assert_called_once_with(
+        "test-ctr", "allow_refused", dest=TEST_IP1, detail=str(refusal)
+    )
+
+
+def test_allow_audits_a_security_address_that_a_stopped_container_resolves_anew(
+    make_shield: ShieldHarnessFactory,
+) -> None:
+    """The names of the bundle resolve again there, so the backend can find what the check missed."""
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = [TEST_IP1]
+    harness.mode.confirmed_posture.return_value = ShieldState.OFFLINE
+    refusal = SecurityTierRefusal(TEST_DOMAIN, entry=TEST_IP1, address=TEST_IP1)
+    harness.mode.allow_offline.side_effect = refusal
+
+    with pytest.raises(SecurityTierRefusal) as ctx:
+        harness.shield.allow("test-ctr", TEST_DOMAIN)
+
+    assert ctx.value is refusal
     harness.audit.log_event.assert_called_once_with(
         "test-ctr", "allow_refused", dest=TEST_IP1, detail=str(refusal)
     )
@@ -570,7 +646,7 @@ def test_allow_on_a_stopped_container_records_it_for_the_next_start(
     result = harness.shield.allow("test-ctr", TEST_DOMAIN)
 
     assert result == AllowResult(TEST_DOMAIN, live=False)
-    harness.mode.allow_offline.assert_called_once_with(TEST_DOMAIN)
+    harness.mode.allow_offline.assert_called_once_with(TEST_DOMAIN, [TEST_IP1])
     harness.mode.allow_ip.assert_not_called()
     harness.mode.allow_domain.assert_not_called()
     harness.audit.log_event.assert_called_once_with(
@@ -736,11 +812,14 @@ def test_allow_on_a_running_container_whose_ruleset_cannot_be_read_goes_live(
 
     assert result == AllowResult(TEST_DOMAIN, (TEST_IP1,))
     case.runner.podman_inspect.assert_called_once_with("test-ctr", "{{.State.Pid}}")
-    (added,) = _nft_changes(case.runner)
-    assert added[1:3] == ("add", "element")
+    changes = [c.kwargs.get("stdin") for c in case.runner.nft_via_nsenter.call_args_list]
+    assert (
+        f"add element {NFT_TABLE} t40_project_seed_v4 {{ {TEST_IP1} }}\n"
+        f"flush set {NFT_TABLE} t20_security_deny_v4\n"
+        f"flush set {NFT_TABLE} t20_security_deny_v6\n"
+    ) in changes
     reload_dnsmasq.assert_called_once()
     assert case.bundle.dnsmasq_conf.read_text() == case.dnsmasq_conf
-    assert not case.bundle.ruleset.exists()
     case.audit.log_event.assert_called_once_with(
         "test-ctr", "allowed", dest=TEST_IP1, detail=f"target={TEST_DOMAIN}"
     )

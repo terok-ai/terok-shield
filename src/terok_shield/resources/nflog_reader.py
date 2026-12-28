@@ -24,15 +24,13 @@ all; the clearance prompts still flow.
 
 Subscribes to the kernel's NFLOG group inside a single container's network
 namespace, deduplicates by destination, and publishes each unique terminal
-refusal as an event.  Events always travel as JSON; the reader itself never
-speaks D-Bus.  Two destinations are supported:
+refusal as an event.  Events always travel as JSON.  Two destinations are
+supported:
 
 * ``--emit=socket`` (default): write events to a unix socket served by the
-  ``terok-clearance`` hub.  The hub lives in the *host* user namespace, where
-  it can emit the matching ``org.terok.Shield1`` signals onto the session
-  bus.  The reader itself is stuck inside ``NS_ROOTLESS`` (that's where
-  the container netns lives) and the session ``dbus-daemon`` rejects its
-  ``SO_PEERCRED`` check — so the reader can't emit D-Bus directly.
+  ``terok-clearance`` hub.  The hub lives in the *host* user namespace, the
+  reader inside ``NS_ROOTLESS`` (that's where the container netns lives);
+  a socket file in the user's runtime dir crosses that boundary.
 
 * ``--emit=json``: write events as JSON lines on stdout.  Drives the
   ``terok-shield simple-clearance`` terminal fallback, which runs in the
@@ -66,6 +64,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 _log = logging.getLogger("terok-shield.nflog-reader")
 
@@ -544,6 +543,8 @@ class ReaderSession:
         self._last_emit: dict[str, float] = {}
         self._last_audit: dict[str, float] = {}
         self._pruned_at = float("-inf")
+        # A restarted reader must not repeat the IDs of requests the hub still holds.
+        self._request_nonce = uuid4().hex
         self._next_id = 1
         self._stop_requested = False
 
@@ -626,7 +627,7 @@ class ReaderSession:
         if audit_fresh and self._append_audit_record(event, domain, dossier):
             self._last_audit[dedup_key] = now
         if emit_fresh:
-            request_id = f"{self._container}:{self._next_id}"
+            request_id = f"{self._request_nonce}:{self._next_id}"
             self._next_id += 1
             if self._emit_connection_blocked(event, domain, request_id, dossier):
                 self._last_emit[dedup_key] = now
@@ -843,12 +844,6 @@ class EventEmitter(Protocol):
 class SocketEmitter:
     """Stream JSON events to the hub's unix-socket ingester.
 
-    The hub owns the D-Bus bus name in host userns and re-emits the signals
-    we feed it.  We only have the socket file to cross the userns boundary:
-    ``dbus-send --session`` from ``NS_ROOTLESS`` is rejected by the session
-    ``dbus-daemon``'s ``SO_PEERCRED`` check, but a plain AF_UNIX stream to
-    the same user's runtime dir still works fine.
-
     Reconnect-on-failure lazily, so a hub restart doesn't kill the reader.
     A persistent missing hub is logged once and then silently swallowed —
     the NFLOG reader stays useful (counter, audit log) even when no hub is
@@ -900,14 +895,9 @@ class SocketEmitter:
     def _send(self, payload: dict) -> bool:
         """Serialise *payload* to a JSON line and push it to the hub socket.
 
-        Returns ``True`` on successful send, ``False`` when the hub
-        swallowed neither a fresh nor a reconnected attempt.  One
-        reconnect is tried automatically: a hub restart leaves our
-        cached socket fd dangling, so the first write fails with
-        ``BrokenPipeError`` / ``ConnectionResetError``; reopening
-        against the (now fresh) socket file lets the same event land
-        on the new hub instead of being silently lost to
-        ``_maybe_emit``'s dedup window.
+        Returns ``True`` when the socket took the line; the hub does not
+        confirm it.  A hub restart leaves the cached socket dangling, so one
+        reconnect sends the same line again.
         """
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
         for attempt in (1, 2):

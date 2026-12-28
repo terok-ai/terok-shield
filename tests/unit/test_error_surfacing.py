@@ -11,20 +11,16 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 from terok_shield.audit import AuditLogger
 from terok_shield.cli.main import _load_config_file
-from terok_shield.config import DnsTier
 from terok_shield.config_file import ShieldFileConfig
 from terok_shield.dns.dnsmasq import generate_config
 from terok_shield.nft.constants import DNSMASQ_BIND_DEFAULT, PASTA_DNS
-from terok_shield.run import ExecError
-from terok_shield.state import StateBundle
 
-from ..testnet import TEST_DOMAIN, TEST_DOMAIN2, TEST_IP1
+from ..testnet import TEST_DOMAIN, TEST_DOMAIN2
 
 # ── cli._load_config_file warnings ─────────────────────
 
@@ -230,103 +226,3 @@ class TestAuditLogEventWarnings:
             audit.log_event("test-ctr", "setup", detail="test")
 
         assert len(caplog.records) == 0
-
-
-# ── mode_hook.HookMode.deny_ip logging ──────────────────
-
-
-class TestDenyIpWarnings:
-    """Verify deny_ip() suppresses expected nft errors and warns on unexpected ones."""
-
-    @pytest.fixture
-    def hook_mode(self, tmp_path: Path) -> tuple[mock.MagicMock, object]:
-        """Create a minimal HookMode with a mock runner for deny_ip tests."""
-        from terok_shield.config import ShieldConfig, ShieldMode
-        from terok_shield.hooks.mode import HookMode
-        from terok_shield.nft.rules import RulesetBuilder
-
-        StateBundle(tmp_path).ensure_dirs()
-        config = ShieldConfig(state_dir=tmp_path, mode=ShieldMode.HOOK)
-        runner = mock.MagicMock()
-        audit = mock.MagicMock()
-        dns = mock.MagicMock()
-        profiles = mock.MagicMock()
-        ruleset = RulesetBuilder(dns=PASTA_DNS)
-        mode = HookMode(
-            config=config,
-            runner=runner,
-            audit=audit,
-            dns=dns,
-            profiles=profiles,
-            ruleset=ruleset,
-        )
-        return runner, mode
-
-    def test_suppresses_not_in_set_without_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """'not in set' ExecError is silently suppressed (no warning)."""
-        runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: element is not in set")
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 0
-
-    def test_suppresses_element_does_not_exist_without_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """'element does not exist' ExecError is silently suppressed."""
-        runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: element does not exist")
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 0
-
-    def test_suppresses_no_such_file_without_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """'no such file' ExecError is silently suppressed."""
-        runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(
-            ["nft"], 1, "Error: no such file or directory"
-        )
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 0
-
-    @pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.DNSMASQ_LIVE, None])
-    def test_unexpected_exec_error_logs_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-        tmp_path: Path,
-        tier: DnsTier | None,
-    ) -> None:
-        """Report each failed deletion. Without a recorded tier, try both sets."""
-        runner, mode = hook_mode
-        if tier is not None:
-            StateBundle(tmp_path).dns_tier.write_text(tier.value)
-        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: permission denied")
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", TEST_IP1)  # type: ignore[union-attr]
-
-        assert len(caplog.records) == (1 if tier is DnsTier.LOOKUP else 2)
-        assert "t40_project_allow_v4" in caplog.text
-        if tier is not DnsTier.LOOKUP:
-            assert "t40_project_seed_v4" in caplog.text
-        for record in caplog.records:
-            assert "nft delete element failed" in record.message
-            assert TEST_IP1 in record.message

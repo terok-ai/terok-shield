@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from terok_util import ArgDef, CommandDef
 
 from ..config import OverrideRevocation, ShieldState
-from ..state import PrivateRangeRefusal, SecurityTierRefusal
+from ..state import PrivateRangeRefusal, SecurityTierRefusal, ShieldRefusal
 from ._common import (
     CONTAINER_ARG,
     CONTAINER_ID_ARG,
@@ -46,11 +46,11 @@ def _handle_allow(shield: Shield, container: str, *, target: str) -> None:
     try:
         result = shield.allow(container, target)
     except SecurityTierRefusal as refusal:
-        raise RuntimeError(
+        raise ShieldRefusal(
             f"{refusal}: use a shield.override (reason + expires) to reach it directly"
         ) from refusal
     except PrivateRangeRefusal as refusal:
-        raise RuntimeError(
+        raise ShieldRefusal(
             f"{refusal}: write it into shield.allow and reload the policy, or use a "
             "shield.override (reason + expires)"
         ) from refusal
@@ -69,7 +69,7 @@ def _handle_allow(shield: Shield, container: str, *, target: str) -> None:
     elif result.ips:
         print(f"Allowed {target} -> {', '.join(result.ips)} for {container}")
     else:
-        raise RuntimeError(f"No IPs allowed for {container}")
+        raise ShieldRefusal(f"{target} resolves to no address, so there is nothing to allow")
 
 
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -183,7 +183,7 @@ def _handle_deny(shield: Shield, container: str, *, target: str) -> None:
     if ips:
         print(f"Denied {target} ({', '.join(ips)}) for {container}")
     else:
-        raise RuntimeError(f"No IPs denied for {container}")
+        raise ShieldRefusal(f"{target} resolves to no address, so there is nothing to deny")
 
 
 def _handle_down(

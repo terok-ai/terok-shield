@@ -185,11 +185,21 @@ terok-shield allow my-container 203.0.113.10
 
 If `target` is a domain name, it is resolved to IPs automatically.
 Changes take effect immediately. The allow is persisted to the `policy/live`
-overlay (as a `+` line) and survives `down`/`up` posture cycles. If you denied
-the target earlier, the allow flips that verdict automatically. On `lookup`
-and `getent`, the next refresh resolves the allowed name again. An address
-blocked only by that name's cached deny is released. Separate denies of
-previous addresses stay in effect.
+overlay (as a `+` line) and survives `down`/`up` posture cycles and a restart.
+A running container takes all addresses of the target, or none of them: when
+nft refuses, the verb fails, nothing is allowed, and a deny you gave stays.
+
+**Exit status 3** from `allow` or [`deny`](#deny) says that the verdict was
+refused and nothing changed. After any other failure the message says what
+holds.
+
+If you denied the target earlier, the allow flips that verdict automatically.
+On `lookup` and `getent`, the next refresh resolves the allowed name again. An
+address blocked only by that name's cached deny is released. Separate denies of
+previous addresses stay in effect. An address inside a range that you denied
+stays refused, so its allow fails: allow the range to lift that deny. On a
+running container, an address that you allow while its name stays denied is open
+only until the name is resolved again: allow the name to keep it.
 
 A live `allow` opens a whole host. A target with a port (`host:22`) is refused:
 a port is enforced on a project allow only, which the launch pins — see
@@ -202,17 +212,18 @@ One thing the allow still does for such a target: it lifts your own runtime
 deny of it. A deny sits above the pinned allow, so a host that a profile lists
 stays refused while your `deny` holds it. The allow takes that deny back and
 grants nothing: the host is as reachable as it was before the deny. The verb
-says so and exits zero, and the audit log records `deny_lifted`. The lift takes
-back the deny of the target it is given: lift the deny of a name by that name,
-and the deny of a range by that range. With no such deny, the allow is refused
-as above.
+says so and exits zero, and the audit log records `deny_lifted`. When a file
+cannot be written, or nft or dnsmasq fails, the deny stays and you can repeat
+the allow. The lift takes back the deny of the target it is given: lift the
+deny of a name by that name, and the deny of a range by that range. With no
+such deny, the allow is refused as above.
 
 **The security tier is not yours to flip.** A target the t20 security tier
 denies — a vault-relayed provider host the orchestrator keeps the agent from
 reaching directly — is refused, and so is any name under one of its domains
 and anything that resolves to one of its addresses (a CDN front sharing an
-address with a vault host, say). The verb exits non-zero, nothing is granted,
-and the message names the shared address when that is the cause:
+address with a vault host, say). The verb exits with status 3, nothing is
+granted, and the message names the shared address when that is the cause:
 
 ```bash
 terok-shield allow my-container cdn.example.net
@@ -227,10 +238,10 @@ address can rotate past the cached resolution: `allow` re-resolves the
 security tier's names first, and a rotated address is refused all the same.
 
 **A stopped container** has no ruleset to change, so the target is recorded in
-its `policy/live` overlay instead — the name itself for a domain — and the
-files the OCI hook applies at the next start (`ruleset.nft`, the dnsmasq
-config) are rewritten from the bundle at once, so the verb's promise holds
-for a plain `podman start` too:
+its `policy/live` overlay instead — for a domain, the name and the addresses it
+has now. The files the OCI hook applies at the next start (`ruleset.nft`, the
+dnsmasq config) are rewritten from the bundle at once, so the verb's promise
+holds for a plain `podman start` too:
 
 ```bash
 terok-shield allow my-container example.com
@@ -243,6 +254,15 @@ the new ruleset; on `dnsmasq-live` the rewritten config learns them per query.
 A restart through terok re-derives the whole bundle anyway — the same path
 that carries any runtime allow across a restart.
 
+A name that has no address now is recorded on `dnsmasq-live` only. The other
+tiers resolve names ahead of a start, so the start would open nothing, and the
+allow is refused as on a running container.
+
+An address inside a range that you denied is refused here too. So is an address
+of a name that you denied, because the next resolution of that name denies it
+again: allow that name. When two denied names share an address, each refuses the
+allow of the other: start the container and allow both.
+
 On a `dnsmasq-*` tier the container's own dnsmasq serves a name. When a
 running container has none (its PID file is gone), an `allow` or a `deny` of a
 name that resolves records the entry and then fails: the error says that
@@ -252,7 +272,7 @@ and nothing is recorded.
 
 ## deny
 
-Remove a domain or IP from a running container's allow set.
+Refuse a domain or IP. Only an [override](#override) still opens it.
 
 ```bash
 terok-shield deny <container> <target>
@@ -268,11 +288,12 @@ terok-shield deny my-container example.com
 # Denied example.com (<resolved-ip>) for my-container
 ```
 
-Shield removes the IP from the policy and learned allow sets if present
-(best-effort, independently of each other) and adds it to the
-`t20_security_deny` set. The deny is recorded as a `-` line in the `policy/live`
-overlay, so it persists across `up`/`down` cycles and container restarts and
-flips any prior allow of the same target.
+The deny is recorded as a `-` line in the `policy/live` overlay, so it persists
+across `up`/`down` cycles and container restarts and flips any prior allow of
+the same target. The running container takes all addresses of the target into
+its `t20_security_deny` set, or none of them: then the verb fails, and the next
+`up` or `down` applies the deny. Repeating the verb repairs it too. A stopped
+container applies the deny at its next start.
 
 Every tier records the name as well as its addresses. A project allow of
 that name loses its [pins](../security.md#the-pinned-allow) immediately.
@@ -285,7 +306,7 @@ verb fails on a running container whose dnsmasq is gone. On `lookup` and
 a lowered shield can still admit a new address.
 
 A name that resolves to no address when the deny is given is not denied at
-all: the command fails with `No IPs denied`, and a pin of the name stays.
+all: the command exits with status 3, and a pin of the name stays.
 Deny the pinned address instead. That closes this address only: the name is
 pinned again at the address it has at the next launch, restart or reload. To
 keep the name closed, take its entry out of the project's allow list.

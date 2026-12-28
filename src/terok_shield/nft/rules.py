@@ -60,8 +60,8 @@ validated before interpolation into nft commands.
 import ipaddress
 import re
 import textwrap
-from collections.abc import Callable, Iterable, Mapping
-from typing import Any, NamedTuple
+from collections.abc import Iterable, Mapping
+from typing import NamedTuple
 
 from .constants import (
     ALLOWED_LOG_PREFIX,
@@ -434,7 +434,7 @@ class RulesetBuilder:
     def add_elements_dual(self, ips: list[str]) -> str:
         """Seed tier 40 from policy, never from dnsmasq's expiring answers."""
         seed, *_ = self._project_sets
-        return _emit_dual(add_elements, seed, ips)
+        return add_elements_dual(seed, ips)
 
     # ── Private helpers ────────────────────────────────
 
@@ -727,12 +727,12 @@ def project_allow_sets(*, live: bool) -> tuple[str, ...]:
 
 def add_learned_elements_dual(ips: list[str]) -> str:
     """Restore dnsmasq's answers with the default timeout of the learned sets."""
-    return _emit_dual(add_elements, TIER_PROJECT_ALLOW, ips)
+    return add_elements_dual(TIER_PROJECT_ALLOW, ips)
 
 
 def add_deny_elements_dual(ips: list[str]) -> str:
     """Add IPs to the tier-20 security-deny sets, split by address family."""
-    return _emit_dual(add_elements, TIER_SECURITY_DENY, ips)
+    return add_elements_dual(TIER_SECURITY_DENY, ips)
 
 
 def add_override_elements_dual(ips: list[str], *, timeouts: Mapping[str, int] | None = None) -> str:
@@ -743,7 +743,7 @@ def add_override_elements_dual(ips: list[str], *, timeouts: Mapping[str, int] | 
     — the way the bypass window closes.  An address absent from *timeouts*
     is added without one: an override that never expires.
     """
-    return _emit_dual(add_elements, TIER_OVERRIDE, ips, timeouts=timeouts)
+    return add_elements_dual(TIER_OVERRIDE, ips, timeouts=timeouts)
 
 
 def add_pinned_elements_dual(pins: Iterable[tuple[str, int | None]]) -> str:
@@ -766,7 +766,7 @@ def add_pinned_elements_dual(pins: Iterable[tuple[str, int | None]]) -> str:
             (_safe_address(address), _safe_port(port)) for address, port in pins if port is not None
         )
     )
-    commands = [_emit_dual(add_elements, SET_PINNED_ALLOW, whole)]
+    commands = [add_elements_dual(SET_PINNED_ALLOW, whole)]
     for fam, wanted in (("v4", True), ("v6", False)):
         elements = [f"{ip} . {port}" for ip, port in pairs if _is_v4(ip) is wanted]
         if elements:
@@ -776,14 +776,15 @@ def add_pinned_elements_dual(pins: Iterable[tuple[str, int | None]]) -> str:
     return "".join(commands)
 
 
-def flush_override_sets() -> str:
-    """Empty both tier-10 override sets — the head of a reseed that swaps the whole tier at once.
+def flush_sets(base: str) -> str:
+    """Empty both sets of *base* — the head of a reseed that swaps the whole tier at once.
 
     Sent in one transaction with the new elements, a flush never leaves the
-    tier empty in between, and a re-added address takes its new timeout even
-    on a kernel that keeps an existing element's timeout on a plain add.
+    sets empty in between: an address that stays keeps its verdict all the
+    way through.  A re-added override takes its new timeout even on a kernel
+    that keeps an existing element's timeout on a plain add.
     """
-    return f"flush set {NFT_TABLE} {TIER_OVERRIDE}_v4\nflush set {NFT_TABLE} {TIER_OVERRIDE}_v6\n"
+    return f"flush set {NFT_TABLE} {base}_v4\nflush set {NFT_TABLE} {base}_v6\n"
 
 
 def flush_pinned_sets() -> str:
@@ -798,11 +799,6 @@ def flush_pinned_sets() -> str:
         for base in (SET_PINNED_ALLOW, SET_PINNED_PORT_ALLOW)
         for fam in ("v4", "v6")
     )
-
-
-def delete_deny_elements_dual(ips: list[str]) -> str:
-    """Remove IPs from the tier-20 security-deny sets, split by address family."""
-    return _emit_dual(delete_elements, TIER_SECURITY_DENY, ips)
 
 
 def arm_bypass_window(timeout: str) -> str:
@@ -1040,6 +1036,10 @@ def add_elements(
 ) -> str:
     """Generate an nft command to add validated IPs to a set.
 
+    An address inside a range that is added too is left out: these are
+    interval sets, and nft refuses a transaction in which two elements
+    overlap.
+
     Both ``set_name`` and ``table`` are validated against injection.
     Returns empty string if no valid IPs.
 
@@ -1051,7 +1051,7 @@ def add_elements(
     """
     set_name = _safe_ident(set_name)
     table = " ".join(_safe_ident(part) for part in table.split())
-    valid = [safe_ip(ip) for ip in ips if _try_validate(ip)]
+    valid = _outermost(safe_ip(ip) for ip in ips if _try_validate(ip))
     if not valid:
         return ""
     timed = {safe_ip(ip): _safe_seconds(seconds) for ip, seconds in (timeouts or {}).items()}
@@ -1059,29 +1059,14 @@ def add_elements(
     return f"add element {table} {set_name} {{ {elements} }}\n"
 
 
-def delete_elements(set_name: str, ips: list[str], table: str = NFT_TABLE) -> str:
-    """Generate an nft command to delete validated IPs from a set.
-
-    Both ``set_name`` and ``table`` are validated against injection.
-    Returns empty string if no valid IPs.
-    """
-    set_name = _safe_ident(set_name)
-    table = " ".join(_safe_ident(part) for part in table.split())
-    valid = [safe_ip(ip) for ip in ips if _try_validate(ip)]
-    if not valid:
-        return ""
-    elements = ", ".join(valid)
-    return f"delete element {table} {set_name} {{ {elements} }}\n"
-
-
-def _emit_dual(op: Callable[..., str], base: str, ips: list[str], **kwargs: Any) -> str:
-    """Split *ips* by family and apply *op* to the ``base_v4`` / ``base_v6`` sets."""
-    parts: list[str] = []
-    for fam, group in zip(("v4", "v6"), _split_family(ips), strict=True):
-        cmd = op(f"{base}_{fam}", group, **kwargs)
-        if cmd:
-            parts.append(cmd)
-    return "".join(parts)
+def add_elements_dual(
+    base: str, ips: list[str], *, timeouts: Mapping[str, int] | None = None
+) -> str:
+    """Add *ips* to the ``base_v4`` / ``base_v6`` sets, split by address family."""
+    return "".join(
+        add_elements(f"{base}_{fam}", group, timeouts=timeouts)
+        for fam, group in zip(("v4", "v6"), _split_family(ips), strict=True)
+    )
 
 
 def _split_family(ips: list[str]) -> tuple[list[str], list[str]]:
@@ -1105,17 +1090,20 @@ def safe_ip(value: str) -> str:
 
     Prevents nft command injection by ensuring the value is a valid IP address
     or network.  Returns the canonical string form so comparisons across state
-    files are reliable regardless of input notation.
+    files are reliable regardless of input notation: a network of one address
+    reads as that address, the way nft lists it.
 
-    Raises ValueError on invalid input.
+    Raises ValueError on invalid input, and on an IPv6 zone (``%eth0``), which
+    no nft set takes.
     """
     v = value.strip()
     try:
-        if "/" in v:
-            return str(ipaddress.ip_network(v, strict=False))
-        return str(ipaddress.ip_address(v))
+        net = ipaddress.ip_network(v, strict=False)
     except ValueError as e:
         raise ValueError(f"Invalid IP/CIDR: {v!r}") from e
+    if "%" in v:
+        raise ValueError(f"Invalid IP/CIDR: {v!r}")
+    return str(net.network_address if net.num_addresses == 1 else net)
 
 
 def _safe_address(value: str) -> str:
@@ -1144,6 +1132,27 @@ def _collapsed(ips: Iterable[str]) -> list[str]:
         *ipaddress.collapse_addresses(n for n in nets if isinstance(n, ipaddress.IPv6Network)),
     ]
     return [str(net.network_address if net.num_addresses == 1 else net) for net in collapsed]
+
+
+def _outermost(ips: Iterable[str]) -> list[str]:
+    """*ips* without those that lie inside another one, in their own order.
+
+    Neighbours stay apart, where ``_collapsed`` joins them, so a running set
+    lists each address the way the policy does.  Two networks nest or do not
+    touch.  So in address order, wider ones first, a network lies inside an
+    earlier one exactly when it does not reach past them all.
+    """
+    nets = {ip: ipaddress.ip_network(ip) for ip in ips}
+    kept: set[str] = set()
+    reached = (0, 0)
+    for ip in sorted(
+        nets, key=lambda ip: (nets[ip].version, int(nets[ip].network_address), nets[ip].prefixlen)
+    ):
+        end = (nets[ip].version, int(nets[ip].broadcast_address))
+        if end > reached:
+            reached = end
+            kept.add(ip)
+    return [ip for ip in nets if ip in kept]
 
 
 def _safe_ipv4(value: str) -> str:

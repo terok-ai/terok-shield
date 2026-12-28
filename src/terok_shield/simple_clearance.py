@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Terminal-based clearance fallback for hosts without the D-Bus hub.
+"""Terminal-based clearance fallback for hosts without a clearance hub.
 
 ``simple-clearance`` is the stripped-down sibling of the full Clearance
-flow: instead of desktop notifications and a TUI sharing signals over
-``org.terok.Shield1``, it streams blocked-connection events from a
-subprocess NFLOG reader and prompts the operator on a terminal.
-Verdicts are applied by shelling out to the audited
-``terok-shield allow|deny`` CLI, so the trust boundary is identical.
+flow: instead of desktop notifications and a TUI fed by a hub, it streams
+blocked-connection events from a subprocess NFLOG reader and prompts the
+operator on a terminal.  Verdicts are applied by shelling out to the
+audited ``terok-shield allow|deny`` CLI, so the trust boundary is identical.
 
-Refuses to run when the D-Bus hub is active on the session bus —
-concurrent application from both paths would race on the same verdict,
-so only one is enabled at a time.
+A network namespace has one reader for each NFLOG group.  So the fallback
+refuses to run while a hub listens to the container's own reader, and
+stops that reader when no hub does.  A reader that this install did not
+start stays, and the fallback refuses to run beside it.
 """
 
 from __future__ import annotations
@@ -27,13 +27,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from terok_util import require_host_tool
-
+from ._hub_events import hub_listens
 from .paths import reader_script_path
+from .resources import _oci_state, reader_hook
+from .state import StateBundle
 from .subprocess_env import child_process_env
-
-_HUB_BUS_NAME = "org.terok.Shield1"
-
 
 # ── Entry point ──────────────────────────────────────────
 
@@ -41,24 +39,55 @@ _HUB_BUS_NAME = "org.terok.Shield1"
 def run_simple_clearance(state_dir: Path, container: str) -> None:
     """Run the terminal clearance fallback for *container*.
 
-    Refuses to start when ``org.terok.Shield1`` already has an owner on
-    the session bus — the D-Bus hub would race this tool on every verdict.
+    Refuses to start while a clearance hub listens for the container's
+    events: the operator answers there.  Refuses too while a reader runs that
+    this install did not start: it is not the fallback's to stop.  Otherwise
+    it stops the container's own NFLOG reader, whose events reach nobody
+    then.  That reader comes back at the container's next start.
 
     Args:
         state_dir: Per-container shield state directory.
         container: Container name.
     """
-    if _dbus_hub_active():
+    container_id = StateBundle(state_dir).read_container_id()
+    if container_id is not None and hub_listens(container_id):
         print(
-            "D-Bus hub (org.terok.Shield1) is active — use a D-Bus clearance "
-            "client (desktop notifier or TUI).  To use this terminal fallback, "
-            "stop the hub first:  systemctl --user stop terok-clearance-hub",
+            f"A clearance hub already listens for {container}: answer its blocked connections "
+            "with `terok clearance`. This terminal fallback is for a container without a hub.",
             file=sys.stderr,
         )
         raise SystemExit(1)
 
+    sd, script = state_dir.resolve(), reader_script_path()
+    if (pid := _foreign_reader(sd, script)) is not None:
+        print(
+            f"Another reader holds the NFLOG group of {container}: reader.pid names process {pid}, "
+            "which is not the reader of this install. A group has one reader, so this terminal "
+            "would see no blocked connections.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    if reader_hook._reap_reader(sd, script):
+        print(
+            f"Stopped {container}'s own NFLOG reader, which feeds a hub and the audit log: "
+            "it comes back at the container's next start.",
+            flush=True,
+        )
+
     session = ClearanceSession(state_dir=state_dir, container=container)
     session.run()
+
+
+def _foreign_reader(sd: Path, script: Path) -> int | None:
+    """The live process that ``reader.pid`` names, unless it runs *script* for the container in *sd*."""
+    try:
+        pid = int(StateBundle(sd).reader_pid.read_text())
+    except (OSError, ValueError):
+        return None
+    if not _oci_state.pid_exists(pid) or reader_hook._is_our_reader(pid, sd, script):
+        return None
+    return pid
 
 
 # ── Session ──────────────────────────────────────────────
@@ -260,32 +289,6 @@ class ClearanceSession:
     def _on_stop_signal(self, _signum: int, _frame: object) -> None:
         """Flip the stop flag — the select loop picks it up on the next tick."""
         self._stop_requested = True
-
-
-# ── Hub-liveness guard ───────────────────────────────────
-
-
-def _dbus_hub_active() -> bool:
-    """Return True when ``org.terok.Shield1`` is owned on the session bus."""
-    try:
-        result = subprocess.run(  # nosec B603, B607
-            [
-                require_host_tool("dbus-send"),
-                "--session",
-                "--print-reply",
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.NameHasOwner",
-                f"string:{_HUB_BUS_NAME}",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and "boolean true" in result.stdout
 
 
 # ── Operator-input vocabulary ────────────────────────────

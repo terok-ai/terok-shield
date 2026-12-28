@@ -3,8 +3,8 @@
 
 """Unit tests for ``reader_hook.py`` — the NFLOG reader spawn/reap OCI hook.
 
-Stage dispatch, reader spawn/reap, and the soft-fail behaviour that
-keeps container starts alive when D-Bus or the reader resource aren't
+Stage dispatch, headless reader spawn/reap, and the soft-fail behaviour
+that keeps container starts alive when the reader resource is not
 available.  The reader hook self-dispatches on ``argv[1]`` (the OCI
 stage); the legacy ``--bridge`` token from the pre-split shared
 entrypoint is gone — each role script is its own binary now.
@@ -173,8 +173,7 @@ class TestBridgeDispatch:
     def test_createruntime_persists_meta_path_before_spawn(self, tmp_path: Path) -> None:
         """The pointer file lands before the reader Popen so a spawn failure still feeds shield up/down.
 
-        Spawn is the costly step; a Popen-time crash (no D-Bus, no
-        reader script) must not deprive ``Shield.up()`` /
+        Spawn is the costly step; a Popen-time crash must not deprive ``Shield.up()`` /
         ``Shield.down()`` of the meta-path they need to resolve a
         wire dossier.
         """
@@ -228,40 +227,6 @@ class TestMainSoftFailBranches:
         assert logger.call_args.args[1] == tmp_path / "hook-error.log"
 
 
-# ── Session-bus resolution ────────────────────────────────────────────
-
-
-class TestSessionBusAddress:
-    """Resolution order: DBUS_SESSION_BUS_ADDRESS env → /run/user/$UID/bus → None."""
-
-    def test_env_var_is_preferred(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=deadbeef")
-        assert reader_hook._session_bus_address() == "unix:abstract=deadbeef"
-
-    def test_run_user_bus_fallback(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
-        fake_bus = tmp_path / "bus"
-        fake_bus.touch()
-        with (
-            mock.patch.object(_oci_state, "outer_host_uid", return_value=1000),
-            mock.patch.object(
-                _oci_state.Path,
-                "exists",
-                lambda self: str(self) == f"/run/user/1000/bus",  # noqa: F541
-            ),
-        ):
-            addr = reader_hook._session_bus_address()
-        assert addr == "unix:path=/run/user/1000/bus"
-
-    def test_returns_none_when_unreachable(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
-        with (
-            mock.patch.object(_oci_state, "outer_host_uid", return_value=1000),
-            mock.patch.object(_oci_state.Path, "exists", lambda _self: False),
-        ):
-            assert reader_hook._session_bus_address() is None
-
-
 # ── Reader spawn ──────────────────────────────────────────────────────
 
 
@@ -279,17 +244,28 @@ class TestSpawnReader:
         popen.assert_not_called()
         assert not (tmp_path / "reader.pid").exists()
 
-    def test_no_session_bus_is_soft_fail(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("session_bus", [None, "unreachable"])
+    def test_session_bus_is_not_required(self, tmp_path: Path, session_bus: str | None) -> None:
+        """Socket emission starts without a usable bus and inherits the hook environment."""
+        inherited_env = {"XDG_RUNTIME_DIR": str(tmp_path / "runtime")}
+        if session_bus is not None:
+            inherited_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={tmp_path / 'missing-bus'}"
         reader = tmp_path / "reader.py"
         reader.touch()
         with (
+            mock.patch.dict(reader_hook.os.environ, inherited_env, clear=True),
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(reader_hook, "_session_bus_address", return_value=None),
-            mock.patch.object(_oci_state.subprocess, "Popen") as popen,
+            mock.patch.object(
+                _oci_state.subprocess, "Popen", return_value=mock.MagicMock(pid=12345)
+            ) as popen,
         ):
-            reader_hook._spawn_reader(tmp_path, _SHORT_ID)
-        popen.assert_not_called()
-        assert not (tmp_path / "reader.pid").exists()
+            reader_hook._spawn_reader(tmp_path, _SHORT_ID, full_container_id=_CONTAINER_ID)
+            assert dict(reader_hook.os.environ) == inherited_env
+        popen.assert_called_once()
+        assert "--emit=socket" in popen.call_args.args[0]
+        assert f"--container-id={_CONTAINER_ID}" in popen.call_args.args[0]
+        assert popen.call_args.kwargs.get("env") is None
+        assert (tmp_path / "reader.pid").read_text().strip() == "12345"
 
     def test_happy_path_starts_reader_and_writes_pid(self, tmp_path: Path) -> None:
         reader = tmp_path / "reader.py"
@@ -297,9 +273,6 @@ class TestSpawnReader:
         fake_proc = mock.MagicMock(pid=12345)
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state.subprocess, "Popen", return_value=fake_proc) as popen,
         ):
             reader_hook._spawn_reader(tmp_path, _SHORT_ID, full_container_id=_CONTAINER_ID)
@@ -313,8 +286,6 @@ class TestSpawnReader:
         assert "--annotations={}" in cmd
         # Full UUID flows through so the reader resolves the per-container hub socket.
         assert f"--container-id={_CONTAINER_ID}" in cmd
-        env = popen.call_args[1]["env"]
-        assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
         assert popen.call_args[1]["start_new_session"] is True
 
     def test_dossier_is_forwarded_as_annotations_argv(self, tmp_path: Path) -> None:
@@ -325,9 +296,6 @@ class TestSpawnReader:
         dossier = {"task": "abc", "project": "terok", "container_name": "n1"}
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state.subprocess, "Popen", return_value=fake_proc) as popen,
         ):
             reader_hook._spawn_reader(tmp_path, _SHORT_ID, dossier)
@@ -342,9 +310,6 @@ class TestSpawnReader:
         fake_proc = mock.MagicMock(pid=12345)
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state.subprocess, "Popen", return_value=fake_proc) as popen,
         ):
             reader_hook._spawn_reader(tmp_path, _SHORT_ID, full_container_id=_CONTAINER_ID)
@@ -359,9 +324,6 @@ class TestSpawnReader:
         pid_file.write_text("99999\n")
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             # Both arms of the liveness check need to agree — the PID exists
             # AND its cmdline identifies it as our reader.  Historical tests
             # only mocked _pid_exists, which no longer suffices now that
@@ -387,9 +349,6 @@ class TestSpawnReader:
         fake_proc = mock.MagicMock(pid=4321)
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state, "pid_exists", return_value=True),
             mock.patch.object(reader_hook, "_is_our_reader", return_value=False),
             mock.patch.object(_oci_state.subprocess, "Popen", return_value=fake_proc) as popen,
@@ -403,9 +362,6 @@ class TestSpawnReader:
         reader.touch()
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state.subprocess, "Popen", side_effect=OSError("nope")),
         ):
             reader_hook._spawn_reader(tmp_path, _SHORT_ID)
@@ -539,9 +495,6 @@ class TestSpawnReaderFailureBranches:
         reader.touch()
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state.Path, "open", side_effect=OSError("EACCES")),
             mock.patch.object(_oci_state.subprocess, "Popen") as popen,
         ):
@@ -559,9 +512,6 @@ class TestSpawnReaderFailureBranches:
         original_write_text = _oci_state.Path.write_text
         with (
             mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
-            mock.patch.object(
-                reader_hook, "_session_bus_address", return_value="unix:path=/run/user/1000/bus"
-            ),
             mock.patch.object(_oci_state.subprocess, "Popen", return_value=fake_proc),
             mock.patch.object(
                 _oci_state.Path,

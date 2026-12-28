@@ -6,7 +6,11 @@
 from __future__ import annotations
 
 import json
+import signal
+import socket
 import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -14,64 +18,138 @@ from unittest import mock
 import pytest
 
 from terok_shield import simple_clearance
+from terok_shield._hub_events import _per_container_hub_socket
+from terok_shield.resources import reader_hook
+from terok_shield.state import StateBundle
 
 from ..testnet import TEST_DOMAIN, TEST_IP1, TEST_IP2
 
 _CONTAINER = "c1"
 
 
-# ── Hub-liveness guard ────────────────────────────────────────────────
+# ── Entry point ───────────────────────────────────────────────────────
 
-
-@pytest.fixture
-def _dbus_send_available(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mocked D-Bus subprocess tests do not need the host client installed."""
-    monkeypatch.setattr(simple_clearance, "require_host_tool", lambda name: name)
-
-
-@pytest.mark.usefixtures("_dbus_send_available")
-class TestDbusHubActive:
-    """The guard must reliably detect whether the hub already owns the name."""
-
-    def test_dbus_send_reports_owner_returns_true(self) -> None:
-        fake_result = SimpleNamespace(returncode=0, stdout="   boolean true\n", stderr="")
-        with mock.patch.object(
-            simple_clearance.subprocess, "run", return_value=fake_result
-        ) as m_run:
-            assert simple_clearance._dbus_hub_active() is True
-        cmd = m_run.call_args[0][0]
-        assert cmd[0] == "dbus-send"
-        assert any(arg.endswith("org.terok.Shield1") for arg in cmd)
-
-    def test_dbus_send_reports_no_owner_returns_false(self) -> None:
-        fake_result = SimpleNamespace(returncode=0, stdout="   boolean false\n", stderr="")
-        with mock.patch.object(simple_clearance.subprocess, "run", return_value=fake_result):
-            assert simple_clearance._dbus_hub_active() is False
-
-    def test_missing_dbus_send_returns_false(self) -> None:
-        with mock.patch.object(simple_clearance.subprocess, "run", side_effect=FileNotFoundError):
-            assert simple_clearance._dbus_hub_active() is False
-
-
-# ── Entry-point guard behaviour ───────────────────────────────────────
+_CONTAINER_ID = "0123456789ab"
 
 
 class TestRunSimpleClearance:
-    """``run_simple_clearance`` must refuse when the D-Bus hub is already active."""
+    """The fallback leaves a container to its hub, and else takes over from the container's reader."""
 
-    def test_refuses_when_hub_active(self, tmp_path: Path) -> None:
-        with mock.patch.object(simple_clearance, "_dbus_hub_active", return_value=True):
-            with pytest.raises(SystemExit):
+    @pytest.fixture(autouse=True)
+    def _runtime_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Look for the hub's socket below *tmp_path*."""
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+
+    @pytest.fixture
+    def session(self) -> Iterator[mock.MagicMock]:
+        """The session class, so that no test starts a reader."""
+        with mock.patch.object(simple_clearance, "ClearanceSession") as session:
+            yield session
+
+    @pytest.fixture
+    def managed_reader(self, tmp_path: Path) -> Iterator[subprocess.Popen]:
+        """A process with the command line of the reader that the OCI hook starts for *tmp_path*."""
+        script = simple_clearance.reader_script_path()
+        script.parent.mkdir(parents=True)
+        script.write_text("import time\ntime.sleep(60)\n")
+        argv = [sys.executable, "-I", script, tmp_path, _CONTAINER_ID, "--emit=socket"]
+        with subprocess.Popen(argv, start_new_session=True) as reader:
+            (tmp_path / "reader.pid").write_text(f"{reader.pid}\n")
+            yield reader
+            reader.kill()
+
+    def test_refuses_while_a_hub_listens(
+        self,
+        tmp_path: Path,
+        session: mock.MagicMock,
+        managed_reader: subprocess.Popen,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The hub gets the events of the container's own reader, so that reader stays."""
+        StateBundle(tmp_path).container_id.write_text(f"{_CONTAINER_ID}\n")
+        path = _per_container_hub_socket(_CONTAINER_ID)
+        path.parent.mkdir(parents=True)
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+            hub.bind(str(path))
+            hub.listen(1)
+            with pytest.raises(SystemExit) as stopped:
                 simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
 
-    def test_starts_session_when_hub_absent(self, tmp_path: Path) -> None:
-        with (
-            mock.patch.object(simple_clearance, "_dbus_hub_active", return_value=False),
-            mock.patch.object(simple_clearance, "ClearanceSession") as cls,
-        ):
+        assert stopped.value.code == 1
+        assert "`terok clearance`" in capsys.readouterr().err
+        assert managed_reader.poll() is None
+        session.assert_not_called()
+
+    def test_takes_over_from_the_containers_own_reader(
+        self,
+        tmp_path: Path,
+        session: mock.MagicMock,
+        managed_reader: subprocess.Popen,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """One network namespace has one NFLOG reader, so the other one is gone before the session."""
+        StateBundle(tmp_path).container_id.write_text(f"{_CONTAINER_ID}\n")
+        session.return_value.run.side_effect = lambda: managed_reader.wait(timeout=0)
+
+        with mock.patch.object(reader_hook, "_group_alive", return_value=False):
             simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
-        cls.assert_called_once_with(state_dir=tmp_path, container=_CONTAINER)
-        cls.return_value.run.assert_called_once_with()
+
+        assert managed_reader.returncode == -signal.SIGTERM
+        assert not (tmp_path / "reader.pid").exists()
+        assert "comes back at the container's next start" in capsys.readouterr().out
+        session.assert_called_once_with(state_dir=tmp_path, container=_CONTAINER)
+
+    def test_refuses_beside_the_reader_of_another_install(
+        self,
+        tmp_path: Path,
+        session: mock.MagicMock,
+        managed_reader: subprocess.Popen,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """That reader holds the NFLOG group and is not the fallback's to stop: it keeps its record."""
+        monkeypatch.setattr(
+            simple_clearance, "reader_script_path", lambda: tmp_path / "nflog_reader.py"
+        )
+
+        with pytest.raises(SystemExit) as stopped:
+            simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        assert stopped.value.code == 1
+        assert f"reader.pid names process {managed_reader.pid}" in capsys.readouterr().err
+        assert managed_reader.poll() is None
+        assert (tmp_path / "reader.pid").read_text() == f"{managed_reader.pid}\n"
+        session.assert_not_called()
+
+    def test_starts_after_a_reader_that_is_gone(
+        self, tmp_path: Path, session: mock.MagicMock, managed_reader: subprocess.Popen
+    ) -> None:
+        """No process holds the group then, so the record of the reader is all that goes."""
+        managed_reader.kill()
+        managed_reader.wait()
+
+        simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        assert not (tmp_path / "reader.pid").exists()
+        session.return_value.run.assert_called_once_with()
+
+    @pytest.mark.parametrize("recorded_id", [None, _CONTAINER_ID])
+    def test_starts_at_once_without_a_hub_and_without_a_reader(
+        self,
+        tmp_path: Path,
+        session: mock.MagicMock,
+        capsys: pytest.CaptureFixture[str],
+        recorded_id: str | None,
+    ) -> None:
+        """A container without a recorded id never ran the hook, so it has neither."""
+        if recorded_id:
+            StateBundle(tmp_path).container_id.write_text(f"{recorded_id}\n")
+
+        simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        session.return_value.run.assert_called_once_with()
+        assert capsys.readouterr().out == ""
 
 
 # ── Event handling ────────────────────────────────────────────────────

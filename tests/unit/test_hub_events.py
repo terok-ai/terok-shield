@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from terok_shield._hub_events import HubEventEmitter, _per_container_hub_socket
+from terok_shield._hub_events import HubEventEmitter, _per_container_hub_socket, hub_listens
 
 from ..testfs import EVENTS_RUNTIME_SUBPATH, INGESTER_SOCKET_FILENAME, RUN_USER_PREFIX
 
@@ -257,6 +257,24 @@ class TestHubEventEmitter:
         finally:
             rec_a.stop()
             rec_b.stop()
+
+
+def test_hub_listens_only_while_somebody_takes_connections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A socket file alone is no hub, and a hub whose queue is full is one."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+    path.parent.mkdir(parents=True)
+    assert not hub_listens(_CONTAINER_ID)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+        hub.bind(str(path))
+        hub.listen(0)
+        assert [hub_listens(_CONTAINER_ID) for _ in range(3)] == [True] * 3
+
+    assert path.exists()
+    assert not hub_listens(_CONTAINER_ID)
 
 
 def _received_one_line(recorder: _SocketRecorder) -> str:

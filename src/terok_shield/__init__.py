@@ -18,7 +18,6 @@ helpers.  Heavy imports are deferred until ``Shield`` is instantiated.
 """
 
 import importlib as _importlib
-import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -44,6 +43,7 @@ from .state import (
     PrivateRangeRefusal,
     RotationRisk,
     SecurityTierRefusal,
+    ShieldRefusal,
     StateBundle,
     check_private_range,
     recorded_container_id,
@@ -108,8 +108,6 @@ def __getattr__(name: str) -> object:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-logger = logging.getLogger(__name__)
-
 __version__: str = "0.0.0"  # placeholder; replaced at build time
 try:
     __version__ = _meta_version("terok-shield")
@@ -158,8 +156,8 @@ class AllowResult:
     Attributes:
         target: The domain or IP the caller asked to allow.
         ips: The addresses the running ruleset admits now.  Empty when the
-            grant waits for the next start — or when every live attempt
-            failed, which a caller should treat as nothing allowed.
+            grant waits for the next start — or when the target resolves to
+            no address, which a caller should treat as nothing allowed.
         live: True when the change went to the container's running ruleset;
             False when podman said no process runs for the container — it is
             stopped, or gone — so the change sits in its runtime overlay and
@@ -471,78 +469,97 @@ class Shield:
         reachable as it was before the deny.  With no such deny in the
         overlay, the refusal stands.
 
-        A running container takes the grant live, address by address — an nft
-        failure is logged and skipped — and a domain also joins its dnsmasq
-        config, so the addresses the name rotates to follow.  A stopped
-        container gets the target recorded in its runtime overlay instead, for
-        its next start to apply.  The
+        A running container takes all addresses of the target in one nft
+        transaction, or none of them.  That transaction also lifts the
+        operator's own runtime denies of them.  A domain then joins the
+        dnsmasq config, so the addresses the name rotates to follow.  A
+        stopped container gets the target and its addresses recorded in its
+        runtime overlay instead, for its next start to apply.  The
         [`AllowResult`][terok_shield.AllowResult] says which of the two happened.
+        A name without an address is allowed on neither, except on a stopped
+        container whose dnsmasq learns the addresses from each answer.
         A container counts as stopped only when podman says it has no process
         — or has no such container, which a recreate under the same name
         starts from the same bundle — never because its ruleset could not be
         read: a running one whose listing failed, or that carries no ruleset,
         takes the live path, where a failure is reported.
 
+        Another runtime deny of the operator's own can hold an address of the
+        target all the same.  A denied range around it fails the allow before
+        anything changes.  On a stopped container so does a name that stays
+        denied, because its next resolution denies the address again.  Allow
+        that range or that name to lift its deny.
+
         Raises:
             SecurityTierRefusal: When the security tier refuses the target.
             PrivateRangeRefusal: When the target is, or resolves to, an
                 address in a private range, and no runtime deny of the
                 operator's own holds it.
+            ShieldRefusal: The base class of both.  Also when another deny of
+                the operator's own holds an address, and when nft does not
+                take the transaction.  A ``dnsmasq-live`` ruleset that still
+                mixes grants and learned addresses takes none before a reload.
+                Nothing changed: every deny stays, and nothing is allowed.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
             ValueError: When the target carries a port: a live allow opens a
                 whole host, and only a project allow is held to a port.
             RuntimeError: When neither the ruleset nor podman says whether the
                 container runs — with nothing changed — or a stopped
                 container's bundle was never prepared by a launch.  A live
-                grant needs a recorded DNS tier and, on ``dnsmasq-live``, a
-                ruleset that separates grants from learned addresses.
+                grant needs a recorded DNS tier.
                 Also, on a running container with the addresses already added, when
                 its dnsmasq cannot reload to follow the name, or nft cannot
-                put back the pinned allow that a deny of the name took; and
-                with a deny already lifted from the bundle, when the running
-                ruleset or dnsmasq cannot follow.
+                put back the pinned allow that a deny of the name took.  When
+                a file, nft or dnsmasq cannot follow the lift of a deny, the
+                deny stays and the same allow can be repeated.  When any other
+                file cannot be written, the allow is not complete, and a
+                repeat completes it.
         """
+        try:
+            return self._allow(container, target)
+        except (SecurityTierRefusal, PrivateRangeRefusal) as refusal:
+            self.audit.log_event(
+                container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
+            )
+            raise
+        except OSError as exc:
+            raise RuntimeError(
+                f"the allow of {target} on {container} is not complete, so repeat it: {exc}"
+            ) from exc
+
+    def _allow(self, container: str, target: str) -> AllowResult:
+        """The steps of [`allow`][terok_shield.Shield.allow]: check, then lift, record or grant."""
         from .run import ExecError
 
         _refuse_port(target, "allow")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
+        self._mode.check_security_tier(target, ips)
         try:
-            self._mode.check_security_tier(target, ips)
             check_private_range(target, ips)
-        except SecurityTierRefusal as refusal:
-            self._audit_refusal(container, target, refusal)
-            raise
-        except PrivateRangeRefusal as refusal:
+        except PrivateRangeRefusal:
             if (posture := self._mode.lift_deny(container, target, ips)) is None:
-                self._audit_refusal(container, target, refusal)
                 raise
             return AllowResult(target=target, live=posture is not ShieldState.OFFLINE, lifted=True)
-        if self._mode.confirmed_posture(container) is ShieldState.OFFLINE:
-            self._mode.allow_offline(target)
+        stopped = self._mode.confirmed_posture(container) is ShieldState.OFFLINE
+        if not ips and not (stopped and self._pinning_tier() is None):
+            return AllowResult(target=target)
+        if stopped:
+            self._mode.allow_offline(target, ips)
             self.audit.log_event(container, "allowed", dest=target, detail="at next start")
             return AllowResult(target=target, live=False)
-        allowed: list[str] = []
+        try:
+            self._mode.allow_ip(container, *ips)
+        except ExecError as exc:
+            raise ShieldRefusal(
+                f"nft could not allow {target} on {container}, so nothing changed: {exc}"
+            ) from exc
         for ip in ips:
-            try:
-                self._mode.allow_ip(container, ip)
-            except (ExecError, OSError) as exc:
-                logger.warning("allow_ip failed for %s on %s: %s", ip, container, exc)
-                continue
-            allowed.append(ip)
             self.audit.log_event(container, "allowed", dest=ip, detail=f"target={target}")
-        if is_domain and allowed:
+        if is_domain:
             self._mode.allow_domain(container, target)
-        return AllowResult(target=target, ips=tuple(allowed))
-
-    def _audit_refusal(
-        self, container: str, target: str, refusal: SecurityTierRefusal | PrivateRangeRefusal
-    ) -> None:
-        """Record an allow that tier authority refused, with the address behind it when there is one."""
-        self.audit.log_event(
-            container, "allow_refused", dest=refusal.address or target, detail=str(refusal)
-        )
+        return AllowResult(target=target, ips=tuple(ips))
 
     def override(
         self, container: str, target: str, expires: date | str, *, reason: str
@@ -637,9 +654,10 @@ class Shield:
         return self._mode.revoke_override(container, target)
 
     def deny(self, container: str, target: str) -> list[str]:
-        """Live-deny a domain or IP for a running container.
+        """Deny a domain or IP on a container, in its running ruleset when it has one.
 
-        Every tier records the name and its resolved addresses.  A project
+        Every tier records the name and its resolved addresses, and the
+        running deny set takes all of them or none.  A project
         allow of the name loses its pins in the running ruleset and in the
         ruleset a start replays.  A refresh gives it no new addresses.
         Only the dnsmasq tiers also stop the name resolving: elsewhere a new
@@ -649,29 +667,26 @@ class Shield:
 
         Raises:
             ValueError: When the target carries a port: a deny refuses a whole host.
-            RuntimeError: With the deny on record, when dnsmasq cannot reload
-                to sinkhole the name, or nft cannot take the name's pinned
-                allow out of the running ruleset.  The message says what
-                still holds.
+            RuntimeError: With the deny on record, when nft cannot swap the
+                running deny set or the pinned sets, or dnsmasq cannot reload
+                to sinkhole the name.  The message says what still holds.
+                When a file cannot be written, the deny is not complete, and a
+                repeat completes it.
         """
-        from .run import ExecError
-
         _refuse_port(target, "deny")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
-        denied: list[str] = []
-        for ip in ips:
-            try:
-                self._mode.deny_ip(container, ip)
-            except (ExecError, OSError) as exc:
-                logger.warning("deny_ip failed for %s on %s: %s", ip, container, exc)
-                continue
-            denied.append(ip)
-            self.audit.log_event(container, "denied", dest=ip, detail=f"target={target}")
-        if is_domain and denied:
-            self._mode.deny_domain(container, target)
-        return denied
+        try:
+            if not is_domain:
+                self._mode.deny_ip(container, target)
+            elif ips:
+                self._mode.deny_domain(container, target, ips)
+        except OSError as exc:
+            raise RuntimeError(
+                f"the deny of {target} on {container} is not complete, so repeat it: {exc}"
+            ) from exc
+        return ips
 
     def _refuse_static_wildcard(self, target: str) -> None:
         """Refuse a ``*.`` target on a tier that resolves once: it names no address.
@@ -681,9 +696,13 @@ class Shield:
         """
         from .run import ShieldNeedsSetup
 
-        tier = recorded_dns_tier(self.config.state_dir)
-        if target.startswith("*.") and tier is not None and not tier.live:
+        if target.startswith("*.") and (tier := self._pinning_tier()) is not None:
             raise ShieldNeedsSetup(WILDCARDS_NEED_LIVE_TIER.format(tier=tier.value, names=target))
+
+    def _pinning_tier(self) -> DnsTier | None:
+        """The container's DNS tier if it resolves names once, ahead of a start; else ``None``."""
+        tier = recorded_dns_tier(self.config.state_dir)
+        return None if tier is None or tier.live else tier
 
     def rules(self, container: str) -> str:
         """Return current nft rules for a container."""
@@ -926,6 +945,7 @@ __all__ = [
     "ShieldConfig",
     "ShieldMode",
     "ShieldReading",
+    "ShieldRefusal",
     "ShieldRuntime",
     "ShieldState",
     "ensure_user_hooks_dir_configured",

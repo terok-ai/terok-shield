@@ -109,8 +109,8 @@ def _nft_main(oci: dict, sd: Path, stage: str, log_path: Path) -> int:
         _oci_state.log("terok-shield hook: missing pid in OCI state", log_path)
         return 1
 
-    # Persist container ID for D-Bus bridge bus-name derivation.  The
-    # OCI state includes "id" (full 64-char hex); store the short form.
+    # The clearance hub's socket and events go by the container's short ID.
+    # The OCI state has the full one (64-char hex).
     container_id = str(oci.get("id") or "")
     if container_id:
         (sd / _CONTAINER_ID_NAME).write_text(container_id[:12] + "\n")

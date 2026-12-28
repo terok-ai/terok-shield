@@ -17,6 +17,7 @@ import socket
 import struct
 from pathlib import Path
 from unittest import mock
+from uuid import UUID
 
 import pytest
 
@@ -837,6 +838,7 @@ class TestSocketEmitter:
         assert ok is True
         assert stale.close.called
         fresh.sendall.assert_called_once()
+        assert stale.sendall.call_args == fresh.sendall.call_args
 
     def test_send_returns_false_when_hub_unreachable(self, tmp_path: Path) -> None:
         """Persistent unreachability is the no-dedup signal ``_maybe_emit`` wants."""
@@ -926,6 +928,28 @@ class _RecordingEmitter:
 
 class TestReaderSession:
     """``ReaderSession`` dedupes by dest IP and wraps events with lifecycle signals."""
+
+    @pytest.mark.parametrize("container", ["c1", "c" * reader._SANITIZE_DEFAULT_MAX_LEN])
+    def test_request_ids_do_not_collide_after_reader_restart(
+        self, tmp_path: Path, container: str
+    ) -> None:
+        """A reader-local nonce survives wire sanitizing, even with a long container label."""
+        recorder = _RecordingEmitter()
+        nonces = [UUID(int=1), UUID(int=2)]
+        with mock.patch.object(reader, "uuid4", side_effect=nonces) as new_nonce:
+            for _ in nonces:
+                session = reader.ReaderSession(
+                    state_dir=tmp_path, container=container, emitter=recorder
+                )
+                for tick, dest in enumerate((TEST_IP1, TEST_IP2)):
+                    event = reader._RawPacketEvent(dest=dest, port=443, proto=socket.IPPROTO_TCP)
+                    session._maybe_emit(event, now=float(tick))
+
+        assert new_nonce.call_count == 2
+        events = [event for kind, event in recorder.calls if kind == "blocked"]
+        expected = [f"{nonce.hex}:{counter}" for nonce in nonces for counter in (1, 2)]
+        assert [event.request_id for event in events] == expected
+        assert [reader._pending_payload(event)["id"] for event in events] == expected
 
     def test_no_socket_means_no_events(self, tmp_path: Path) -> None:
         recorder = _RecordingEmitter()

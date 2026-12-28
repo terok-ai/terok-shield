@@ -149,6 +149,11 @@ def _canonical_ip(value: str) -> str | None:
         return None
 
 
+def _canonical_ips(values: Iterable[str]) -> set[str]:
+    """The canonical texts of the IPs and CIDRs among *values*."""
+    return set(filter(None, map(_canonical_ip, values)))
+
+
 def _same_target(recorded: str, wanted: str) -> bool:
     """Whether the policy target *recorded* is *wanted*: the same network, or the same name.
 
@@ -913,10 +918,20 @@ class RotationRisk:
         )
 
 
+# ── Refusals ────────────────────────────────────────────
+
+
+class ShieldRefusal(RuntimeError):
+    """A verdict the shield turned down: it changed nothing, and the message says why.
+
+    Any other error of an allow or a deny can leave a part of it in place.
+    """
+
+
 # ── Tier authority: the t20 security tier ───────────────
 
 
-class SecurityTierRefusal(RuntimeError):
+class SecurityTierRefusal(ShieldRefusal):
     """A grant the t20 security tier refuses: only a break-glass override reaches the target.
 
     The security tier (``policy/20-security-deny``) holds what the
@@ -1036,7 +1051,7 @@ class SecurityTier:
 # ── Tier authority: the private ranges ──────────────────
 
 
-class PrivateRangeRefusal(RuntimeError):
+class PrivateRangeRefusal(ShieldRefusal):
     """A live allow the private-range reject would void: the address would join a set below it.
 
     A live allow feeds the allow sets, and the private-range reject sits
@@ -1494,15 +1509,23 @@ class StateBundle:
         """Upsert ``{action}{target}`` into the runtime overlay (``policy/live``).
 
         The target is validated through the parser (a malformed domain/IP
-        raises).  Any prior entry for *target* is dropped first, so a later
-        ``shield allow`` flips an earlier ``deny`` (and vice-versa) rather
-        than stacking.  An allow also drops the denied name's cached
-        addresses, or a start would replay the deny after the flip.
+        raises).  Any prior entry for *target*, however it is spelled, is
+        dropped first, so a later ``shield allow`` flips an earlier ``deny``
+        (and vice-versa) rather than stacking.
+
+        An allow also edits the cache of what denied names resolved to, or a
+        rebuild would bring the deny back after the flip.  An allowed name
+        leaves it with all its addresses.  An allowed address leaves the
+        answers of every denied name, but only until the name is resolved
+        again: the deny of the name then holds the address again.  To keep
+        the address, allow the name.
         """
         (entry,) = parse_policy(f"{action}{target}")
-        kept = [e for e in self.read_tier(self.policy_live) if e.target != entry.target]
+        kept = [
+            e for e in self.read_tier(self.policy_live) if not _same_target(e.target, entry.target)
+        ]
         kept.append(entry)
-        if action == "+" and not is_ip(entry.target):
+        if action == "+":
             self._forget_deny_answers({entry.target})
         _replace_text(self.policy_live, render_policy(kept))
 
@@ -1537,16 +1560,25 @@ class StateBundle:
         dropped = _denies_of(entries, (target, *addresses))
         if not dropped:
             return []
-        self._forget_deny_answers({entry.target for entry in dropped})
+        self._forget_deny_answers({entry.target for entry in dropped if not is_ip(entry.target)})
         _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
         return dropped
 
     def _forget_deny_answers(self, lifted: set[str]) -> None:
-        """Remove only the lifted names from the deny cache before publishing the overlay."""
-        cached = read_name_resolution(self.live_deny_resolved) or {}
-        still_denied = {name: ips for name, ips in cached.items() if name not in lifted}
-        if len(still_denied) < len(cached):
-            write_name_resolution(self.live_deny_resolved, still_denied)
+        """Take *lifted* out of the deny cache before the overlay is published.
+
+        A name goes with all its answers, an address goes from the answers of
+        every name.  The flat form has only addresses.
+        """
+        cached = _read_cached_ips(self.live_deny_resolved)
+        kept: list[str] = []
+        for line in cached:
+            head, *answers = line.split()
+            left = [ip for ip in answers if ip not in lifted]
+            if head.lower() not in lifted and (left or not answers):
+                kept.append(" ".join([head, *left]))
+        if kept != cached:
+            _replace_text(self.live_deny_resolved, "".join(f"{line}\n" for line in kept))
 
     def upsert_override(self, target: str, expires: str, *, reason: str) -> None:
         """Record ``+target %expires=… %reason=…`` in the t10 tier, replacing any earlier entry for *target*.
@@ -1722,7 +1754,7 @@ class StateBundle:
             self.live_deny_resolved, denied_names=set(effective.live_deny_targets())
         )
         return (
-            set(effective.deny_ips())
+            _canonical_ips(effective.deny_ips())
             | set(_read_resolved_addresses(self.deny_resolved))
             | set(answers)
         )
@@ -1738,7 +1770,7 @@ class StateBundle:
         answers = _read_resolved_addresses(
             self.live_deny_resolved, denied_names=set(domain_targets(denies))
         )
-        return set(ip_targets(denies)) | set(answers)
+        return _canonical_ips(ip_targets(denies)) | set(answers)
 
     def read_security_tier(self, extra_addresses: Iterable[str] = ()) -> SecurityTier:
         """The t20 security tier this bundle records, as a [`SecurityTier`][terok_shield.state.SecurityTier] matcher.

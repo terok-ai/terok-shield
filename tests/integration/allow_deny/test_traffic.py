@@ -18,6 +18,7 @@ from tests.testnet import (
     ALLOWED_TARGET_HTTPS_PORT,
     ALLOWED_TARGET_IPS,
     BLOCKED_TARGET_HTTP,
+    RFC1918_CIDR_10,
     RFC1918_HOST,
 )
 
@@ -258,3 +259,37 @@ class TestAllowDenyAPI:
         assert RFC1918_HOST not in _deny_set_v4(shielded_container)
         with pytest.raises(PrivateRangeRefusal):
             shield.allow(shielded_container, RFC1918_HOST)
+
+    def test_shield_deny_of_a_range_takes_in_an_address_denied_before(
+        self, shielded_container: str, shield_env: Path
+    ) -> None:
+        """nft holds no overlapping elements: the running set and a rebuild take the range alone."""
+        shield = Shield(ShieldConfig(state_dir=shield_env / "containers" / shielded_container))
+        shield.deny(shielded_container, RFC1918_HOST)
+        shield.deny(shielded_container, RFC1918_CIDR_10)
+        assert RFC1918_CIDR_10 in _deny_set_v4(shielded_container)
+
+        shield.up(shielded_container, shielded_container.id)
+        assert RFC1918_CIDR_10 in _deny_set_v4(shielded_container)
+
+        shield.allow(shielded_container, RFC1918_CIDR_10)
+        denied = _deny_set_v4(shielded_container)
+        assert RFC1918_HOST in denied
+        assert RFC1918_CIDR_10 not in denied
+
+    def test_shield_allow_of_a_range_takes_in_an_address_allowed_before(
+        self, shielded_container: str, shield_env: Path
+    ) -> None:
+        """nft takes no range over an address its set holds: the allow seeds the whole set again."""
+        shield = Shield(ShieldConfig(state_dir=shield_env / "containers" / shielded_container))
+        shield.allow(shielded_container, ALLOWED_TARGET_IPS[0])
+        shield.deny(shielded_container, ALLOWED_TARGET_IPS[0])
+
+        shield.allow(shielded_container, f"{ALLOWED_TARGET_IPS[0]}/24")
+        assert ALLOWED_TARGET_IPS[0] in _deny_set_v4(shielded_container)
+
+        shield.allow(shielded_container, ALLOWED_TARGET_IPS[0])
+        assert ALLOWED_TARGET_IPS[0] not in _deny_set_v4(shielded_container)
+        assert_connectable(
+            shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
+        )

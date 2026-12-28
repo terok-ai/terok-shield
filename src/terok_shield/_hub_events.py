@@ -69,6 +69,26 @@ def _per_container_hub_socket(container_id: str) -> Path:
     return Path(xdg) / _EVENT_SOCKET_RELATIVE_ROOT / container_id[:12] / _INGESTER_SOCKET_BASENAME
 
 
+def hub_listens(container_id: str) -> bool:
+    """Whether a clearance hub listens on the event socket of *container_id*.
+
+    A hub that is too busy to accept the connection in time listens too.
+
+    Raises:
+        ValueError: If *container_id* is not a 12-to-64-char hex string.
+    """
+    path = _per_container_hub_socket(container_id)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(_IO_TIMEOUT_S)
+        try:
+            sock.connect(str(path))
+        except (BlockingIOError, TimeoutError):
+            return True
+        except OSError:
+            return False
+    return True
+
+
 class HubEventEmitter:
     """One-shot writer of JSON-line events to the hub's unix ingester.
 

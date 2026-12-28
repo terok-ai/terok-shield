@@ -42,6 +42,7 @@ EXPECTED_ALL = [
     "ShieldConfig",
     "ShieldMode",
     "ShieldReading",
+    "ShieldRefusal",
     "ShieldRuntime",
     "ShieldState",
     "ensure_user_hooks_dir_configured",
