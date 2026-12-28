@@ -63,6 +63,7 @@ from ..testnet import (
     RFC1918_CIDR_10,
     RFC1918_CIDR_192,
     RFC1918_HOST,
+    SHARED_SPACE_HOST,
     SLIRP4NETNS_GATEWAY,
     SLIRP4NETNS_GATEWAY_V6,
     TEST_DOMAIN,
@@ -822,9 +823,10 @@ def test_pinned_names_are_the_project_tiers_own_names(tmp_path: Path) -> None:
 
 def test_a_private_address_is_pinned_whole_and_a_public_one_is_not() -> None:
     """The pinned allow is what opens a LAN host; a public literal stays with the t40 set."""
-    pins = pinned_allows(_project_entries(LAN_HOST, IPV6_ULA, TEST_IP1, IPV6_CLOUDFLARE), {})
-    assert pins == [
+    entries = _project_entries(LAN_HOST, SHARED_SPACE_HOST, IPV6_ULA, TEST_IP1, IPV6_CLOUDFLARE)
+    assert pinned_allows(entries, {}) == [
         PinnedAllow(LAN_HOST, (LAN_HOST,)),
+        PinnedAllow(SHARED_SPACE_HOST, (SHARED_SPACE_HOST,)),
         PinnedAllow(IPV6_ULA, (IPV6_ULA,)),
     ]
 

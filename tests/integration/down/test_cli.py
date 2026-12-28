@@ -8,7 +8,7 @@ import pytest
 from terok_shield import ShieldState
 from terok_shield.cli.main import main
 from terok_shield.nft.constants import DOWN_LOG_PREFIX
-from tests.testnet import BLOCKED_TARGET_DNS_PORT, BLOCKED_TARGET_HTTP, BLOCKED_TARGET_IP
+from tests.testnet import BLOCKED_TARGET_HTTP, BLOCKED_TARGET_HTTPS_PORT, BLOCKED_TARGET_IP
 
 from ..conftest import nft_missing, podman_missing
 from ..helpers import assert_blocked, assert_connectable, disposable_shield as _shield
@@ -52,7 +52,7 @@ class TestDownCLI:
         assert_blocked(shielded_container, BLOCKED_TARGET_HTTP)
 
         main(["down", shielded_container, "--container-id", shielded_container.id])
-        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
         main(["up", shielded_container, "--container-id", shielded_container.id])
         assert_blocked(shielded_container, BLOCKED_TARGET_HTTP)

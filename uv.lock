@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12, <4.0"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -1668,7 +1668,6 @@ wheels = [
 [[package]]
 name = "terok-shield"
 source = { editable = "." }
-default-groups = ["dev", "test"]
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1705,7 +1704,7 @@ test = [
 requires-dist = [
     { name = "pydantic", specifier = "~=2.13" },
     { name = "pyyaml", specifier = "~=6.0" },
-    { name = "terok-util", specifier = ">=0.5.0,<0.6.0" },
+    { name = "terok-util", url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a1/terok_util-0.5.1a1-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
@@ -1736,17 +1735,24 @@ test = [
 
 [[package]]
 name = "terok-util"
-version = "0.5.0"
-source = { registry = "https://pypi.org/simple" }
+version = "0.5.1a1"
+source = { url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a1/terok_util-0.5.1a1-py3-none-any.whl" }
 dependencies = [
     { name = "jinja2" },
     { name = "packaging" },
     { name = "platformdirs" },
     { name = "ruamel-yaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c6/14/e6cd13dc25a6294ec47581572766bcabf29c1c55ef7ea1f036f719ce6274/terok_util-0.5.0.tar.gz", hash = "sha256:ef8c5823f8ed7e57b1033ce679c08f99bf428d1e85f51f4fd9fa8c49b653aa65", size = 304903, upload-time = "2026-11-17T02:49:29.143Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a3/fd/8861bc8c62e99742e655015b232bff84c62f2fd428366ea270819e7d8a84/terok_util-0.5.0-py3-none-any.whl", hash = "sha256:8ecf4280662645a613c676850747c076a72d806b29e0b20ded2d81ab6d06a619", size = 135151, upload-time = "2026-11-17T02:49:27.939Z" },
+    { url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a1/terok_util-0.5.1a1-py3-none-any.whl", hash = "sha256:b9b3458b2b0380dabfabbe01e58546ce0680a14d71e4326ce173deaebc9a4614" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jinja2", specifier = "~=3.1" },
+    { name = "packaging", specifier = "~=26.3" },
+    { name = "platformdirs", specifier = "~=4.12" },
+    { name = "ruamel-yaml", specifier = "==0.19.1" },
 ]
 
 [[package]]

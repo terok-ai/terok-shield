@@ -51,7 +51,7 @@ TIER_OPERATOR_DENY = "t20_operator"
 TIER_SECURITY = "t20_security"
 """The security tier refuses it — by name, by a domain above it, or by address."""
 TIER_PRIVATE = "t20_private"
-"""A private range (RFC 1918, RFC 4193 ULA) refuses it."""
+"""A private range (RFC 1918, RFC 6598, RFC 4193 ULA) refuses it."""
 TIER_HARD_DENY = "t00"
 """The hard-deny floor (link-local, IMDS) refuses it — above every override."""
 

@@ -62,16 +62,23 @@ HARD_DENY_RANGES: tuple[str, ...] = (
     "fd00:ec2::254",  # AWS IMDS IPv6 endpoint  # NOSONAR
 )
 
-# PRIVATE_RANGES — RFC 1918 + RFC 4193 (ULA): the private LAN.  Denied by
-# default (anti-lateral-movement) but BELOW the override tier, so a specific
-# internal host:port can be deliberately carved out via an operator override
-# while the rest of the LAN stays blocked.
+# PRIVATE_RANGES — RFC 1918 + RFC 4193 (ULA) + RFC 6598 (shared address space,
+# which carrier NAT and overlay networks such as Tailscale number their hosts
+# from): the private LAN.  Denied by default (anti-lateral-movement) but BELOW
+# the override tier, so a specific internal host:port can be deliberately carved
+# out via an operator override while the rest of the LAN stays blocked.
 PRIVATE_RANGES: tuple[str, ...] = (
     "10.0.0.0/8",  # RFC 1918
     "172.16.0.0/12",  # RFC 1918
     "192.168.0.0/16",  # RFC 1918
+    "100.64.0.0/10",  # RFC 6598 shared address space
     "fc00::/7",  # RFC 4193 IPv6 ULA
 )
+
+# The ranges that joined PRIVATE_RANGES after a release without them.  A running
+# container keeps the table it was given, so reading one back must not take the
+# absence of these for damage; a table just applied must carry them.
+PRIVATE_RANGES_ADDED = frozenset({"100.64.0.0/10"})
 
 # ── slirp4netns defaults ──────────────────────────────
 # Gateway and DNS are deterministic offsets from the CIDR base address.

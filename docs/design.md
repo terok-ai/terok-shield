@@ -313,13 +313,13 @@ to the kernel log and delivered over netlink to userspace consumers
 - `TEROK_SHIELD_PRIVATE:` traffic rejected by a range floor: the t00 hard-deny floor
   (IPv4 link-local including IMDS, IPv6 link-local, the AWS IPv6 IMDS, and under
   slirp4netns the gateway — the host's own loopback — past the preamble's ports)
-  or the t20 private ranges (RFC 1918, RFC 4193)
+  or the t20 private ranges (RFC 1918, RFC 6598, RFC 4193)
 - `TEROK_SHIELD_BLOCKED:` traffic rejected by the terminal default-deny rule (unclassified),
   or dropped in quarantine
 - `TEROK_SHIELD_BYPASS:` traffic accepted through the timed bypass window
 - `TEROK_SHIELD_DOWN:` new connections accepted only because the shield is down (DOWN or
   DISENGAGED posture) -- the allow tiers log `ALLOWED` ahead of it, so it marks
-  exactly what UP would have refused
+  only what UP would have refused
 
 ## Public API
 
@@ -341,7 +341,7 @@ shield = Shield(ShieldConfig(state_dir=Path("/path/to/state")))
 | `override(container, target, expires, *, reason)` | Break glass on a running container: a t10 element kernel-timed to the end of *expires*, its non-empty *reason* recorded on the tier and audited when the kernel takes it; never the hard-deny floor or the host's own loopback |
 | `revoke_override(container, target)` | End an override still in force before its expiry, a live grant or an authored one: the tier entry first, then the replayed `ruleset.nft` / `override.expiry`, then one t10 swap; returns an `OverrideRevocation` (addresses closed, addresses another override keeps open, whether the container was running); raises when none is in force |
 | `deny(container, target)` | Live-deny a domain/IP (best-effort); a denied name loses its project pins on every tier and is also sinkholed on the `dnsmasq-*` tiers; raises `ValueError` for a target with a port |
-| `down(container, container_id, *, disengaged=False)` | Switch to DOWN: accept and log; keep the hard-deny floor, the security-deny set, and the private-range reject. `disengaged=True` enforces nothing |
+| `down(container, container_id, *, disengaged=False)` | Switch to DOWN: accept and log; keep the hard-deny floor, the security-deny set, the private-range reject, and the reject of DNS past the forwarder. `disengaged=True` enforces nothing |
 | `up(container, container_id)` | Restore deny-all mode |
 | `quarantine(container)` | Total network blackout (drop all, log dropped traffic) |
 | `state(container)` | Query container shield state (`QUARANTINE`, `UP`, `DOWN`, `DISENGAGED`, `OFFLINE`, `ERROR`) |

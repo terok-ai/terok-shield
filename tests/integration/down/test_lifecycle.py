@@ -19,6 +19,7 @@ from tests.testnet import (
     ALLOWED_TARGET_IPS,
     BLOCKED_TARGET_DNS_PORT,
     BLOCKED_TARGET_HTTP,
+    BLOCKED_TARGET_HTTPS_PORT,
     BLOCKED_TARGET_IP,
 )
 
@@ -58,7 +59,7 @@ class TestDownBasicLifecycle:
         # Shield down: traffic allowed
         shield.down(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.DOWN
-        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
         # Shield up: traffic blocked again
         shield.up(shielded_container, shielded_container.id)
@@ -97,7 +98,7 @@ class TestDownIdempotency:
 
         shield.down(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.DOWN
-        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
     def test_up_twice_stays_up(self, shielded_container: str) -> None:
         """Calling shield.up() on an already-UP container is safe."""
@@ -178,7 +179,7 @@ class TestDownWithAllowDeny:
         shield.up(shielded_container, shielded_container.id)
 
         # Verify the IP is still allowed
-        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
     def test_deny_while_down_blocks_traffic(self, shielded_container: str) -> None:
         """Deny is enforced even in the down posture — deny sets shadow the accept policy.
@@ -190,7 +191,7 @@ class TestDownWithAllowDeny:
         shield.down(shielded_container, shielded_container.id)
 
         shield.deny(shielded_container, BLOCKED_TARGET_IP)
-        assert_not_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        assert_not_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
 
 @pytest.mark.needs_podman
@@ -330,7 +331,7 @@ class TestDownFullE2E:
             shield.down(name, cid)
             assert shield.state(name) == ShieldState.DOWN
             assert_connectable(name, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT)
-            assert_connectable(name, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+            assert_connectable(name, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
             # Step 4: Disengage to also check RFC1918 destinations
             shield.down(name, cid, disengaged=True)
@@ -340,7 +341,7 @@ class TestDownFullE2E:
             # Step 5: Back to the protected DOWN posture
             shield.down(name, cid)
             assert shield.state(name) == ShieldState.DOWN
-            assert_connectable(name, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+            assert_connectable(name, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
 
             # Step 6: Restore the shield
             shield.up(name, cid)

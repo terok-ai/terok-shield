@@ -4,8 +4,8 @@
 """Integration tests: network behavior in the down posture.
 
 Verifies actual traffic flows correctly when the shield is down:
-all outbound traffic accepted (with logging), RFC1918 still rejected
-by default, and IPv6 private ranges still rejected.
+all outbound traffic accepted (with logging) but DNS past the resolver,
+RFC1918 still rejected by default, and IPv6 private ranges still rejected.
 
 Traffic tests are split by protocol/port so that future rule changes
 (e.g. different treatment for DNS vs HTTP) are caught individually.
@@ -20,12 +20,16 @@ from terok_shield.nft.constants import (
     PRIVATE_RANGES,
 )
 from tests.testnet import (
+    ALLOWED_TARGET_DOMAIN,
     ALLOWED_TARGET_HTTPS_PORT,
     ALLOWED_TARGET_IPS,
     BLOCKED_TARGET_DNS_PORT,
+    BLOCKED_TARGET_HTTPS_PORT,
     BLOCKED_TARGET_IP,
     CONNCHECK_HTTP,
     CONNCHECK_HTTPS,
+    GOOGLE_DNS_DOMAIN,
+    GOOGLE_DNS_IP,
 )
 
 from ..conftest import nft_missing, podman_missing
@@ -35,6 +39,7 @@ from ..helpers import (
     assert_not_connectable,
     assert_reachable,
     disposable_shield as _shield,
+    exec_in_container,
 )
 
 
@@ -45,21 +50,27 @@ from ..helpers import (
 @nft_missing
 @pytest.mark.usefixtures("nft_in_netns")
 class TestDownTrafficDNS:
-    """Verify DNS (port 53) connectivity while the shield is down."""
+    """Verify that DNS keeps to one path while the shield is down."""
 
-    def test_dns_connectable_when_down(self, shielded_container: str) -> None:
-        """DNS port (53) on a non-allowed target is connectable while down."""
+    def test_only_the_configured_resolver_answers_when_down(self, shielded_container: str) -> None:
+        """Another server is refused on its DNS port, not on others; a lookup still works."""
         _shield().down(shielded_container, shielded_container.id)
-        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
+        assert_not_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
+        # Over UDP a refusal is silent to a port probe, so only an answer counts.
+        foreign = exec_in_container(
+            shielded_container, "nslookup", ALLOWED_TARGET_DOMAIN, BLOCKED_TARGET_IP, timeout=30
+        )
+        assert not any(ip in foreign.stdout for ip in ALLOWED_TARGET_IPS), foreign.stdout
+        lookup = exec_in_container(shielded_container, "nslookup", GOOGLE_DNS_DOMAIN)
+        assert GOOGLE_DNS_IP in lookup.stdout, lookup.stderr
 
-    def test_dns_blocked_again_after_up(self, shielded_container: str) -> None:
-        """DNS connectivity is blocked again after restoring the shield."""
+    def test_an_allowed_server_answers_when_down(self, shielded_container: str) -> None:
+        """An allow opens every port of its address, DNS included, as it does in UP."""
         shield = _shield()
         shield.down(shielded_container, shielded_container.id)
+        shield.allow(shielded_container, BLOCKED_TARGET_IP)
         assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
-
-        shield.up(shielded_container, shielded_container.id)
-        assert_not_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
 
 
 @pytest.mark.needs_podman

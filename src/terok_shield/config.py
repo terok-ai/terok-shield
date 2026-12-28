@@ -146,7 +146,7 @@ class ShieldState(enum.Enum):
 
     QUARANTINE: Total network blackout — all traffic dropped, dropped traffic logged.
     UP: Normal enforcing mode (deny-all with allowlists).
-    DOWN: Accept-by-default posture, private-range protection retained (RFC 1918 + RFC 4193).
+    DOWN: Accept-by-default posture, private-range protection retained (RFC 1918 + RFC 6598 + RFC 4193).
     DISENGAGED: Accept-everything posture — no deny set, no private-range or hard-deny reject.
     OFFLINE: No ruleset found (container stopped or unshielded).
     ERROR: Ruleset present but unrecognised.
