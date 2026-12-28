@@ -24,6 +24,7 @@ from ._common import (
     format_seconds,
     format_version,
     print_env_hint,
+    print_rotation_risk,
 )
 
 if TYPE_CHECKING:
@@ -37,13 +38,14 @@ def _handle_status(shield: Shield, *, container: str | None = None) -> None:
     ``down`` — and an open timed window rides on the same line, from the
     same listing: ``up (bypass window open, 4m59s left)``.  An open window
     is a materially different UP, and the one line keeps it from being
-    mistaken for the trusted one.
+    mistaken for the trusted one.  DNS rotation warnings go to stderr.
     """
     if container:
         reading = shield.inspect(container)
         window = reading.bypass_remaining
         suffix = "" if window is None else f" (bypass window open, {format_seconds(window)} left)"
         print(f"{reading.state.value}{suffix}")
+        print_rotation_risk(shield, reading.state)
     else:
         from importlib.metadata import PackageNotFoundError, version as _meta_version
 

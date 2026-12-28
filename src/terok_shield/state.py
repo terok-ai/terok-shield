@@ -105,24 +105,26 @@ def _read_cached_ips(cache: Path) -> list[str]:
     return [line.strip() for line in cache.read_text().splitlines() if line.strip()]
 
 
-def _read_resolved_addresses(cache: Path) -> list[str]:
-    """Every address a deny cache holds, in either form it may be written in.
+def _read_resolved_addresses(cache: Path, *, denied_names: set[str] | None = None) -> list[str]:
+    """The addresses a deny cache holds for names still denied.
 
     The deny caches are name-keyed — a name, then its addresses, one line
     each ([`read_name_resolution`][terok_shield.state.read_name_resolution]) —
-    and the t20 seed wants their addresses alone.  Whatever parses as an
-    address counts and a name never does, so a cache in the flat
+    and the t20 seed wants their addresses alone.  A lookup can finish
+    after the operator lifts a runtime deny, so check the name against
+    the overlay when reading its answers.  A cache in the flat
     one-address-per-line form, as a running container may still hold, keeps
     denying until its next refresh rewrites it.
     """
     if not cache.is_file():
         return []
-    return [
-        token
-        for line in cache.read_text().splitlines()
-        for token in line.split()
-        if _canonical_ip(token) is not None
-    ]
+    addresses: list[str] = []
+    for line in cache.read_text().splitlines():
+        tokens = line.split()
+        if denied_names is not None and len(tokens) > 1 and tokens[0].lower() not in denied_names:
+            continue
+        addresses.extend(token for token in tokens if _canonical_ip(token) is not None)
+    return addresses
 
 
 def _bare_name(name: str) -> str:
@@ -834,8 +836,8 @@ class RotationRisk:
             shield is UP, an address they rotate to is refused.
         deny: Denied names (t20, runtime ``-``) on a tier that runs no dnsmasq
             (``lookup``, ``getent``), where nothing sinkholes them: the deny
-            holds their resolved addresses only, and an address a vault host
-            rotates to escapes it.  A security gap, worded louder.
+            blocks the resolved addresses only.  The name grants no pins,
+            but another grant can still admit a new address.
         override: Break-glass names (t10), resolved once on *every* tier — the
             live tier included, since dnsmasq never populates the override
             set.  An address they rotate to is not reached.
@@ -888,25 +890,25 @@ class RotationRisk:
         )
 
     def _deny_line(self, posture: ShieldState | None) -> str:
-        """The security side: a rotated vault address the deny no longer holds."""
+        """A denied name can move to an address the packet filter does not block."""
         if not self.deny:
             return ""
         noun, they, one_of = _grammar(len(self.deny), "denied name")
         if posture is ShieldState.DOWN:
-            way_out = f"the shield is down, so an address {one_of} rotates to is accepted"
+            way_out = f"the shield is down, so an address {one_of} rotates to may be accepted"
         elif posture is ShieldState.UP:
             way_out = (
-                f"an address {one_of} rotates to escapes the deny when an allowlisted name "
+                f"an address {one_of} rotates to may be accepted when an allowlisted name "
                 "shares it or a bypass window is open"
             )
         else:
             way_out = (
-                f"an address {one_of} rotates to escapes the deny whenever the shield is "
+                f"an address {one_of} rotates to may be accepted whenever the shield is "
                 "down or a bypass window is open"
             )
         return (
-            f"Security: DNS tier {self.tier.value} runs no dnsmasq, so nothing sinkholes "
-            f"{noun} — the deny holds only the addresses {they} resolved to, and {way_out}: "
+            f"Security: DNS tier {self.tier.value} cannot stop {noun} from resolving. "
+            f"The deny prevents pins but blocks only the addresses {they} resolved to; {way_out}: "
             f"{_name_list(self.deny)}"
         )
 
@@ -1465,6 +1467,10 @@ class StateBundle:
         if not path.is_file() or path.read_text() != content:
             _replace_text(path, content)
 
+    def write_ruleset(self, text: str) -> None:
+        """Publish the complete ruleset atomically for a concurrent container start."""
+        _replace_text(self.ruleset, text)
+
     def write_dnsmasq_conf(self, text: str) -> None:
         """Replace the dnsmasq config atomically.
 
@@ -1490,19 +1496,21 @@ class StateBundle:
         The target is validated through the parser (a malformed domain/IP
         raises).  Any prior entry for *target* is dropped first, so a later
         ``shield allow`` flips an earlier ``deny`` (and vice-versa) rather
-        than stacking.
+        than stacking.  An allow also drops the denied name's cached
+        addresses, or a start would replay the deny after the flip.
         """
         (entry,) = parse_policy(f"{action}{target}")
         kept = [e for e in self.read_tier(self.policy_live) if e.target != entry.target]
         kept.append(entry)
-        self.policy_live.parent.mkdir(parents=True, exist_ok=True)
-        self.policy_live.write_text(render_policy(kept))
+        if action == "+" and not is_ip(entry.target):
+            self._forget_deny_answers({entry.target})
+        _replace_text(self.policy_live, render_policy(kept))
 
     def live_denies_of(self, target: str, addresses: Iterable[str] = ()) -> list[PolicyEntry]:
         """The operator's own runtime denies of *target*: its ``-`` entries in the overlay.
 
-        A runtime deny of a name leaves two kinds of entry: ``-name`` where
-        dnsmasq sinkholes it, and one ``-address`` for each address the name
+        A runtime deny of a name leaves two kinds of entry on every DNS
+        tier: ``-name`` and one ``-address`` for each address the name
         had then.  So the entries for *target* and for each of *addresses*,
         which are what the target resolves to now, all count.  A target is
         compared the way the shield compares targets: a network by the
@@ -1529,13 +1537,16 @@ class StateBundle:
         dropped = _denies_of(entries, (target, *addresses))
         if not dropped:
             return []
-        lifted = {entry.target for entry in dropped}
+        self._forget_deny_answers({entry.target for entry in dropped})
+        _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
+        return dropped
+
+    def _forget_deny_answers(self, lifted: set[str]) -> None:
+        """Remove only the lifted names from the deny cache before publishing the overlay."""
         cached = read_name_resolution(self.live_deny_resolved) or {}
         still_denied = {name: ips for name, ips in cached.items() if name not in lifted}
         if len(still_denied) < len(cached):
             write_name_resolution(self.live_deny_resolved, still_denied)
-        _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
-        return dropped
 
     def upsert_override(self, target: str, expires: str, *, reason: str) -> None:
         """Record ``+target %expires=… %reason=…`` in the t10 tier, replacing any earlier entry for *target*.
@@ -1706,10 +1717,14 @@ class StateBundle:
         denied *domain* must keep denying by address across every rebuild, or
         the down posture would silently un-deny it.
         """
+        effective = self.read_effective()
+        answers = _read_resolved_addresses(
+            self.live_deny_resolved, denied_names=set(effective.live_deny_targets())
+        )
         return (
-            set(self.read_effective().deny_ips())
+            set(effective.deny_ips())
             | set(_read_resolved_addresses(self.deny_resolved))
-            | set(_read_resolved_addresses(self.live_deny_resolved))
+            | set(answers)
         )
 
     def read_live_denied_ips(self) -> set[str]:
@@ -1720,7 +1735,10 @@ class StateBundle:
         among them, and nothing a live allow does takes them out of the set.
         """
         denies = [e for e in self.read_tier(self.policy_live) if e.action == "-"]
-        return set(ip_targets(denies)) | set(_read_resolved_addresses(self.live_deny_resolved))
+        answers = _read_resolved_addresses(
+            self.live_deny_resolved, denied_names=set(domain_targets(denies))
+        )
+        return set(ip_targets(denies)) | set(answers)
 
     def read_security_tier(self, extra_addresses: Iterable[str] = ()) -> SecurityTier:
         """The t20 security tier this bundle records, as a [`SecurityTier`][terok_shield.state.SecurityTier] matcher.
@@ -1778,12 +1796,9 @@ class StateBundle:
     def pins_of(self, target: str) -> list[PinnedAllow]:
         """What the project tier's allows of *target* pin when no deny names it.
 
-        A deny of *target* takes no other pin out of the pinned allow, and
-        its lift puts no other one back
-        ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]).
-        So these say whether a change of that deny moves the running pinned
-        sets.  The target is compared as targets are: a name in any case, a
-        network by the network it names.
+        These are the pins a lift can restore, not a reading of the running
+        sets.  The target is compared as targets are: a name in any case,
+        a network by the network it names.
         """
         entries = [e for e in self.read_effective().project_allow if _same_target(e.target, target)]
         return pinned_allows(entries, read_name_resolution(self.project_resolved) or {})

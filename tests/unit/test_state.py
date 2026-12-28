@@ -316,6 +316,16 @@ def test_the_deny_readers_take_every_address_of_a_name_keyed_cache(tmp_path: Pat
     assert bundle.read_security_tier().addresses == (TEST_IP1, TEST_IP2, IPV6_CLOUDFLARE)
 
 
+def test_a_late_resolution_cannot_reinstate_a_lifted_runtime_deny(tmp_path: Path) -> None:
+    """The resolver may finish a lookup after the operator has reversed the deny."""
+    bundle = _overlay(tmp_path, f"-{TEST_DOMAIN}\n-{TEST_DOMAIN2}\n")
+    bundle.overlay_set("+", TEST_DOMAIN)
+    bundle.live_deny_resolved.write_text(f"{TEST_DOMAIN} {TEST_IP1}\n{TEST_DOMAIN2} {TEST_IP2}\n")
+
+    assert bundle.read_denied_ips() == {TEST_IP2}
+    assert bundle.read_live_denied_ips() == {TEST_IP2}
+
+
 def test_security_deny_targets_lists_only_the_security_tier(tmp_path: Path) -> None:
     """The security tier's domains and IPs feed its own resolver; the overlay's denies do not."""
     bundle = StateBundle(tmp_path)
@@ -919,7 +929,7 @@ def test_an_allow_that_flips_a_deny_gives_the_target_its_pin_back(tmp_path: Path
 def test_the_pins_of_a_target_are_what_its_project_allows_hold_whatever_denies_it(
     tmp_path: Path,
 ) -> None:
-    """A deny of a target moves these pins and no others, so they say when the running sets follow.
+    """A lift of a deny restores exactly the pins the current resolution grants.
 
     The deny does not empty them: they are what the entries pin once it is
     gone.  The target is compared as targets are, a name in any case and a
@@ -1975,7 +1985,7 @@ def test_rotation_lines_in_down_are_the_deny_line_alone() -> None:
     """Accept-by-default makes a pinned allow moot; the security tier is still meant to hold."""
     (line,) = _RISK.lines(ShieldState.DOWN)
     assert line.startswith("Security:")
-    assert "the shield is down, so an address it rotates to is accepted" in line
+    assert "the shield is down, so an address it rotates to may be accepted" in line
 
 
 @pytest.mark.parametrize("posture", [ShieldState.DISENGAGED, ShieldState.QUARANTINE])

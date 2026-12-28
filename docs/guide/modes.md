@@ -63,7 +63,7 @@ an address that rotates in between.
 | Wildcard entries such as `*.example.com` | yes | refused at launch | refused at launch | refused at launch |
 | Blocked-connection events carry the name | yes | yes | IP only | IP only |
 | Denied names fail fast with NXDOMAIN | yes | yes | no | no |
-| A denied name stays denied after its address rotates | yes (sinkholed by name) | yes (sinkholed by name) | no — its resolved addresses only | no — its resolved addresses only |
+| A runtime deny removes the name's project pins, even after rotation | yes | yes | yes | yes |
 | Break-glass overrides follow IP rotation | no | no | no | no |
 | `allow name` while running | addresses now, rotation later | addresses now | addresses now | addresses now |
 | Host needs | dnsmasq built with nftset support | any dnsmasq | `dig` or `drill` | glibc only |
@@ -85,11 +85,10 @@ names that affects depends on the tier:
   `dnsmasq-live`. While the shield is up, a connection to an address the
   name rotates to is refused.
 - **Denied names** (the t20 security tier, runtime `deny`) on `lookup` and
-  `getent`, where no dnsmasq sinkholes them by name. The deny holds only their
-  resolved addresses, so an address a vault host rotates to escapes it: while
-  the shield is down, or while up through an allowlisted name that shares the
-  address or an open bypass window. This one is a security gap, not a
-  convenience one.
+  `getent`, where no dnsmasq sinkholes them. A denied name grants no pins,
+  but the packet filter blocks only its resolved addresses. A new address
+  can still be reachable while the shield is down, or while up through
+  another grant or an open bypass window.
 - **Break-glass override names** (t10) on *every* tier, `dnsmasq-live`
   included: dnsmasq never populates the override set, so an override always
   reaches only the addresses its name resolved to.
@@ -103,8 +102,9 @@ Shield says which names it pins, worded for the posture:
 - at launch and at every restart that re-authors the bundle, in the log and as
   an audit `note`; `terok-shield prepare` and `run` also print it to stderr;
 - on `shield up`, every kind, and on a plain `shield down`, the denied names
-  alone — in the log, as audit `note`s, and on stderr from the CLI verbs. A
-  DISENGAGED shield enforces nothing, so it has nothing to say.
+  alone — in the log, as audit `note`s, and on stderr from the CLI verbs;
+- on `status CONTAINER`, the same warnings for the current posture, on
+  stderr only. A DISENGAGED shield enforces nothing, so it has nothing to say.
 
 The same reading is available without any of those: `recorded_rotation_risk(state_dir)`
 computes it from the bundle on demand, so an orchestrator can show it in a

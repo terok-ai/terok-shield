@@ -1889,32 +1889,24 @@ class TestDomainOperations:
         with pytest.raises(RuntimeError, match="upstream DNS not persisted"):
             harness.mode._reload_dnsmasq("test-ctr", sd)
 
-    @pytest.mark.parametrize(
-        ("method_name", "tier"),
-        [
-            pytest.param("allow_domain", DnsTier.LOOKUP, id="allow-lookup"),
-            pytest.param("allow_domain", DnsTier.GETENT, id="allow-getent"),
-            pytest.param("deny_domain", DnsTier.LOOKUP, id="deny-lookup"),
-            pytest.param("deny_domain", DnsTier.GETENT, id="deny-getent"),
-        ],
-    )
-    def test_domain_method_is_noop_for_non_dnsmasq_tier(
-        self, method_name: str, tier: DnsTier, make_hook_mode: HookModeHarnessFactory
+    @pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT])
+    def test_a_name_verdict_without_dnsmasq_still_changes_what_the_host_resolves(
+        self, tier: DnsTier, make_hook_mode: HookModeHarnessFactory
     ) -> None:
-        """allow_domain() and deny_domain() are silent no-ops on a tier without dnsmasq.
-
-        The static IP-level allow/deny already ran via allow_ip()/deny_ip(); there
-        is no dnsmasq to reload on the lookup and getent tiers.
-        """
+        """A rebuild must not seed the public address the denied name rotates to."""
         harness = make_hook_mode()
-        sd = harness.config.state_dir.resolve()
-        StateBundle(sd).ensure_dirs()
-        StateBundle(sd).dns_tier.write_text(f"{tier.value}\n")
+        bundle = _launched(harness.config.state_dir, tier)
+        bundle.write_tier("project_allow", f"+{TEST_DOMAIN}\n")
 
-        # Must not raise
-        getattr(harness.mode, method_name)("test-ctr", TEST_DOMAIN)
-        # And must not have written the runtime overlay
-        assert not StateBundle(sd).policy_live.exists()
+        with mock.patch.object(HookMode, "_reload_dnsmasq") as restart:
+            harness.mode.deny_domain("test-ctr", TEST_DOMAIN)
+            assert bundle.read_effective().allow_targets() == []
+            assert bundle.read_effective().live_deny_targets() == [TEST_DOMAIN]
+
+            harness.mode.allow_domain("test-ctr", TEST_DOMAIN)
+            assert bundle.read_effective().allow_targets() == [TEST_DOMAIN]
+            assert bundle.policy_live.read_text() == f"+{TEST_DOMAIN}\n"
+        restart.assert_not_called()
 
     def test_allow_domain_passes_when_tier_absent(
         self, make_hook_mode: HookModeHarnessFactory
@@ -5913,14 +5905,16 @@ def test_a_posture_change_publishes_the_deny_set_with_the_pins(
 
 
 def _pinning_a_name(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    tier: DnsTier = DnsTier.DNSMASQ_LIVE,
 ) -> tuple[HookModeHarness, StateBundle]:
     """A running container whose project pins a LAN name, and an address to a port."""
     config = make_config()
     harness = make_hook_mode(config=config)
     harness.runner.nft_via_nsenter.return_value = ""
     harness.runner.podman_inspect.return_value = _RUNNING_PID
-    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle = _launched(config.state_dir, tier)
     bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_IP1}:{PINNED_PORT}\n")
     bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n")
     return harness, bundle
@@ -5973,6 +5967,7 @@ def test_an_allow_that_flips_the_deny_of_a_pinned_name_puts_its_pin_back(
     assert _stdins(harness) == [flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED]
 
 
+@pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP, DnsTier.GETENT])
 @pytest.mark.parametrize(
     ("verb", "seeds"),
     [
@@ -5981,14 +5976,18 @@ def test_an_allow_that_flips_the_deny_of_a_pinned_name_puts_its_pin_back(
     ],
 )
 def test_a_repeated_name_verb_sends_again_the_swap_that_failed(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, seeds: str
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+    tier: DnsTier,
+    verb: str,
+    seeds: str,
 ) -> None:
     """The bundle holds the change from the first call and says nothing of the running sets.
 
     So the verb that is repeated cannot read from the bundle that the swap
     is still owed.  It sends the swap whenever the name has pins to move.
     """
-    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config, tier)
     if verb == "allow_domain":
         bundle.overlay_set("-", LAN_DOMAIN)
     swaps: list[str] = []
@@ -6043,28 +6042,63 @@ def test_a_name_verb_brings_the_ruleset_that_a_plain_start_replays_in_line(
     assert written == [True, True]
 
 
-@pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
-@pytest.mark.parametrize(
-    "name",
-    [
-        pytest.param(TEST_DOMAIN, id="not-in-the-project-tier"),
-        pytest.param(TEST_DOMAIN2, id="allowed-at-a-public-address"),
-    ],
-)
-def test_a_name_that_moves_no_pin_sends_nft_nothing(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str, name: str
+@pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT])
+def test_a_deny_retires_a_pin_even_after_the_name_resolves_to_a_public_address(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
 ) -> None:
-    """A name the project does not pin: the overlay and dnsmasq take the change, the ruleset none.
+    """A resolve changes the cache, not the running pins or the ruleset a start replays."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config, tier)
+    harness.mode._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
+    _host_answers(harness, bundle, {LAN_DOMAIN: TEST_IP3})
+    harness.mode.resolve(force=True)
+    assert _LAN_HOST_SEED in bundle.ruleset.read_text()
+    assert bundle.pins_of(LAN_DOMAIN) == []
 
-    A project allow without a port pins private addresses only, so one at a
-    public address has no pin to move either.
+    harness.mode.deny_domain("test-ctr", LAN_DOMAIN.upper())
+
+    assert _stdins(harness) == [flush_pinned_sets() + _PORT_SEED]
+    assert _LAN_HOST_SEED not in bundle.ruleset.read_text()
+
+
+@pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT])
+def test_allow_releases_only_addresses_held_by_the_name_alone(
+    make_hook_mode: HookModeHarnessFactory, tier: DnsTier
+) -> None:
+    """A reload denied an extra answer that today's lookup no longer returns.
+
+    Drop it from the running deny set and the ruleset a plain start replays,
+    even for a name with no project pins. Other denies keep their addresses.
     """
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, tier)
+    bundle.write_tier("security_deny", f"-{TEST_IP2}\n-{RFC1918_CIDR_192}\n")
+    bundle.overlay_set("-", TEST_DOMAIN)
+    bundle.overlay_set("-", TEST_DOMAIN2)
+    bundle.overlay_set("-", TEST_IP4)
+    bundle.live_deny_resolved.write_text(
+        f"{TEST_DOMAIN} {TEST_IP1} {TEST_IP2} {TEST_IP3} {TEST_IP4} {LAN_HOST}\n"
+        f"{TEST_DOMAIN2} {TEST_IP3}\n"
+    )
+    harness.mode._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
+    assert TEST_IP1 in bundle.ruleset.read_text()
+
+    harness.mode.allow_domain("test-ctr", TEST_DOMAIN)
+
+    (delete,) = _deny_set_deletes(harness.runner)
+    assert TEST_IP1 in delete
+    assert TEST_IP1 not in bundle.ruleset.read_text()
+    assert bundle.read_denied_ips() == {TEST_IP2, TEST_IP3, TEST_IP4, RFC1918_CIDR_192}
+
+
+@pytest.mark.parametrize("verb", ["allow_domain", "deny_domain"])
+def test_a_name_outside_the_project_tier_sends_nft_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, verb: str
+) -> None:
+    """Only project entries can have pins to move."""
     harness, bundle = _pinning_a_name(make_hook_mode, make_config)
-    bundle.write_tier("project_allow", f"+{LAN_DOMAIN}\n+{TEST_DOMAIN2}\n")
-    bundle.project_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST}\n{TEST_DOMAIN2} {TEST_IP3}\n")
 
     with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as restart:
-        getattr(harness.mode, verb)("test-ctr", name)
+        getattr(harness.mode, verb)("test-ctr", TEST_DOMAIN)
 
     harness.runner.nft_via_nsenter.assert_not_called()
     assert not bundle.ruleset.exists()
@@ -6225,11 +6259,12 @@ def test_a_deny_reports_a_failed_swap_and_a_dnsmasq_that_is_gone_together(
         harness.mode.deny_domain("test-ctr", LAN_DOMAIN)
 
 
+@pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP, DnsTier.GETENT])
 def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
 ) -> None:
     """The deny took the pin by name, so its lift returns it — once the deny set let go."""
-    harness, bundle = _pinning_a_name(make_hook_mode, make_config)
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config, tier)
     bundle.overlay_set("-", LAN_HOST)
     bundle.overlay_set("-", LAN_DOMAIN)
     assert [pin.entry for pin in bundle.read_pinned_allows()] == [f"{TEST_IP1}:{PINNED_PORT}"]
@@ -6240,6 +6275,7 @@ def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
     ):
         harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
 
+    assert bundle.policy_live.read_text() == ""
     *deletes, swap = harness.runner.nft_via_nsenter.call_args_list
     assert [call.args[1] for call in deletes] == ["delete"]
     assert swap.kwargs["stdin"] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
@@ -6465,6 +6501,39 @@ def test_reload_opens_a_lan_host_the_project_now_allows(
 
     (publication,) = [step for step in steps if "up ruleset" in step]
     assert _LAN_HOST_SEED in publication
+
+
+@pytest.mark.parametrize("tier", [DnsTier.LOOKUP, DnsTier.GETENT])
+def test_reload_keeps_a_rotated_name_unpinned_until_an_allow_flips_its_deny(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
+) -> None:
+    """The flipped name leaves the deny cache too, or a plain start would still deny it."""
+    config = make_config()
+    answers = {TEST_DOMAIN: [TEST_IP1], TEST_DOMAIN2: [TEST_IP2]}
+    harness = _ready_to_rebuild(_resolving(make_hook_mode, config, answers))
+    bundle = _launched(config.state_dir, tier)
+    entry = f"{TEST_DOMAIN}:{PINNED_PORT}"
+    bundle.write_tier("project_allow", f"+{entry}\n")
+    bundle.project_resolved.write_text(f"{TEST_DOMAIN} {TEST_IP3}\n")
+    bundle.overlay_set("-", TEST_DOMAIN2)
+    harness.mode.deny_ip("test-ctr", TEST_IP3)
+    harness.mode.deny_domain("test-ctr", TEST_DOMAIN)
+
+    _held, steps = _reload(harness, ShieldState.UP, project_allow=(entry,))
+
+    assert read_name_resolution(bundle.live_deny_resolved) == answers
+    assert _PORT_SEED not in "".join(steps)
+    assert _PORT_SEED not in bundle.ruleset.read_text()
+
+    harness.mode.allow_ip("test-ctr", TEST_IP1)
+    harness.mode.allow_domain("test-ctr", TEST_DOMAIN.upper())
+
+    assert read_name_resolution(bundle.live_deny_resolved) == {TEST_DOMAIN2: [TEST_IP2]}
+    assert _stdins(harness)[-1] == flush_pinned_sets() + _PORT_SEED
+    replay = bundle.ruleset.read_text()
+    assert _PORT_SEED in replay
+    assert TEST_IP1 not in bundle.read_denied_ips()
+    assert TEST_IP2 in bundle.read_denied_ips()
 
 
 @pytest.mark.parametrize(
