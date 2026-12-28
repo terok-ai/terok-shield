@@ -5,15 +5,16 @@
 
 The dnsmasq tier does no pre-resolution — the container's own DNS queries
 populate the allow sets, before the answer reaches the workload.  These
-tests pin the three guarantees that model rests on:
+tests pin the guarantees that model rests on:
 
 1. **Cold start works**: the first connection to an allowlisted domain
    succeeds with no ``resolved.ips`` seed at all.
 2. **State survives transitions**: a ``shield down`` / ``shield up`` round
    trip must never forget learned elements (clients cache answers and will
    not re-query on our schedule).
-3. **Forgetting is explicit**: ``shield reset`` — and only ``shield reset``
-   — returns the allow sets to their just-launched contents.
+3. **Learning never shortens a grant**: only the learned copy of an address
+   expires, even when the policy or a live allow names the same address.
+4. **Forgetting is explicit**: ``shield reset`` drops only the learned copies.
 
 Plus the DNS-plane deny: a runtime ``shield deny <domain>`` restarts dnsmasq so
 the name stops resolving (NXDOMAIN), not merely IP-filtered.  And the deny
@@ -27,7 +28,13 @@ import pytest
 from terok_util import find_host_tool
 
 from terok_shield import DnsTier, Shield, ShieldConfig
-from terok_shield.nft.constants import NFT_TABLE_NAME, SET_PINNED_PORT_ALLOW, TIER_PROJECT_ALLOW
+from terok_shield.nft.constants import (
+    NFT_SET_TIMEOUT_DNSMASQ,
+    NFT_TABLE_NAME,
+    SET_PINNED_PORT_ALLOW,
+    TIER_PROJECT_ALLOW,
+    TIER_PROJECT_SEED,
+)
 from terok_shield.state import StateBundle
 from tests.testnet import (
     ALLOWED_TARGET_DOMAIN,
@@ -75,10 +82,10 @@ def _container_pid(name: str) -> str:
     return pid
 
 
-def _allow_set_v4(pid: str) -> str:
-    """Contents of the tier-40 IPv4 allow set inside the container's netns."""
-    r = nsenter_nft(pid, "list", "set", "inet", NFT_TABLE_NAME, f"{TIER_PROJECT_ALLOW}_v4")
-    assert r.returncode == 0, f"listing the allow set failed: {r.stderr}"
+def _allow_set_v4(pid: str, base: str = TIER_PROJECT_ALLOW) -> str:
+    """The learned or seeded tier-40 IPv4 set inside the container's netns."""
+    r = nsenter_nft(pid, "list", "set", "inet", NFT_TABLE_NAME, f"{base}_v4")
+    assert r.returncode == 0, f"listing {base}_v4 failed: {r.stderr}"
     return r.stdout
 
 
@@ -172,7 +179,7 @@ class TestLearnedStateLifecycle:
         )  # raw IP — no re-query involved
 
     def test_reset_forgets_learned_state_and_relearns(self, learned_container) -> None:
-        """``shield reset`` — and only it — drops learned state, reversibly.
+        """``shield reset`` drops learned state, reversibly.
 
         After the reset the raw-IP connection is blocked again (the set is back
         to its just-launched contents); a fresh in-container resolution
@@ -194,6 +201,40 @@ class TestLearnedStateLifecycle:
 
         _learn(name, pid)  # the workload re-earns its state
         assert_connectable(name, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT)
+
+    def test_learning_a_policy_address_never_puts_the_grant_on_a_timer(
+        self, learned_container
+    ) -> None:
+        """A lookup and a reset leave the policy's own copy in place without a timeout."""
+        name, _sd, shield, _cid = learned_container
+        pid = _container_pid(name)
+        ip = ALLOWED_TARGET_IPS[0]
+        shield.reload(name, project_allow=(ALLOWED_TARGET_DOMAIN, ip))
+
+        _learn(name, pid)
+        _assert_only_the_learned_copy_expires(pid, ip)
+
+        shield.reset(name)
+        assert ip not in _allow_set_v4(pid)
+        assert ip in _allow_set_v4(pid, TIER_PROJECT_SEED)
+        assert_connectable(name, ip, port=ALLOWED_TARGET_HTTPS_PORT)
+
+    def test_allowing_a_learned_address_grants_it_until_denied(self, learned_container) -> None:
+        """A live allow outlasts the learned copy. A deny removes both and beats a new lookup."""
+        name, _sd, shield, _cid = learned_container
+        pid = _container_pid(name)
+        ip = ALLOWED_TARGET_IPS[0]
+        _learn(name, pid)
+
+        assert ip in shield.allow(name, ip).ips
+        _assert_only_the_learned_copy_expires(pid, ip)
+
+        assert shield.deny(name, ip) == [ip]
+        assert ip not in _allow_set_v4(pid)
+        assert ip not in _allow_set_v4(pid, TIER_PROJECT_SEED)
+        _learn(name, pid)
+        assert ip in _allow_set_v4(pid)
+        assert_not_connectable(name, ip, port=ALLOWED_TARGET_HTTPS_PORT)
 
     def test_runtime_denied_domain_gets_nxdomain(self, learned_container) -> None:
         """A runtime ``shield deny <domain>`` sinkholes it in the DNS plane.
@@ -235,3 +276,12 @@ class TestLearnedStateLifecycle:
         the nftset add and hand out an IP whose set element was never re-armed."""
         _name, sd, _shield, _cid = learned_container
         assert "cache-size=0" in StateBundle(sd).dnsmasq_conf.read_text()
+
+
+def _assert_only_the_learned_copy_expires(pid: str, ip: str) -> None:
+    """The kernel counts down the learned address, never the explicit grant."""
+    learned = _allow_set_v4(pid)
+    seeded = _allow_set_v4(pid, TIER_PROJECT_SEED)
+    assert ip in learned and ip in seeded
+    assert f"timeout {NFT_SET_TIMEOUT_DNSMASQ}" in learned and "expires" in learned
+    assert "timeout" not in seeded and "expires" not in seeded

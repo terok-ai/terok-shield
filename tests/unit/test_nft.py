@@ -23,7 +23,6 @@ from terok_shield.nft.constants import (
     DOWN_LOG_PREFIX,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
-    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_HOST_LOOPBACK_MAP,
     PRIVATE_RANGES,
@@ -34,7 +33,7 @@ from terok_shield.nft.rules import (
     _safe_timeout,
     add_deny_elements_dual,
     add_elements,
-    add_elements_dual,
+    add_learned_elements_dual,
     add_override_elements_dual,
     add_pinned_elements_dual,
     arm_bypass_window,
@@ -42,9 +41,8 @@ from terok_shield.nft.rules import (
     disarm_bypass_window,
     flush_override_sets,
     flush_pinned_sets,
-    parse_set_elements,
+    learned_addresses,
     parse_window_expiry,
-    restore_elements,
     safe_ip,
 )
 
@@ -368,7 +366,7 @@ def test_ruleset_builder_rejects_invalid_loopback_ports(
         RulesetBuilder(loopback_ports=ports)
 
 
-# ── add_elements() / add_elements_dual() ------------------------------
+# ── add_elements() / add_learned_elements_dual() ----------------------
 
 
 @pytest.mark.parametrize(
@@ -403,23 +401,6 @@ def test_add_elements_emits_only_valid_canonicalized_values(ips: list[str], expe
 def test_add_elements_returns_empty_when_no_ips_survive_validation(ips: list[str]) -> None:
     """add_elements() returns no command when every candidate is invalid."""
     assert add_elements("t40_project_allow_v4", ips) == ""
-
-
-def test_add_elements_gives_a_permanent_element_a_timeout_of_its_own() -> None:
-    """A permanent element never carries ``timeout 0s``: nft sends that as no timeout at all.
-
-    The kernel then gives the element the default of its set, and the
-    address would run out with those that dnsmasq learned.  So the timeout
-    is one that nft takes, with a count above zero.
-    """
-    cmd = add_elements("t40_project_allow_v4", [TEST_IP1, TEST_NET1], permanent=True)
-
-    assert cmd == (
-        f"add element {NFT_TABLE} t40_project_allow_v4 {{ "
-        f"{TEST_IP1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}, "
-        f"{TEST_NET1} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} }}\n"
-    )
-    assert int(_safe_timeout(NFT_ELEMENT_TIMEOUT_PERMANENT)[:-1]) > 0
 
 
 @pytest.mark.parametrize(
@@ -468,18 +449,18 @@ def test_add_elements_rejects_unsafe_identifiers(set_name: str, table: str) -> N
         ),
     ],
 )
-def test_add_elements_dual_classifies_by_address_family(ips: list[str], expected: str) -> None:
-    """add_elements_dual() emits IPv4 commands before IPv6 commands."""
-    assert add_elements_dual(ips) == expected
+def test_learned_elements_split_by_address_family(ips: list[str], expected: str) -> None:
+    """A restore emits IPv4 commands before IPv6 commands."""
+    assert add_learned_elements_dual(ips) == expected
 
 
 @pytest.mark.parametrize(
     "ips",
     [pytest.param([], id="empty-list"), pytest.param(["bad", "worse"], id="all-invalid")],
 )
-def test_add_elements_dual_returns_empty_when_no_valid_ips_remain(ips: list[str]) -> None:
-    """add_elements_dual() returns an empty command batch when all inputs are invalid."""
-    assert add_elements_dual(ips) == ""
+def test_no_learned_elements_when_no_valid_ips_remain(ips: list[str]) -> None:
+    """A restore emits nothing when all inputs are invalid."""
+    assert add_learned_elements_dual(ips) == ""
 
 
 # ── add_deny_elements_dual() / delete_deny_elements_dual() -----------
@@ -1595,6 +1576,7 @@ class TestSetTimeout:
         rs = RulesetBuilder().build_up()
         assert "set t40_project_allow_v4 { type ipv4_addr; flags interval; }" in rs
         assert "timeout 30m" not in rs  # no dnsmasq-tier default element timeout
+        assert "t40_project_seed" not in rs
 
     def test_hook_ruleset_with_timeout(self) -> None:
         """With set_timeout, sets get interval+timeout flags."""
@@ -1612,104 +1594,75 @@ class TestSetTimeout:
             RulesetBuilder(set_timeout="bad")
 
 
-# ── Set-element snapshot parsing / restore ──────────────
+@pytest.mark.parametrize("posture", ["up", "down", "disengaged"])
+def test_live_tier_separates_policy_seeds_from_learned_addresses(posture: str) -> None:
+    """Every posture logs both allows below the private ranges, before the catch-all."""
+    builder = RulesetBuilder(set_timeout="30m")
+    up, disengaged = posture == "up", posture == "disengaged"
+    rs = builder.build_up() if up else builder.build_down(disengaged=disengaged)
+    tail = rs.index("@bypass_window" if up else "ct state new log")
+    for fam, family in (("v4", "ipv4_addr"), ("v6", "ipv6_addr")):
+        seed, learned = f"t40_project_seed_{fam}", f"t40_project_allow_{fam}"
+        assert f"set {seed} {{ type {family}; flags interval; }}" in rs
+        assert f"set {learned} {{ type {family}; flags interval, timeout; timeout 30m; }}" in rs
+        for name in (seed, learned):
+            rule = _rule_for(rs, name)
+            assert _ALLOWED_LOG_PREFIX in rule and rule.endswith(" accept")
+            assert rs.index("@t30_provider_allow") < rs.index(rule) < tail
+            if not disengaged:
+                assert (
+                    rs.index("@t20_security_deny") < rs.index(PRIVATE_RANGES[-1]) < rs.index(rule)
+                )
 
 
-_PERMANENT_AS_LISTED = f"timeout {NFT_ELEMENT_TIMEOUT_PERMANENT} expires 3649d23h59m58s112ms"
-"""How ``nft list set`` prints the timeout of an element the shield seeded to stay."""
+@pytest.mark.parametrize("down", [False, True])
+def test_live_verification_requires_both_seed_sets_but_a_posture_read_allows_an_upgrade(
+    down: bool,
+) -> None:
+    """A running table from before the split still has a posture a reload can keep."""
+    builder = RulesetBuilder(set_timeout="30m")
+    generic = RulesetBuilder()
+    rs = builder.build_down() if down else builder.build_up()
+    verify = builder.verify_down if down else builder.verify_up
+    classify = generic.verify_down if down else generic.verify_up
+    assert verify(rs) == []
+    old = "\n".join(line for line in rs.splitlines() if "t40_project_seed" not in line)
+    assert classify(old) == []
+    assert set(verify(old)) == {f"t40_project_seed_{fam} set missing" for fam in ("v4", "v6")}
 
 
-def _list_set_output(elements: str) -> str:
-    """Wrap an elements block in realistic ``nft list set`` output."""
-    return (
+def test_quarantine_rejects_a_table_with_policy_seeds() -> None:
+    """A quarantine never carries a policy allow set."""
+    rs = RulesetBuilder.build_quarantine() + "\nset t40_project_seed_v6 { type ipv6_addr; }"
+    assert RulesetBuilder.verify_quarantine(rs) == [
+        "t40_project_seed_v6 set present in quarantine mode"
+    ]
+
+
+def test_only_learned_host_addresses_survive_a_table_rebuild() -> None:
+    """Ignore seeds, malformed atoms, subnets, wrong families and timeout tokens."""
+    listing = (
         "table inet terok_shield {\n"
-        "\tset t40_project_allow_v4 {\n"
-        "\t\ttype ipv4_addr\n"
-        "\t\tflags interval,timeout\n"
-        "\t\ttimeout 30m\n"
-        f"\t\telements = {{ {elements} }}\n"
-        "\t}\n"
+        "  set t40_project_seed_v4 {\n"
+        f"    elements = {{ {TEST_IP2} }}\n"
+        "  }\n"
+        "  set t40_project_seed_v6 {\n  }\n"
+        "  set t40_project_allow_v4 {\n"
+        f"    elements = {{ {TEST_IP1} timeout 30m expires 22m10s,\n"
+        f"        bad, {TEST_NET1}, {IPV6_CLOUDFLARE}, }}\n"
+        "  }\n"
+        "  set t40_project_allow_v6 {\n"
+        f"    elements = {{ {IPV6_VERBOSE} expires 2m, {IPV6_CLOUDFLARE}%lo }}\n"
+        "  }\n"
         "}\n"
     )
-
-
-class TestParseSetElements:
-    """parse_set_elements() — snapshotting a live allow set."""
-
-    def test_parses_timed_permanent_and_bare_elements(self) -> None:
-        """Learned (timed), seeded (permanent), and untimed elements all round out."""
-        out = _list_set_output(
-            f"{TEST_IP1} timeout 30m expires 22m10s,\n"
-            f"\t\t\t     {TEST_IP2} {_PERMANENT_AS_LISTED},\n"
-            f"\t\t\t     {TEST_NET1} }}"
-        )
-        assert parse_set_elements(out) == [
-            (TEST_IP1, "30m"),
-            (TEST_IP2, NFT_ELEMENT_TIMEOUT_PERMANENT),
-            (TEST_NET1, ""),
-        ]
-
-    def test_compound_timeout_is_preserved(self) -> None:
-        """nft prints compound durations (1h22m10s) — kept verbatim."""
-        out = _list_set_output(f"{TEST_IP1} timeout 1h22m10s expires 5s")
-        assert parse_set_elements(out) == [(TEST_IP1, "1h22m10s")]
-
-    def test_invalid_atoms_are_skipped(self) -> None:
-        """Garbage atoms never abort the snapshot (best-effort by design)."""
-        out = _list_set_output(f"not-an-ip timeout 5m, {TEST_IP1}")
-        assert parse_set_elements(out) == [(TEST_IP1, "")]
-
-    def test_no_elements_block_yields_empty(self) -> None:
-        """A set without elements (or non-set output) snapshots to nothing."""
-        assert parse_set_elements("table inet terok_shield {\n\tset x {\n\t}\n}") == []
-        assert parse_set_elements("") == []
-
-    def test_empty_atoms_are_skipped(self) -> None:
-        """A trailing comma or blank atom contributes nothing."""
-        out = _list_set_output(f"{TEST_IP1}, ")
-        assert parse_set_elements(out) == [(TEST_IP1, "")]
-
-
-class TestRestoreElements:
-    """restore_elements() — replaying a snapshot into a rebuilt table."""
-
-    def test_emits_single_grouped_add(self) -> None:
-        """All elements of one set land in one add command, timeouts intact."""
-        cmd = restore_elements(
-            "t40_project_allow_v4",
-            [(TEST_IP1, "30m"), (TEST_IP2, NFT_ELEMENT_TIMEOUT_PERMANENT), (TEST_NET1, "")],
-        )
-        assert cmd == (
-            f"add element inet terok_shield t40_project_allow_v4 {{ {TEST_IP1} timeout 30m, "
-            f"{TEST_IP2} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}, {TEST_NET1} }}\n"
-        )
-
-    def test_round_trips_a_parsed_snapshot(self) -> None:
-        """parse → restore reproduces every element with its timeout."""
-        out = _list_set_output(
-            f"{TEST_IP1} timeout 30m expires 2m, {TEST_IP2} {_PERMANENT_AS_LISTED}"
-        )
-        cmd = restore_elements("t40_project_allow_v4", parse_set_elements(out))
-        assert f"{TEST_IP1} timeout 30m" in cmd
-        assert f"{TEST_IP2} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" in cmd
-        assert "expires" not in cmd  # a restore re-grants the full timeout
-
-    def test_empty_snapshot_restores_nothing(self) -> None:
-        """No elements → no command."""
-        assert restore_elements("t40_project_allow_v4", []) == ""
-
-    @pytest.mark.parametrize("timeout", ["30m; drop", "abc", "5"])
-    def test_rejects_unsafe_timeouts(self, timeout: str) -> None:
-        """A timeout that is not a pure nft duration never reaches the shell."""
-        with pytest.raises(ValueError):
-            restore_elements("t40_project_allow_v4", [(TEST_IP1, timeout)])
-
-    def test_rejects_unsafe_identifiers_and_ips(self) -> None:
-        """Set names and IPs are validated like every other nft input."""
-        with pytest.raises(ValueError):
-            restore_elements("bad; flush ruleset", [(TEST_IP1, "")])
-        with pytest.raises(ValueError):
-            restore_elements("t40_project_allow_v4", [("not-an-ip", "")])
+    ips = learned_addresses(listing)
+    assert ips == [TEST_IP1, IPV6_VERBOSE_CANONICAL]
+    assert add_learned_elements_dual(ips) == (
+        _add_element_command("t40_project_allow_v4", TEST_IP1)
+        + _add_element_command("t40_project_allow_v6", IPV6_VERBOSE_CANONICAL)
+    )
+    assert learned_addresses(listing.replace("set t40_project_seed_v6", "set other")) == []
 
 
 def _table_listing(*, window: str = "", learned: str = "") -> str:

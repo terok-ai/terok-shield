@@ -72,7 +72,6 @@ from .constants import (
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
     NFLOG_GROUP,
-    NFT_ELEMENT_TIMEOUT_PERMANENT,
     NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
@@ -83,15 +82,13 @@ from .constants import (
     SET_PINNED_PORT_ALLOW,
     TIER_OVERRIDE,
     TIER_PROJECT_ALLOW,
+    TIER_PROJECT_SEED,
     TIER_PROVIDER_ALLOW,
     TIER_SECURITY_DENY,
 )
 
 _SAFE_TIMEOUT_RE = re.compile(r"^\d+[smhd]$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# ``nft list`` prints element timeouts as compound durations (``1h22m10s``);
-# authored timeouts stay restricted to the single-unit _SAFE_TIMEOUT_RE.
-_ELEMENT_TIMEOUT_RE = re.compile(r"^(?:\d+[dhms])+$")
 _ELEMENTS_BLOCK_RE = re.compile(r"elements = \{(.*?)\}", re.DOTALL)
 # An element's countdown as ``nft -T`` prints it, in whole seconds (``expires 299s``) —
 # the only listing the shield reads a countdown from.  A literal, then one bounded run of
@@ -102,21 +99,6 @@ _EXPIRES_RE = re.compile(r"\bexpires (\d{1,20})s\b")
 
 # Cross-family reject (auto-selects ICMP / ICMPv6 in an ``inet`` table).
 _REJECT = "reject with icmpx admin-prohibited"
-
-# The tier sets, in chain order; each is dual-stack (``_v4`` / ``_v6``).  Names
-# mirror the ``policy/<NN>-<name>`` bundle files 1:1 (``t<NN>_<name>``) so the
-# file→rule mapping is self-evident.  ``t40_project_allow`` carries the dnsmasq
-# element timeout (learned IPs); ``bypass_window`` and ``t10_override`` always
-# carry the timeout flag with no default: the window's element expires to
-# close it, and an override's to end the break-glass on its expiry date.
-# An element added without a timeout is permanent in either.
-_TIER_SETS = (
-    TIER_OVERRIDE,
-    TIER_SECURITY_DENY,
-    TIER_PROVIDER_ALLOW,
-    TIER_PROJECT_ALLOW,
-    SET_BYPASS_WINDOW,
-)
 
 # Sets whose elements carry their own kernel timeout (the ``timeout`` flag, no default).
 _TIMED_SETS = frozenset({TIER_OVERRIDE, SET_BYPASS_WINDOW})
@@ -162,7 +144,7 @@ class RulesetBuilder:
             loopback_ports: TCP ports to allow on the host-loopback map address.
             gateway_v4: IPv4 gateway address (e.g. slirp4netns ``10.0.2.2``).
             gateway_v6: IPv6 gateway address (e.g. slirp4netns ``fd00::2``).
-            set_timeout: dnsmasq-tier element timeout for the allow sets (e.g. ``30m``).
+            set_timeout: timeout for answers learned by dnsmasq (e.g. ``30m``).
         """
         dns = safe_ip(dns)
         for p in loopback_ports:
@@ -174,6 +156,19 @@ class RulesetBuilder:
         self._gateway_v4 = _safe_ipv4(gateway_v4) if gateway_v4 else ""
         self._gateway_v6 = _safe_ipv6(gateway_v6) if gateway_v6 else ""
         self._set_timeout = set_timeout
+        self._project_sets = project_allow_sets(live=self.live)
+        self._tier_sets = (
+            TIER_OVERRIDE,
+            TIER_SECURITY_DENY,
+            TIER_PROVIDER_ALLOW,
+            *self._project_sets,
+            SET_BYPASS_WINDOW,
+        )
+
+    @property
+    def live(self) -> bool:
+        """Whether dnsmasq feeds a separate timed pair of allow sets."""
+        return bool(self._set_timeout)
 
     # ── Ruleset generation ─────────────────────────────
 
@@ -194,7 +189,7 @@ class RulesetBuilder:
             self._pinned_accept(),  # the project's exact addresses, above RFC1918
             self._range_reject(PRIVATE_RANGES, PRIVATE_LOG_PREFIX),  # t20 RFC1918
             self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),  # t30 provider
-            self._match(TIER_PROJECT_ALLOW, "accept", ALLOWED_LOG_PREFIX),  # t40 project
+            self._project_accept(),  # t40 project
             self._match(SET_BYPASS_WINDOW, "accept", BYPASS_LOG_PREFIX),  # timed window
             self._terminal(),  # terminal deny
         )
@@ -255,7 +250,7 @@ class RulesetBuilder:
         sections.extend(
             (
                 self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),
-                self._match(TIER_PROJECT_ALLOW, "accept", ALLOWED_LOG_PREFIX),
+                self._project_accept(),
                 self._down_catch_all(),
             )
         )
@@ -385,7 +380,7 @@ class RulesetBuilder:
                 errors.append(f"{chain} chain missing")
         if BLOCKED_LOG_PREFIX not in nft_output:
             errors.append("blocked nflog prefix missing")
-        for base in (TIER_PROVIDER_ALLOW, TIER_PROJECT_ALLOW):
+        for base in (TIER_PROVIDER_ALLOW, TIER_PROJECT_ALLOW, TIER_PROJECT_SEED):
             for fam in ("v4", "v6"):
                 sname = f"{base}_{fam}"
                 if sname in nft_output:
@@ -395,13 +390,9 @@ class RulesetBuilder:
     # ── Set operations (instance) ──────────────────────
 
     def add_elements_dual(self, ips: list[str]) -> str:
-        """Add IPs to the tier-40 project-allow sets, honouring the dnsmasq permanent-element rule.
-
-        When a ``set_timeout`` is configured (live tier), profile/live IPs are
-        written with the permanent timeout, so they do not expire with the
-        dnsmasq-learned entries.
-        """
-        return add_elements_dual(ips, permanent=bool(self._set_timeout))
+        """Seed tier 40 from policy, never from dnsmasq's expiring answers."""
+        seed, *_ = self._project_sets
+        return _emit_dual(add_elements, seed, ips)
 
     # ── Private helpers ────────────────────────────────
 
@@ -431,7 +422,7 @@ class RulesetBuilder:
         ``interval`` flag.
         """
         lines: list[str] = []
-        for base in (*_TIER_SETS, SET_PINNED_ALLOW):
+        for base in (*self._tier_sets, SET_PINNED_ALLOW):
             timeout = self._set_timeout if base == TIER_PROJECT_ALLOW else ""
             timed = base in _TIMED_SETS
             lines.append(f"    {self._decl(f'{base}_v4', 'ipv4_addr', timeout, timed=timed)}")
@@ -520,6 +511,12 @@ class RulesetBuilder:
             )
         )
 
+    def _project_accept(self) -> str:
+        """Both kinds of project allow sit below the deny set and the private ranges."""
+        return self._join(
+            *(self._match(base, "accept", ALLOWED_LOG_PREFIX) for base in self._project_sets)
+        )
+
     def _gateways(self) -> tuple[str, ...]:
         """The slirp4netns gateway addresses this builder bakes in, validated; none under pasta."""
         return tuple(safe_ip(gw) for gw in (self._gateway_v4, self._gateway_v6) if gw)
@@ -562,8 +559,7 @@ class RulesetBuilder:
         """
         return f'        ct state new log group {NFLOG_GROUP} prefix "{DOWN_LOG_PREFIX}: " counter'
 
-    @staticmethod
-    def _verify_common(nft_output: str, *, expect_reject: bool = True) -> list[str]:
+    def _verify_common(self, nft_output: str, *, expect_reject: bool = True) -> list[str]:
         """Check the chains, every tier set, and (when *expect_reject*) the reject type."""
         errors: list[str] = []
         for chain in ("output", "input"):
@@ -571,9 +567,9 @@ class RulesetBuilder:
                 errors.append(f"{chain} chain missing")
         if expect_reject and "admin-prohibited" not in nft_output:
             errors.append("reject type missing")
-        for base in _TIER_SETS:
+        for base in self._tier_sets:
             for fam in ("v4", "v6"):
-                if f"{base}_{fam}" not in nft_output:
+                if f"set {base}_{fam} {{" not in nft_output:
                     errors.append(f"{base}_{fam} set missing")
         return errors
 
@@ -633,15 +629,20 @@ class RulesetBuilder:
 # ── Set operations ──────────────────────────────────────
 
 
-def add_elements_dual(ips: list[str], *, permanent: bool = False) -> str:
-    """Add IPs to the tier-40 project-allow sets, split by address family.
+def project_allow_sets(*, live: bool) -> tuple[str, ...]:
+    """The policy set first, then the learned set if dnsmasq feeds one.
 
-    Args:
-        permanent: give each element the permanent timeout, so profile/live
-            IPs stay in the dnsmasq-tier allow set (which carries a default
-            element timeout for learned IPs).
+    dnsmasq always writes to ``t40_project_allow``.  On the live tier a DNS
+    answer could thus reset a policy address to the set's default timeout.
+    Give the policy its own untimed set there, keeping even a dnsmasq
+    launched before the split writing only to the timed set.
     """
-    return _emit_dual(add_elements, TIER_PROJECT_ALLOW, ips, permanent=permanent)
+    return (TIER_PROJECT_SEED, TIER_PROJECT_ALLOW) if live else (TIER_PROJECT_ALLOW,)
+
+
+def add_learned_elements_dual(ips: list[str]) -> str:
+    """Restore dnsmasq's answers with the default timeout of the learned sets."""
+    return _emit_dual(add_elements, TIER_PROJECT_ALLOW, ips)
 
 
 def add_deny_elements_dual(ips: list[str]) -> str:
@@ -816,60 +817,35 @@ def _set_block(nft_output: str, set_name: str) -> str:
     return "\n".join(body)
 
 
-def parse_set_elements(nft_output: str) -> list[tuple[str, str]]:
-    """Parse ``nft list set`` output into ``(ip, timeout)`` pairs.
+def has_project_seeds(nft_output: str) -> bool:
+    """Whether the table keeps both families' policy seeds apart from learned addresses."""
+    return all(f"set {TIER_PROJECT_SEED}_{fam} {{" in nft_output for fam in ("v4", "v6"))
 
-    *timeout* is the element's printed timeout token (``"30m"``, ``"3650d"``,
-    compound ``"1h22m"``) or ``""`` when the element carries none.  The
-    remaining ``expires`` countdown is deliberately dropped — a restore via
-    [`restore_elements`][terok_shield.nft.rules.restore_elements] re-grants
-    the full timeout.  Atoms that fail validation are skipped rather than
-    raised: the snapshot/restore path is best-effort by design (a dropped
-    learned IP is re-learned on the workload's next DNS answer), and a
-    parse quirk must never abort a shield state transition.
+
+def learned_addresses(nft_output: str) -> list[str]:
+    """The addresses dnsmasq learned, from an nft table listing.
+
+    A table without separate seeds holds policy addresses in the same
+    sets.  Never carry them across a rebuild as learned addresses.  Skip
+    malformed atoms and subnets: dnsmasq learns single addresses only.
+    A restore grants the set's default timeout afresh.
     """
-    block = _ELEMENTS_BLOCK_RE.search(nft_output)
-    if not block:
+    if not has_project_seeds(nft_output):
         return []
-    pairs: list[tuple[str, str]] = []
-    for atom in block.group(1).split(","):
-        tokens = atom.split()
-        if not tokens:
+    addresses = []
+    for fam, validate in (("v4", _safe_ipv4), ("v6", _safe_ipv6)):
+        block = _ELEMENTS_BLOCK_RE.search(_set_block(nft_output, f"{TIER_PROJECT_ALLOW}_{fam}"))
+        if block is None:
             continue
-        try:
-            ip = safe_ip(tokens[0])
-        except ValueError:
-            continue
-        timeout = ""
-        if len(tokens) >= 3 and tokens[1] == "timeout" and _ELEMENT_TIMEOUT_RE.fullmatch(tokens[2]):
-            timeout = tokens[2]
-        pairs.append((ip, timeout))
-    return pairs
-
-
-def restore_elements(set_name: str, elements: list[tuple[str, str]], table: str = NFT_TABLE) -> str:
-    """Generate an nft command re-adding dumped ``(ip, timeout)`` elements.
-
-    Counterpart of [`parse_set_elements`][terok_shield.nft.rules.parse_set_elements]:
-    every input is re-validated before interpolation (the snapshot crosses a
-    subprocess boundary, so it is treated as untrusted like any other input).
-    Timed elements are re-granted their full timeout.  Returns ``""`` when
-    there is nothing to restore.
-    """
-    set_name = _safe_ident(set_name)
-    table = " ".join(_safe_ident(part) for part in table.split())
-    parts: list[str] = []
-    for ip, timeout in elements:
-        ip = safe_ip(ip)
-        if not timeout:
-            parts.append(ip)
-            continue
-        if not _ELEMENT_TIMEOUT_RE.fullmatch(timeout):
-            raise ValueError(f"Invalid element timeout: {timeout!r}")
-        parts.append(f"{ip} timeout {timeout}")
-    if not parts:
-        return ""
-    return f"add element {table} {set_name} {{ {', '.join(parts)} }}\n"
+        for atom in block.group(1).split(","):
+            tokens = atom.split()
+            if not tokens or "%" in tokens[0]:  # DNS answers carry no IPv6 zone identifier.
+                continue
+            try:
+                addresses.append(validate(tokens[0]))
+            except ValueError:
+                continue
+    return addresses
 
 
 def add_elements(
@@ -877,7 +853,6 @@ def add_elements(
     ips: list[str],
     table: str = NFT_TABLE,
     *,
-    permanent: bool = False,
     timeouts: Mapping[str, int] | None = None,
 ) -> str:
     """Generate an nft command to add validated IPs to a set.
@@ -886,9 +861,6 @@ def add_elements(
     Returns empty string if no valid IPs.
 
     Args:
-        permanent: give each element the timeout that outlasts the ruleset
-            (``WORKAROUND(nft-no-never-timeout)``), so it stays in a set
-            that carries a default element timeout.
         timeouts: per-address kernel timeouts in whole seconds (keys in any
             notation ``safe_ip`` accepts); each is validated before it is
             written, and ``0`` is refused — nft sends ``timeout 0s`` as no
@@ -900,10 +872,7 @@ def add_elements(
     if not valid:
         return ""
     timed = {safe_ip(ip): _safe_seconds(seconds) for ip, seconds in (timeouts or {}).items()}
-    if permanent:
-        elements = ", ".join(f"{ip} timeout {NFT_ELEMENT_TIMEOUT_PERMANENT}" for ip in valid)
-    else:
-        elements = ", ".join(f"{ip} timeout {timed[ip]}s" if ip in timed else ip for ip in valid)
+    elements = ", ".join(f"{ip} timeout {timed[ip]}s" if ip in timed else ip for ip in valid)
     return f"add element {table} {set_name} {{ {elements} }}\n"
 
 

@@ -15,7 +15,7 @@ own network namespace.
 │  ┌────────────────────────────────────┐  │
 │  │ nftables (applied by OCI hook)     │  │
 │  │ policy: DROP                       │  │
-│  │ allow: DNS, lo, @t40_project_allow │  │
+│  │ allow: DNS, lo, t40 sets           │  │
 │  │ reject: RFC1918, RFC4193           │  │
 │  └────────────────────────────────────┘  │
 │                                          │
@@ -208,7 +208,7 @@ Each container's state is isolated in its own directory:
 │   ├── 10-override                         #   → nft set t10_override (break-glass allow)
 │   ├── 20-security-deny                    #   → nft set t20_security_deny (vault hosts + operator deny)
 │   ├── 30-provider-allow                   #   → nft set t30_provider_allow (provider egress)
-│   ├── 40-project-allow                    #   → nft set t40_project_allow (project allowlist)
+│   ├── 40-project-allow                    #   → t40 (project allowlist)
 │   └── live                                #   Runtime allow/deny overlay (+/- lines)
 ├── resolved.ips                            # Resolved allow IPs (t40 seed; every tier but dnsmasq-live)
 ├── override_resolved.ips                   # Override names, each with the addresses it resolved to (t10 seed)
@@ -258,7 +258,14 @@ On the live tier the allow sets are populated dynamically — no manual
 `terok-shield allow` calls are needed for domains already in the profile.
 Every `dig`, `getaddrinfo`, or HTTP request that triggers a DNS lookup inside
 the container adds the resolved IPs to `t40_project_allow_v4`/`t40_project_allow_v6`
-automatically.
+for 30 minutes. Explicit grants live in separate `t40_project_seed_v4` and
+`t40_project_seed_v6` sets. They never expire with a DNS answer.
+
+For a live container launched before the split, reload its policy or restart
+it through terok before using `allow` or `reset`. The first rebuild keeps
+policy grants and starts with empty learned sets. A change of posture also
+upgrades the running table, but does not rewrite the saved ruleset that a
+plain `podman start` replays.
 
 To watch the sets grow in real time:
 

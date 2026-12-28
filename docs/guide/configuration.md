@@ -42,7 +42,7 @@ Each container gets an isolated state bundle under `containers/`:
         │   ├── 10-override         #   → nft set t10_override (break-glass allow)
         │   ├── 20-security-deny    #   → nft set t20_security_deny (vault hosts + operator deny)
         │   ├── 30-provider-allow   #   → nft set t30_provider_allow (provider egress)
-        │   ├── 40-project-allow    #   → nft set t40_project_allow (project allowlist)
+        │   ├── 40-project-allow    #   → t40 (project allowlist)
         │   └── live                #   Runtime allow/deny overlay (+/- lines)
         ├── resolved.ips            # Resolved allow IPs (t40 seed; every tier but dnsmasq-live)
         ├── override_resolved.ips   # Override names, each with its addresses (t10 seed)
@@ -72,7 +72,7 @@ Each container gets an isolated state bundle under `containers/`:
 | `policy/10-override` | `pre_start()` / `override()` / `revoke_override()` | Break-glass allow tier (`t10_override`); a line's `%expires` is its kernel-enforced expiry |
 | `policy/20-security-deny` | `pre_start()` / `deny()` | Vault-host + operator deny tier (`t20_security_deny`) |
 | `policy/30-provider-allow` | `pre_start()` | Provider-egress allow tier (`t30_provider_allow`) |
-| `policy/40-project-allow` | `pre_start()` | Project allowlist tier (`t40_project_allow`) — authored domains and IPs |
+| `policy/40-project-allow` | `pre_start()` | Project allowlist tier (t40) — authored domains and IPs |
 | `policy/live` | `allow()` / `deny()` | Runtime allow/deny overlay (`+`/`-` lines; a later verdict flips an earlier one) |
 | `resolved.ips` | `pre_start()` / `resolve()` | Resolved allow IPs seeding `t40_project_allow` (every tier but `dnsmasq-live`) |
 | `override_resolved.ips` | `pre_start()` / `resolve()` | One line per override name with the addresses it resolved to, seeding `t10_override` (every tier) |
