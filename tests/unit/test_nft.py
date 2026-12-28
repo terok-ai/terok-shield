@@ -14,6 +14,7 @@ import re
 import signal
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 
@@ -926,6 +927,33 @@ def test_a_table_read_back_may_be_another_builders(
         theirs = _drop(theirs, rule)
     assert verify(_builder, theirs, exact=False) == []
     assert verify(_builder, theirs, exact=True)
+
+
+@pytest.mark.parametrize("posture", ["up", "down", "disengaged"])
+def test_read_back_accepts_policy_seeds_only_at_the_project_tier(posture: str) -> None:
+    """A status poll does not know whether dnsmasq keeps learned addresses apart."""
+    live = RulesetBuilder(set_timeout="30m")
+    if posture == "up":
+        listed = _as_listed(live.build_up())
+        verify = _builder.verify_up
+    else:
+        disengaged = posture == "disengaged"
+        listed = _as_listed(live.build_down(disengaged=disengaged))
+        verify = partial(_builder.verify_down, disengaged=disengaged)
+    assert verify(listed, exact=False) == []
+    assert verify(listed, exact=True)
+    moved = _move(listed, "@t40_project_seed_v4", before="@t30_provider_allow_v4")
+    assert verify(moved, exact=False)
+
+
+@pytest.mark.parametrize("net", PRIVATE_RANGES_ADDED)
+def test_read_back_allows_an_absent_but_not_a_displaced_private_reject(net: str) -> None:
+    """A newer reject can be absent on an old table, but never below a project allow."""
+    listed = _as_listed(_builder.build_up())
+    reject = f"daddr {net} "
+    assert _builder.verify_up(_drop(listed, reject), exact=False) == []
+    moved = _move(listed, reject, before="@bypass_window_v4")
+    assert _builder.verify_up(moved, exact=False)
 
 
 def test_a_read_back_port_opens_ahead_of_every_reject_only() -> None:

@@ -72,6 +72,7 @@ from .constants import (
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
     NFLOG_GROUP,
+    NFT_SET_TIMEOUT_DNSMASQ,
     NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
@@ -290,6 +291,21 @@ class RulesetBuilder:
 
     # ── Verification ───────────────────────────────────
 
+    def _expected_builder(self, nft_output: str, *, exact: bool) -> "RulesetBuilder":
+        """On read-back, infer the t40 layout from the table, not the status poll's config.
+
+        Only the split matters to rule order, not how long dnsmasq keeps an answer.
+        """
+        if exact or self.live == has_project_seeds(nft_output):
+            return self
+        return RulesetBuilder(
+            dns=self._dns,
+            loopback_ports=self._loopback_ports,
+            gateway_v4=self._gateway_v4,
+            gateway_v6=self._gateway_v6,
+            set_timeout="" if self.live else NFT_SET_TIMEOUT_DNSMASQ,
+        )
+
     def verify_up(self, nft_output: str, *, exact: bool = True) -> list[str]:
         """Check applied UP ruleset invariants.  Returns errors (empty = OK).
 
@@ -317,8 +333,9 @@ class RulesetBuilder:
             errors.append("policy is not drop")
         if _read_chain(nft_output, "input").policy != "drop":
             errors.append("input policy is not drop")
-        errors.extend(self._verify_common(nft_output))
-        errors.extend(self._verify_rules(nft_output, self.build_up(), exact=exact))
+        expected = self._expected_builder(nft_output, exact=exact)
+        errors.extend(expected._verify_common(nft_output))
+        errors.extend(self._verify_rules(nft_output, expected.build_up(), exact=exact))
         # Terminal deny-all: a standalone log+reject with the BLOCKED prefix
         # (no daddr selector, unlike the tier rules).  Require the ``reject``
         # verdict on the same rule so a regression to a silent ``drop`` fails
@@ -363,8 +380,9 @@ class RulesetBuilder:
             errors.append("output policy is not accept")
         if _read_chain(nft_output, "input").policy != "drop":
             errors.append("input policy is not drop")
-        errors.extend(self._verify_common(nft_output, expect_reject=not disengaged))
-        generated = self.build_down(disengaged=disengaged)
+        expected = self._expected_builder(nft_output, exact=exact)
+        errors.extend(expected._verify_common(nft_output, expect_reject=not disengaged))
+        generated = expected.build_down(disengaged=disengaged)
         errors.extend(self._verify_rules(nft_output, generated, exact=exact))
         if DOWN_LOG_PREFIX not in nft_output:
             errors.append("down nflog prefix missing")
@@ -636,7 +654,7 @@ class RulesetBuilder:
             errors.extend(
                 f"{name} chain: reject missing or misplaced: {rule}"
                 for rule in (*missing, *pending)
-                if rule.refuses and (exact or not rule.joined_later)
+                if rule.refuses and (exact or not rule.joined_later or rule in live)
             )
         return errors
 
