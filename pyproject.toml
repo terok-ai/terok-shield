@@ -37,7 +37,7 @@ dynamic = ["version"]
 dependencies = [
     "PyYAML~=6.0",
     "pydantic~=2.13",
-    "terok-util>=0.5.0,<0.6.0",
+    "terok-util @ https://github.com/terok-ai/terok-util/releases/download/v0.5.1a1/terok_util-0.5.1a1-py3-none-any.whl",
 ]
 
 [project.urls]
@@ -88,7 +88,7 @@ allow-direct-references = true
 
 [tool.hatch.version]
 source = "vcs"
-fallback-version = "0.10.1a1"
+fallback-version = "0.10.1a2"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/terok_shield"]
