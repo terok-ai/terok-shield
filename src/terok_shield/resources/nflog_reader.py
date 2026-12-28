@@ -33,8 +33,8 @@ supported:
   a socket file in the user's runtime dir crosses that boundary.
 
 * ``--emit=json``: write events as JSON lines on stdout.  Drives the
-  ``terok-shield simple-clearance`` terminal fallback, which runs in the
-  operator's own userns and parses the stream directly.
+  ``terok-shield simple-clearance`` terminal fallback for a container whose
+  own reader does not run.  Otherwise the fallback serves the socket itself.
 
 The OCI bridge hook spawns one reader per shielded container at
 ``createRuntime`` and SIGTERMs it at ``poststop`` — the process tree is what

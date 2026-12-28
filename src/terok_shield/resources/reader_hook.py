@@ -204,7 +204,7 @@ def _spawn_reader(
             os.kill(proc.pid, signal.SIGTERM)  # NOSONAR
 
 
-def _reap_reader(sd: Path, script: Path | None = None) -> bool:
+def _reap_reader(sd: Path) -> None:
     """SIGTERM the NFLOG reader's process group at poststop, SIGKILL past 2 s.
 
     The spawned PID is only the head of the reader.  The head re-execs
@@ -222,21 +222,18 @@ def _reap_reader(sd: Path, script: Path | None = None) -> bool:
     otherwise get SIGTERMed, potentially killing an unrelated user
     process.  If the PID doesn't match we unlink ``reader.pid`` and
     return quietly: nothing to reap.
-
-    *script* is the reader script to match, by default the one baked into
-    this hook.  Returns ``True`` when it stopped a reader.
     """
     pid_file = sd / _READER_PID_NAME
     if not pid_file.exists():
-        return False
+        return
     try:
         pid = int(pid_file.read_text().strip())
     except (OSError, ValueError):
         pid_file.unlink(missing_ok=True)
-        return False
-    if not _is_our_reader(pid, sd, script):
+        return
+    if not _is_our_reader(pid, sd):
         pid_file.unlink(missing_ok=True)
-        return False
+        return
     try:
         # PID validated by ``_is_our_reader`` cmdline check above; the
         # group id equals the head PID because spawn made it a session
@@ -244,11 +241,11 @@ def _reap_reader(sd: Path, script: Path | None = None) -> bool:
         os.killpg(pid, signal.SIGTERM)  # NOSONAR
     except ProcessLookupError:
         pid_file.unlink(missing_ok=True)
-        return False
+        return
     except OSError as exc:
         _oci_state.log(f"terok-shield bridge hook: reader SIGTERM failed: {exc}")
         pid_file.unlink(missing_ok=True)
-        return False
+        return
 
     for _ in range(_REAP_POLL_TICKS):
         time.sleep(_REAP_POLL_INTERVAL_S)
@@ -260,7 +257,6 @@ def _reap_reader(sd: Path, script: Path | None = None) -> bool:
             # the same validated group.
             os.killpg(pid, signal.SIGKILL)  # NOSONAR
     pid_file.unlink(missing_ok=True)
-    return True
 
 
 def _group_alive(pgid: int) -> bool:
@@ -294,7 +290,7 @@ def _reader_alive(pid_file: Path) -> bool:
     return _is_our_reader(pid, pid_file.parent)
 
 
-def _is_our_reader(pid_int: int, sd: Path, script: Path | None = None) -> bool:
+def _is_our_reader(pid_int: int, sd: Path) -> bool:
     """``True`` if ``pid_int`` is the NFLOG reader we spawned for ``sd``.
 
     Match the installed script and state directory at their fixed argv
@@ -308,7 +304,7 @@ def _is_our_reader(pid_int: int, sd: Path, script: Path | None = None) -> bool:
     args = raw.rstrip(b"\x00").split(b"\x00")
     if len(args) < 4:
         return False
-    script_bytes = str(script or _reader_script_path()).encode()
+    script_bytes = str(_reader_script_path()).encode()
     sd_bytes = str(sd).encode()
     tail = args[2:] if args[1] == b"-I" else args[1:]
     return (

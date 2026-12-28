@@ -609,6 +609,12 @@ def test_flush_sets_empties_both_families(base: str) -> None:
     )
 
 
+def test_flush_sets_takes_only_a_set_name() -> None:
+    """The name goes into the nft command as it is."""
+    with pytest.raises(ValueError, match="Unsafe"):
+        flush_sets("t10_override_v4; delete table inet terok_shield")
+
+
 def test_flush_pinned_sets_empties_the_address_sets_and_the_pair_sets() -> None:
     """The head of a swap of the pinned allow: all four sets, so no pin of the old state stays."""
     assert flush_pinned_sets() == (

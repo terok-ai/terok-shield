@@ -922,7 +922,7 @@ class RotationRisk:
 
 
 class ShieldRefusal(RuntimeError):
-    """A verdict the shield turned down: it changed nothing, and the message says why.
+    """A verdict the shield turned down: every allow and deny stays as it was.
 
     Any other error of an allow or a deny can leave a part of it in place.
     """
@@ -1563,6 +1563,35 @@ class StateBundle:
         self._forget_deny_answers({entry.target for entry in dropped if not is_ip(entry.target)})
         _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
         return dropped
+
+    def restore_live_denies(
+        self, dropped: Iterable[PolicyEntry], answers: Mapping[str, Sequence[str]]
+    ) -> None:
+        """Undo a lift that failed: put the *dropped* denies back, and the *answers* from before it.
+
+        *answers* is the deny cache as it was, and a dropped name takes its
+        line from there.  An allow that stands by now is the newer verdict, so
+        its target gets no deny back, neither by an entry nor by an answer.
+        The cache is written first, as in
+        [`lift_live_denies`][terok_shield.state.StateBundle.lift_live_denies].
+        When it cannot be written, the denies go back on record all the same,
+        and the next refresh resolves their names.
+        """
+        entries = self.read_tier(self.policy_live)
+        allowed = [entry.target for entry in entries if entry.action == "+"]
+        back = [e for e in dropped if not any(_same_target(e.target, one) for one in allowed)]
+        opened = _canonical_ips(allowed)
+        lines = {
+            entry.target: [ip for ip in answers[entry.target] if ip not in opened]
+            for entry in back
+            if entry.target in answers
+        }
+        if lines:
+            with contextlib.suppress(OSError):
+                kept = read_name_resolution(self.live_deny_resolved) or {}
+                write_name_resolution(self.live_deny_resolved, lines | kept)
+        if missing := [entry for entry in back if entry not in entries]:
+            _replace_text(self.policy_live, render_policy([*entries, *missing]))
 
     def _forget_deny_answers(self, lifted: set[str]) -> None:
         """Take *lifted* out of the deny cache before the overlay is published.

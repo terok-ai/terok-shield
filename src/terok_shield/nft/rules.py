@@ -784,6 +784,7 @@ def flush_sets(base: str) -> str:
     way through.  A re-added override takes its new timeout even on a kernel
     that keeps an existing element's timeout on a plain add.
     """
+    base = _safe_ident(base)
     return f"flush set {NFT_TABLE} {base}_v4\nflush set {NFT_TABLE} {base}_v6\n"
 
 

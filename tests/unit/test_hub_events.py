@@ -14,7 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from terok_shield._hub_events import HubEventEmitter, _per_container_hub_socket, hub_listens
+from terok_shield._hub_events import (
+    HubEventEmitter,
+    _per_container_hub_socket,
+    hub_listens,
+    listen_as_hub,
+)
 
 from ..testfs import EVENTS_RUNTIME_SUBPATH, INGESTER_SOCKET_FILENAME, RUN_USER_PREFIX
 
@@ -275,6 +280,41 @@ def test_hub_listens_only_while_somebody_takes_connections(
 
     assert path.exists()
     assert not hub_listens(_CONTAINER_ID)
+
+
+def test_listen_as_hub_receives_the_events_and_takes_its_socket_along(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """It replaces the file that a killed hub left, and only its own user can reach it."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+    for _ in range(2):
+        with listen_as_hub(_CONTAINER_ID) as hub:
+            assert hub_listens(_CONTAINER_ID)
+            hub.accept()[0].close()
+            HubEventEmitter().shield_up(_CONTAINER, _CONTAINER_ID)
+            connection, _ = hub.accept()
+            with connection:
+                assert json.loads(connection.recv(4096))["type"] == "shield_up"
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert not path.exists()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as killed:
+            killed.bind(str(path))
+
+
+def test_listen_as_hub_leaves_the_socket_of_a_hub_that_came_later(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The container's events go there from its reader's next connection on."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as later:
+        with listen_as_hub(_CONTAINER_ID):
+            path.unlink()
+            later.bind(str(path))
+            later.listen()
+        assert hub_listens(_CONTAINER_ID)
 
 
 def _received_one_line(recorder: _SocketRecorder) -> str:

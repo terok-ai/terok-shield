@@ -190,8 +190,8 @@ A running container takes all addresses of the target, or none of them: when
 nft refuses, the verb fails, nothing is allowed, and a deny you gave stays.
 
 **Exit status 3** from `allow` or [`deny`](#deny) says that the verdict was
-refused and nothing changed. After any other failure the message says what
-holds.
+refused, and every allow and deny stays as it was. After any other failure the
+message says what holds.
 
 If you denied the target earlier, the allow flips that verdict automatically.
 On `lookup` and `getent`, the next refresh resolves the allowed name again. An

@@ -556,6 +556,66 @@ def test_a_lift_of_a_target_no_deny_holds_writes_nothing(
     replace_text.assert_not_called()
 
 
+def _lifted(tmp_path: Path) -> tuple[StateBundle, list[PolicyEntry], dict[str, list[str]]]:
+    """A bundle right after a lift of a name, what the lift dropped, and the answers from before it."""
+    bundle = _overlay(tmp_path, f"-{TEST_DOMAIN2}\n-{LAN_HOST}\n-{TEST_IP1}\n-{LAN_DOMAIN}\n")
+    answers = {LAN_DOMAIN: [LAN_HOST, TEST_IP1], TEST_DOMAIN2: [TEST_IP2]}
+    write_name_resolution(bundle.live_deny_resolved, answers)
+    dropped = bundle.lift_live_denies(LAN_DOMAIN, [LAN_HOST, TEST_IP1])
+    assert bundle.read_denied_ips() == {TEST_IP2}
+    return bundle, dropped, answers
+
+
+def test_an_undone_lift_leaves_the_bundle_as_it_was(tmp_path: Path) -> None:
+    """The denies are on record again, and so are the answers of their names."""
+    bundle, dropped, answers = _lifted(tmp_path)
+
+    bundle.restore_live_denies(dropped, answers)
+
+    assert bundle.policy_live.read_text() == (
+        f"-{TEST_DOMAIN2}\n-{LAN_HOST}\n-{TEST_IP1}\n-{LAN_DOMAIN}\n"
+    )
+    assert read_name_resolution(bundle.live_deny_resolved) == answers
+
+
+@pytest.mark.parametrize(
+    ("allowed", "denied"),
+    [
+        pytest.param(TEST_IP1, {LAN_HOST, TEST_IP2}, id="of-an-address"),
+        pytest.param(f"{TEST_IP1}/32", {LAN_HOST, TEST_IP2}, id="spelled-as-a-network"),
+        pytest.param(LAN_DOMAIN, {LAN_HOST, TEST_IP1, TEST_IP2}, id="of-the-name"),
+    ],
+)
+def test_an_undone_lift_leaves_a_newer_allow_in_place(
+    tmp_path: Path, allowed: str, denied: set[str]
+) -> None:
+    """The allow came after the lift, so neither an entry nor an answer takes it back."""
+    bundle, dropped, answers = _lifted(tmp_path)
+    bundle.overlay_set("+", allowed)
+
+    bundle.restore_live_denies(dropped, answers)
+
+    overlay = bundle.read_tier(bundle.policy_live)
+    assert PolicyEntry("+", allowed) in overlay
+    assert len(overlay) == 4
+    assert bundle.read_denied_ips() == denied
+
+
+def test_an_undone_lift_is_on_record_even_when_its_answers_cannot_be_written(
+    tmp_path: Path,
+) -> None:
+    """Without the record a repeated lift would find nothing to lift."""
+    bundle, dropped, answers = _lifted(tmp_path)
+
+    with mock.patch(
+        "terok_shield.state.write_name_resolution", side_effect=OSError("disk full")
+    ) as write:
+        bundle.restore_live_denies(dropped, answers)
+
+    write.assert_called_once()
+    assert bundle.live_denies_of(LAN_DOMAIN, [LAN_HOST, TEST_IP1]) == dropped
+
+
 def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
     """The shield seeds the addresses of both kinds itself: dnsmasq resolves them, learns nothing."""
     bundle = StateBundle(tmp_path)

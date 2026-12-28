@@ -1187,11 +1187,8 @@ class HookMode:
         recorded = f"the {'deny' if action == '-' else 'allow'} of {domain} is on record"
         nft_failure: RuntimeError | None = None
         with bundle.change():
-            for ip in denied_ips:
-                bundle.overlay_set("-", ip)
-            bundle.overlay_set(action, domain)
+            self._record(container, bundle, action, [*denied_ips, domain])
             repin = domain.lower() in bundle.read_effective().pinned_names()
-            self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
             try:
                 self._reseed_denies(container, bundle, f"{recorded}, {_NEXT_REBUILD}")
                 for ip in denied_ips:
@@ -1332,9 +1329,7 @@ class HookMode:
             seeds = add_elements_dual(seed, [*bundle.read_effective_ips(), *granted])
             self._runner.nft_via_nsenter(container, stdin=flush_sets(seed) + seeds + swap)
 
-        for ip in granted:
-            bundle.overlay_set("+", ip)
-        self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
+        self._record(container, bundle, "+", granted)
 
     def allow_offline(self, target: str, ips: Sequence[str] = ()) -> None:
         """Record *target* and *ips*, its addresses, for a container that is not running.
@@ -1356,7 +1351,8 @@ class HookMode:
         Every name of the policy resolves afresh first, outside the lock.  So
         the checks see the addresses that a restart would deny: an address of
         a name that stays denied is refused, because the next resolution of
-        that name denies it again.
+        that name denies it again.  The fresh answers stay in the caches even
+        when the allow is refused.
 
         Raises:
             SecurityTierRefusal: When the bundle's security tier refuses
@@ -1482,25 +1478,37 @@ class HookMode:
     ) -> None:
         """Put the denies of a failed lift back, in the bundle and in the running deny set.
 
-        *answers* is the deny cache from before the lift: a dropped name takes
-        its addresses back from there.  With *dnsmasq_conf* the config on disk
-        gets its sinkhole back too.  A repeated lift then finds a change to
-        load, also when the failed reload had written the new config.  The
-        record comes first, so the deny is back on it even when the files or
-        the running set cannot follow.
+        *answers* is the deny cache from before the lift
+        ([`restore_live_denies`][terok_shield.state.StateBundle.restore_live_denies]).
+        With *dnsmasq_conf* the config on disk gets its sinkhole back too.  A
+        repeated lift then finds a change to load, also when the failed reload
+        had written the new config.  The record comes first, so the deny is
+        back on it even when the files or the running set cannot follow.
         """
-        names = {entry.target for entry in dropped} & answers.keys()
-        if names:
-            kept = read_name_resolution(bundle.live_deny_resolved) or {}
-            write_name_resolution(
-                bundle.live_deny_resolved, kept | {name: answers[name] for name in names}
-            )
-        for entry in dropped:
-            bundle.overlay_set("-", entry.target)
+        bundle.restore_live_denies(dropped, answers)
         with contextlib.suppress(RuntimeError, OSError):
             self._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=dnsmasq_conf)
         with contextlib.suppress(ExecError, OSError):
             self._swap_deny_set(container, bundle.read_denied_ips())
+
+    def _record(
+        self, container: str, bundle: StateBundle, action: Action, targets: Sequence[str]
+    ) -> None:
+        """Record *action* for each of *targets* in the overlay and in the ruleset a start replays.
+
+        A deny that cannot be written still closes the running container, as
+        far as nft can, before the failure is raised.
+        """
+        try:
+            for target in targets:
+                bundle.overlay_set(action, target)
+            self._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
+        except (RuntimeError, OSError):
+            if action == "-":
+                with contextlib.suppress(ExecError, OSError):
+                    denied = bundle.read_denied_ips().union(filter(is_ip, targets))
+                    self._swap_deny_set(container, denied)
+            raise
 
     def _reseed_denies(self, container: str, bundle: StateBundle, holds: str) -> None:
         """Seed the running deny set with the bundle's.
@@ -1985,8 +1993,7 @@ class HookMode:
         bundle = StateBundle(sd)
 
         with bundle.change():
-            bundle.overlay_set("-", ip)
-            self._rewrite_replayed_artifacts(sd, dnsmasq_conf=False)
+            self._record(container, bundle, "-", [ip])
             self._reseed_denies(
                 container, bundle, f"the deny of {ip} is on record, {_NEXT_REBUILD}"
             )

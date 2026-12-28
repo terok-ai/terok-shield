@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import socket
+from collections.abc import Iterator
 from pathlib import Path
 
 from terok_shield._wire_sanitize import sanitize, sanitize_mapping
@@ -87,6 +88,33 @@ def hub_listens(container_id: str) -> bool:
         except OSError:
             return False
     return True
+
+
+@contextlib.contextmanager
+def listen_as_hub(container_id: str) -> Iterator[socket.socket]:
+    """Listen on the event socket of *container_id* for the block, in the place of a hub.
+
+    The container's reader connects as soon as it has an event to report.  A
+    socket file that nobody serves any more gives way.  This one gives way in
+    the same manner to a hub that starts in the meantime, whose file then stays.
+
+    Raises:
+        ValueError: If *container_id* is not a 12-to-64-char hex string.
+        OSError: When the socket cannot be created.
+    """
+    path = _per_container_hub_socket(container_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+        hub.bind(str(path))
+        own = path.stat().st_ino
+        hub.listen()
+        try:
+            yield hub
+        finally:
+            with contextlib.suppress(OSError):
+                if path.stat().st_ino == own:
+                    path.unlink()
 
 
 class HubEventEmitter:

@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import subprocess
 import sys
 from collections.abc import Iterator
+from io import FileIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,7 +21,7 @@ import pytest
 
 from terok_shield import simple_clearance
 from terok_shield._hub_events import _per_container_hub_socket
-from terok_shield.resources import reader_hook
+from terok_shield.resources import nflog_reader
 from terok_shield.state import StateBundle
 
 from ..testnet import TEST_DOMAIN, TEST_IP1, TEST_IP2
@@ -31,41 +33,88 @@ _CONTAINER = "c1"
 
 _CONTAINER_ID = "0123456789ab"
 
+#: A reader that reports one block, to a hub's socket or on stdout, as soon as somebody takes it.
+#: Its first line says that it runs: until then ``/proc`` can show no command line for it.
+_READER = f"""
+import sys, time
+sys.path.insert(0, {str(Path(nflog_reader.__file__).parent)!r})
+import nflog_reader
+
+print(flush=True)
+(mode,) = (arg.removeprefix("--emit=") for arg in sys.argv if arg.startswith("--emit="))
+block = nflog_reader.BlockedEvent(
+    container=sys.argv[2], request_id="1", dest={TEST_IP1!r}, port=443, proto=6, domain=""
+)
+emitter = nflog_reader._select_emitter(mode, sys.argv[2])
+while not emitter.connection_blocked(block):
+    time.sleep(0.01)
+time.sleep(60)
+"""
+
 
 class TestRunSimpleClearance:
-    """The fallback leaves a container to its hub, and else takes over from the container's reader."""
+    """The fallback takes the place of a hub, never that of the container's reader."""
 
     @pytest.fixture(autouse=True)
-    def _runtime_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Look for the hub's socket below *tmp_path*."""
+    def _host(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """A host with the reader installed, whose runtime directory has a short path."""
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-
-    @pytest.fixture
-    def session(self) -> Iterator[mock.MagicMock]:
-        """The session class, so that no test starts a reader."""
-        with mock.patch.object(simple_clearance, "ClearanceSession") as session:
-            yield session
+        script = simple_clearance.reader_script_path()
+        script.parent.mkdir(parents=True)
+        script.write_text(_READER)
+        handlers = {
+            signum: signal.getsignal(signum)
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        }
+        yield
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
 
     @pytest.fixture
     def managed_reader(self, tmp_path: Path) -> Iterator[subprocess.Popen]:
-        """A process with the command line of the reader that the OCI hook starts for *tmp_path*."""
+        """The reader of the container, started and recorded as the OCI hook does it."""
+        StateBundle(tmp_path).container_id.write_text(f"{_CONTAINER_ID}\n")
         script = simple_clearance.reader_script_path()
-        script.parent.mkdir(parents=True)
-        script.write_text("import time\ntime.sleep(60)\n")
         argv = [sys.executable, "-I", script, tmp_path, _CONTAINER_ID, "--emit=socket"]
-        with subprocess.Popen(argv, start_new_session=True) as reader:
-            (tmp_path / "reader.pid").write_text(f"{reader.pid}\n")
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, start_new_session=True) as reader:
+            reader.stdout.readline()
+            StateBundle(tmp_path).reader_pid.write_text(f"{reader.pid}\n")
             yield reader
             reader.kill()
 
+    @pytest.fixture
+    def keyboard(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[FileIO]:
+        """What the operator types on: the other end of the terminal's stdin."""
+        terminal, keys = os.pipe()
+        with open(terminal) as stdin, open(keys, "wb", buffering=0) as keyboard:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            yield keyboard
+
+    @pytest.fixture
+    def verdicts(
+        self, keyboard: FileIO, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[list[list[str]]]:
+        """The verdicts of an operator who allows each block, and leaves when none is left."""
+        prompt = simple_clearance.ClearanceSession._prompt_head
+
+        def answered(session: simple_clearance.ClearanceSession) -> None:
+            prompt(session)
+            keyboard.write(b"a\n") if session._queue else keyboard.close()
+
+        monkeypatch.setattr(simple_clearance.ClearanceSession, "_prompt_head", answered)
+        given: list[list[str]] = []
+
+        def verdict(command: list[str], **_options: object) -> SimpleNamespace:
+            given.append(command[-3:])
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        with mock.patch.object(simple_clearance.subprocess, "run", side_effect=verdict):
+            yield given
+
     def test_refuses_while_a_hub_listens(
-        self,
-        tmp_path: Path,
-        session: mock.MagicMock,
-        managed_reader: subprocess.Popen,
-        capsys: pytest.CaptureFixture[str],
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """The hub gets the events of the container's own reader, so that reader stays."""
+        """The operator answers there, and the hub keeps its socket."""
         StateBundle(tmp_path).container_id.write_text(f"{_CONTAINER_ID}\n")
         path = _per_container_hub_socket(_CONTAINER_ID)
         path.parent.mkdir(parents=True)
@@ -78,78 +127,81 @@ class TestRunSimpleClearance:
 
         assert stopped.value.code == 1
         assert "`terok clearance`" in capsys.readouterr().err
-        assert managed_reader.poll() is None
-        session.assert_not_called()
+        assert path.exists()
 
-    def test_takes_over_from_the_containers_own_reader(
-        self,
-        tmp_path: Path,
-        session: mock.MagicMock,
-        managed_reader: subprocess.Popen,
-        capsys: pytest.CaptureFixture[str],
+    def test_takes_the_place_of_the_hub(
+        self, tmp_path: Path, managed_reader: subprocess.Popen, verdicts: list[list[str]]
     ) -> None:
-        """One network namespace has one NFLOG reader, so the other one is gone before the session."""
-        StateBundle(tmp_path).container_id.write_text(f"{_CONTAINER_ID}\n")
-        session.return_value.run.side_effect = lambda: managed_reader.wait(timeout=0)
-
-        with mock.patch.object(reader_hook, "_group_alive", return_value=False):
-            simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
-
-        assert managed_reader.returncode == -signal.SIGTERM
-        assert not (tmp_path / "reader.pid").exists()
-        assert "comes back at the container's next start" in capsys.readouterr().out
-        session.assert_called_once_with(state_dir=tmp_path, container=_CONTAINER)
-
-    def test_refuses_beside_the_reader_of_another_install(
-        self,
-        tmp_path: Path,
-        session: mock.MagicMock,
-        managed_reader: subprocess.Popen,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """That reader holds the NFLOG group and is not the fallback's to stop: it keeps its record."""
-        monkeypatch.setattr(
-            simple_clearance, "reader_script_path", lambda: tmp_path / "nflog_reader.py"
-        )
-
-        with pytest.raises(SystemExit) as stopped:
-            simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
-
-        assert stopped.value.code == 1
-        assert f"reader.pid names process {managed_reader.pid}" in capsys.readouterr().err
-        assert managed_reader.poll() is None
-        assert (tmp_path / "reader.pid").read_text() == f"{managed_reader.pid}\n"
-        session.assert_not_called()
-
-    def test_starts_after_a_reader_that_is_gone(
-        self, tmp_path: Path, session: mock.MagicMock, managed_reader: subprocess.Popen
-    ) -> None:
-        """No process holds the group then, so the record of the reader is all that goes."""
-        managed_reader.kill()
-        managed_reader.wait()
-
+        """The container's reader reports to the terminal, and runs on after it."""
         simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
 
-        assert not (tmp_path / "reader.pid").exists()
-        session.return_value.run.assert_called_once_with()
+        assert verdicts == [["allow", _CONTAINER, TEST_IP1]]
+        assert managed_reader.poll() is None
+        assert not _per_container_hub_socket(_CONTAINER_ID).exists()
 
     @pytest.mark.parametrize("recorded_id", [None, _CONTAINER_ID])
-    def test_starts_at_once_without_a_hub_and_without_a_reader(
-        self,
-        tmp_path: Path,
-        session: mock.MagicMock,
-        capsys: pytest.CaptureFixture[str],
-        recorded_id: str | None,
+    def test_starts_a_reader_for_a_container_that_has_none(
+        self, tmp_path: Path, verdicts: list[list[str]], recorded_id: str | None
     ) -> None:
-        """A container without a recorded id never ran the hook, so it has neither."""
+        """It reports on stdout, and ends with the session."""
         if recorded_id:
             StateBundle(tmp_path).container_id.write_text(f"{recorded_id}\n")
+        spawn = simple_clearance.ClearanceSession._spawn_reader
+        started: list[subprocess.Popen] = []
 
-        simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+        def spawning(session: simple_clearance.ClearanceSession) -> subprocess.Popen:
+            started.append(spawn(session))
+            return started[-1]
 
-        session.return_value.run.assert_called_once_with()
-        assert capsys.readouterr().out == ""
+        with mock.patch.object(simple_clearance.ClearanceSession, "_spawn_reader", spawning):
+            simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        assert verdicts == [["allow", _CONTAINER, TEST_IP1]]
+        assert [reader.returncode for reader in started] == [-signal.SIGTERM]
+        assert not _per_container_hub_socket(_CONTAINER_ID).parent.exists()
+
+    def test_ends_with_the_containers_reader(
+        self,
+        tmp_path: Path,
+        managed_reader: subprocess.Popen,
+        keyboard: FileIO,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A terminal that nobody reports to would look as if nothing were blocked."""
+        prompt = simple_clearance.ClearanceSession._prompt_head
+
+        def stopping(session: simple_clearance.ClearanceSession) -> None:
+            prompt(session)
+            managed_reader.kill()
+
+        with mock.patch.object(simple_clearance.ClearanceSession, "_prompt_head", stopping):
+            simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        assert f"The reader of {_CONTAINER} has ended" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("command", "runs"),
+    [
+        pytest.param(["{state}", _CONTAINER_ID, "--emit=socket"], True, id="its-reader"),
+        pytest.param(["{state}", _CONTAINER_ID, "--emit=json"], False, id="another-terminal"),
+        pytest.param(["{state}-2", _CONTAINER_ID, "--emit=socket"], False, id="another-container"),
+        pytest.param([], False, id="a-recycled-pid"),
+    ],
+)
+def test_reader_runs_only_when_it_reports_for_the_container(
+    tmp_path: Path, command: list[str], runs: bool
+) -> None:
+    """``reader.pid`` can outlive its reader, and its number can be given to any process."""
+    argv = [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"]
+    argv += [arg.format(state=tmp_path) for arg in command]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE) as process:
+        process.stdout.readline()
+        StateBundle(tmp_path).reader_pid.write_text(f"{process.pid}\n")
+        seen = simple_clearance._reader_runs(tmp_path)
+        process.kill()
+    assert seen is runs
+    assert not simple_clearance._reader_runs(tmp_path)
 
 
 # ── Event handling ────────────────────────────────────────────────────
@@ -184,9 +236,10 @@ class TestHandleReaderEvent:
         session._handle_reader_event('{"type":"container_started","container":"c1"}')
         assert session._queue == []
 
-    def test_invalid_json_is_ignored(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("line", ["not json", '["pending"]'])
+    def test_a_line_that_is_no_event_is_ignored(self, tmp_path: Path, line: str) -> None:
         session = _session(tmp_path)
-        session._handle_reader_event("not json")
+        session._handle_reader_event(line)
         assert session._queue == []
 
     def test_second_pending_is_queued_with_marker(
@@ -316,19 +369,13 @@ def _make_session() -> simple_clearance.ClearanceSession:
 
 
 class TestDrainReader:
-    """``_drain_reader`` ticks the reader pipe, handling EOF + not-readable."""
+    """``_drain_reader`` takes what a reader sent, and its EOF."""
 
-    def test_not_readable_returns_buf_unchanged(self) -> None:
-        session = _make_session()
-        buf, eof = session._drain_reader(reader_fd=5, buf="stale", readable=[])
-        assert buf == "stale"
-        assert eof is False
-
-    def test_readable_dispatches_complete_lines(self) -> None:
+    def test_dispatches_complete_lines(self) -> None:
         session = _make_session()
         with mock.patch.object(simple_clearance, "_read_into_buffer", return_value=("x\n", False)):
             session._handle_reader_event = mock.MagicMock()  # type: ignore[method-assign]
-            buf, eof = session._drain_reader(reader_fd=5, buf="", readable=[5])
+            buf, eof = session._drain_reader(reader_fd=5, buf="")
         session._handle_reader_event.assert_called_once_with("x")
         assert buf == ""
         assert eof is False
@@ -336,24 +383,18 @@ class TestDrainReader:
     def test_eof_is_propagated(self) -> None:
         session = _make_session()
         with mock.patch.object(simple_clearance, "_read_into_buffer", return_value=("", True)):
-            _, eof = session._drain_reader(reader_fd=5, buf="", readable=[5])
+            _, eof = session._drain_reader(reader_fd=5, buf="")
         assert eof is True
 
 
 class TestDrainStdin:
-    """``_drain_stdin`` ticks the operator prompt pipe, same contract as reader."""
-
-    def test_not_readable_returns_buf_unchanged(self) -> None:
-        session = _make_session()
-        buf, eof = session._drain_stdin(stdin_fd=0, buf="  ", readable=[])
-        assert buf == "  "
-        assert eof is False
+    """``_drain_stdin`` takes what the operator typed, same contract as reader."""
 
     def test_dispatches_stripped_input(self) -> None:
         session = _make_session()
         with mock.patch.object(simple_clearance, "_read_into_buffer", return_value=("a\n", False)):
             session._handle_operator_input = mock.MagicMock()  # type: ignore[method-assign]
-            session._drain_stdin(stdin_fd=0, buf="", readable=[0])
+            session._drain_stdin(stdin_fd=0, buf="")
         session._handle_operator_input.assert_called_once_with("a")
 
 
@@ -390,39 +431,50 @@ class TestSpawnReader:
 
 
 class TestShutdownReader:
-    """``_shutdown_reader`` escalates SIGTERM → SIGKILL when the child lingers."""
+    """``_shutdown_reader`` ends the whole process group: the reader proper is a grandchild."""
 
-    def test_already_exited_process_no_signals(self) -> None:
-        session = _make_session()
-        reader = mock.MagicMock()
-        reader.poll.return_value = 0
-        session._shutdown_reader(reader)
-        reader.terminate.assert_not_called()
-        reader.kill.assert_not_called()
+    @pytest.mark.parametrize(
+        ("at_start", "ended_by"),
+        [
+            pytest.param("", signal.SIGTERM, id="on-request"),
+            pytest.param(
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)", signal.SIGKILL, id="by-force"
+            ),
+        ],
+    )
+    def test_no_process_of_the_reader_survives(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        at_start: str,
+        ended_by: signal.Signals,
+    ) -> None:
+        """A survivor would hold the NFLOG group, and no other reader could take it."""
+        script = tmp_path / "head.py"
+        reader_proper = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
+        script.write_text(
+            f"import signal, subprocess, sys\n{at_start}\n"
+            f"subprocess.run([sys.executable, '-c', {reader_proper!r}])\n"
+        )
+        monkeypatch.setattr(simple_clearance, "reader_script_path", lambda: script)
+        monkeypatch.setattr(simple_clearance, "_READER_EXIT_TIMEOUT_S", 0.3)
+        session = _session(tmp_path)
+        head = session._spawn_reader()
+        command_line = Path(f"/proc/{int(head.stdout.readline())}/cmdline")
+        assert command_line.read_bytes()
 
-    def test_running_process_gets_sigterm_then_sigkill(self) -> None:
-        session = _make_session()
-        reader = mock.MagicMock()
-        reader.poll.side_effect = [None, None, None]
-        reader.wait.side_effect = subprocess.TimeoutExpired(cmd="", timeout=2)
-        session._shutdown_reader(reader)
-        reader.terminate.assert_called_once()
-        reader.kill.assert_called_once()
+        session._shutdown_reader(head)
 
-    def test_terminated_after_wait_no_sigkill(self) -> None:
-        session = _make_session()
-        reader = mock.MagicMock()
-        reader.poll.side_effect = [None, 0]
-        session._shutdown_reader(reader)
-        reader.terminate.assert_called_once()
-        reader.kill.assert_not_called()
+        assert head.returncode == -ended_by
+        # Until it is reaped, a process that has ended still has the file, but it is empty.
+        assert not command_line.exists() or not command_line.read_bytes()
 
 
 # ── Signal handling ──────────────────────────────────────────────────
 
 
 class TestSignalHandling:
-    """Stop handler sets the flag; install wires SIGINT + SIGTERM to it."""
+    """Stop handler sets the flag; install wires every way to leave to it."""
 
     def test_on_stop_signal_sets_flag(self) -> None:
         session = _make_session()
@@ -430,18 +482,18 @@ class TestSignalHandling:
         session._on_stop_signal(2, None)
         assert session._stop_requested is True
 
-    def test_install_signal_handlers_registers_both(self) -> None:
+    def test_install_signal_handlers_registers_each(self) -> None:
+        """Ctrl-C, a request to end, and a terminal that closes."""
         session = _make_session()
         installed: list[int] = []
         with mock.patch.object(
             simple_clearance.signal, "signal", side_effect=lambda sig, _h: installed.append(sig)
         ):
             session._install_signal_handlers()
-        assert simple_clearance.signal.SIGINT in installed
-        assert simple_clearance.signal.SIGTERM in installed
+        assert installed == [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
 
 
-# ── Read-into-buffer + nonblocking ───────────────────────────────────
+# ── Read-into-buffer ─────────────────────────────────────────────────
 
 
 class TestReadIntoBuffer:
@@ -457,27 +509,8 @@ class TestReadIntoBuffer:
             buf, eof = simple_clearance._read_into_buffer(fd=3, buf="head")
         assert (buf, eof) == ("headx\n", False)
 
-    def test_oserror_returns_buf_unchanged(self) -> None:
+    def test_a_failed_read_is_the_end_of_the_stream(self) -> None:
+        """A terminal that is gone stays readable, and every read of it fails."""
         with mock.patch.object(simple_clearance.os, "read", side_effect=OSError):
             buf, eof = simple_clearance._read_into_buffer(fd=3, buf="head")
-        assert (buf, eof) == ("head", False)
-
-
-class TestSetNonblocking:
-    """``_set_nonblocking`` flips O_NONBLOCK on a real file descriptor."""
-
-    def test_flips_o_nonblock_on_real_fd(self) -> None:
-        """Take a pipe read-end, flip the flag, and verify via F_GETFL."""
-        import fcntl
-        import os
-
-        r, w = os.pipe()
-        try:
-            before = fcntl.fcntl(r, fcntl.F_GETFL)
-            assert not (before & os.O_NONBLOCK)
-            simple_clearance._set_nonblocking(r)
-            after = fcntl.fcntl(r, fcntl.F_GETFL)
-            assert after & os.O_NONBLOCK
-        finally:
-            os.close(r)
-            os.close(w)
+        assert (buf, eof) == ("head", True)

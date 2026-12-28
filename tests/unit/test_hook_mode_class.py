@@ -568,6 +568,38 @@ def test_a_deny_that_nft_refuses_is_an_error_with_the_deny_on_record(
 
 
 @pytest.mark.parametrize(
+    ("owner", "step"),
+    [
+        pytest.param(StateBundle, "overlay_set", id="the-overlay"),
+        pytest.param(HookMode, "_write_ruleset", id="the-ruleset"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("verb", "target"),
+    [
+        pytest.param("deny_ip", (TEST_IP1,), id="an-address"),
+        pytest.param("deny_domain", (TEST_DOMAIN, [TEST_IP1]), id="a-name"),
+    ],
+)
+def test_a_deny_that_cannot_be_written_still_closes_the_running_container(
+    make_hook_mode: HookModeHarnessFactory, verb: str, target: tuple, owner: type, step: str
+) -> None:
+    """nft needs no file, so a full disk keeps nothing open that the operator closed."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.LOOKUP)
+    bundle.overlay_set("-", TEST_IP2)
+
+    with (
+        mock.patch.object(owner, step, side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        getattr(harness.mode, verb)("test-ctr", *target)
+
+    assert _deny_swaps(harness) == [_deny_swap(TEST_IP1, TEST_IP2)]
+    harness.audit.log_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("posture", "denied"),
     [
         pytest.param(ShieldState.OFFLINE, True, id="stopped"),
@@ -1075,6 +1107,34 @@ def test_lift_deny_that_dnsmasq_does_not_follow_leaves_the_deny_and_can_be_repea
     reload_dnsmasq.assert_called_once()
     assert bundle.read_denied_ips() == set()
     harness.audit.log_event.assert_called_once()
+
+
+def test_a_failed_lift_leaves_an_allow_that_came_in_between(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """dnsmasq reloads outside the lock, so another verdict can land before the reload fails."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_STATIC)
+    for target in (LAN_HOST, TEST_IP1, LAN_DOMAIN):
+        bundle.overlay_set("-", target)
+    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST} {TEST_IP1}\n")
+    _replayed(harness, bundle)
+
+    def another_allow(*_args: object) -> None:
+        harness.mode.allow_ip("test-ctr", TEST_IP1)
+        raise RuntimeError("dnsmasq dead")
+
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=another_allow),
+        pytest.raises(RuntimeError, match=f"^the deny of {LAN_DOMAIN} stays"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST, TEST_IP1])
+
+    assert bundle.policy_live.read_text() == f"+{TEST_IP1}\n-{LAN_HOST}\n-{LAN_DOMAIN}\n"
+    assert bundle.read_denied_ips() == {LAN_HOST}
+    assert _deny_swaps(harness)[-1] == _deny_swap(LAN_HOST)
 
 
 @pytest.mark.parametrize(
