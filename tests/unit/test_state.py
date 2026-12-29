@@ -584,12 +584,16 @@ def test_a_failed_change_leaves_every_file_as_it_was(
     bundle = _replayable(tmp_path)
     before = _files(bundle)
 
-    with pytest.raises(type(failure)), bundle.undone_on_failure(dnsmasq_conf=True):
-        bundle.lift_live_denies(LAN_DOMAIN)
-        bundle.write_ruleset("as lifted")
-        bundle.override_expiry.write_text("new")
-        bundle.dnsmasq_conf.write_text("new")
-        raise failure
+    def change() -> None:
+        with bundle.undone_on_failure(dnsmasq_conf=True):
+            bundle.lift_live_denies(LAN_DOMAIN)
+            bundle.write_ruleset("as lifted")
+            bundle.override_expiry.write_text("new")
+            bundle.dnsmasq_conf.write_text("new")
+            raise failure
+
+    with pytest.raises(type(failure)):
+        change()
 
     assert _files(bundle) == before
 
@@ -599,9 +603,13 @@ def test_a_failed_change_keeps_the_config_of_a_reload_beside_it(tmp_path: Path) 
     bundle = _replayable(tmp_path)
     bundle.dnsmasq_conf.write_text("before")
 
-    with pytest.raises(OSError), bundle.undone_on_failure(dnsmasq_conf=False):
-        bundle.dnsmasq_conf.write_text("of the other verdict")
-        raise OSError("nft failed")
+    def change() -> None:
+        with bundle.undone_on_failure(dnsmasq_conf=False):
+            bundle.dnsmasq_conf.write_text("of the other verdict")
+            raise OSError("nft failed")
+
+    with pytest.raises(OSError, match="nft failed"):
+        change()
 
     assert bundle.dnsmasq_conf.read_text() == "of the other verdict"
 

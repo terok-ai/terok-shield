@@ -293,12 +293,18 @@ The deny is recorded as a `-` line in the `policy/live` overlay, so it persists
 across `up`/`down` cycles and container restarts and flips any prior allow of
 the same target. The running container takes all addresses of the target into
 its `t20_security_deny` set, or none of them: then the verb fails, and the next
-`up` or `down` applies the deny. Repeating the verb repairs it too. When a file
-cannot be written, on a full disk for example, the verb fails but still closes
-the running container, unless nft fails too and stderr says so. Repeat the deny
-until it succeeds: before that, the next `allow`, `deny`, `up`, `down` or start
-can open the container again. A stopped container applies the deny at its next
-start.
+`up` or `down` applies the deny. Repeating the verb repairs it too. A stopped
+container applies the deny at its next start.
+
+When a file cannot be written, on a full disk for example, the verb fails but
+still closes the running container, unless nft fails too and stderr says so.
+Repeat the deny until it succeeds. What opens the container again before that
+depends on the file:
+
+- `policy/live`: the deny is not on record. The next `allow`, `deny`, `up`,
+  `down` or start drops it.
+- `ruleset.nft`: the deny is on record, and `up` and `down` keep it. Only a
+  plain `podman start` replays the ruleset from before the deny.
 
 Every tier records the name as well as its addresses. A project allow of
 that name loses its [pins](../security.md#the-pinned-allow) immediately.

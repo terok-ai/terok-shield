@@ -570,9 +570,6 @@ class ReaderSession:
         poison the 30-s window when the write fails (hub restarted,
         socket unreachable, …), silently suppressing retries even
         though the operator never saw a popup for the first attempt.
-        The window belongs to one connection: whoever listens next knows
-        none of the requests, so the next refusal of each destination goes
-        out at once.
 
         Audit dedup is independent (``_last_audit``): it's marked
         whenever the JSONL append succeeds, regardless of whether the
@@ -614,14 +611,8 @@ class ReaderSession:
         dossier = self._resolve_dossier()
         if audit_fresh and self._append_audit_record(event, domain, dossier):
             self._last_audit[dedup_key] = now
-        if emit_fresh:
-            request_id = f"{self._request_nonce}:{self._next_id}"
-            self._next_id += 1
-            hub = self._emitter.connection
-            if self._emit_connection_blocked(event, domain, request_id, dossier):
-                if self._emitter.connection is not hub:
-                    self._last_emit.clear()
-                self._last_emit[dedup_key] = now
+        if emit_fresh and self._emit_connection_blocked(event, domain, dossier):
+            self._last_emit[dedup_key] = now
 
     def _prune(self, now: float) -> None:
         """Forget dedup keys whose window has passed — at most once per window.
@@ -650,10 +641,14 @@ class ReaderSession:
         self,
         event: _RawPacketEvent,
         domain: str,
-        request_id: str,
         dossier: Dossier,
     ) -> bool:
         """Publish one ``ConnectionBlocked`` for *event* — caller supplies the domain.
+
+        The wire dedup window belongs to one connection.  Whoever listens at
+        the end of a new one knows none of the earlier requests, so the
+        window starts again and the next refusal of each destination goes
+        out at once.
 
         Audit-vs-wire dedup is split: ``_maybe_emit`` decides
         independently whether each side should fire and tracks them
@@ -664,7 +659,10 @@ class ReaderSession:
         when it was dropped (socket emitter: hub unreachable).  Callers
         use the result to decide whether to mark the wire dedup window.
         """
-        return self._emitter.connection_blocked(
+        request_id = f"{self._request_nonce}:{self._next_id}"
+        self._next_id += 1
+        hub = self._emitter.connection
+        accepted = self._emitter.connection_blocked(
             BlockedEvent(
                 container=self._container,
                 request_id=request_id,
@@ -675,6 +673,9 @@ class ReaderSession:
                 dossier=dossier,
             )
         )
+        if self._emitter.connection is not hub:
+            self._last_emit.clear()
+        return accepted
 
     def _resolve_dossier(self) -> Dossier:
         """Merge the orchestrator's wire-dossier JSON file into the static floor.

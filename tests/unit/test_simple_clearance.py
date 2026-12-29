@@ -370,12 +370,13 @@ class TestSession:
                 "_prompt_head",
                 lambda _session: reader.sendall(_event().encode()),
             )
+        session = _session(tmp_path)
         place.path.unlink()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
             hub.bind(str(place.path))
             hub.listen()
             with pytest.raises(RuntimeError, match="answer them there"):
-                _session(tmp_path).run(place)
+                session.run(place)
 
 
 # ── Event handling ────────────────────────────────────────────────────
