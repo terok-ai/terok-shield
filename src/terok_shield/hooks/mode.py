@@ -1462,15 +1462,24 @@ class HookMode:
                 + ("" if live else "; at next start"),
             )
         if live and not is_ip(target):
-            try:
-                self._sync_dns_plane(container, sd, strict=True)
-            except (RuntimeError, ExecError, OSError) as exc:
-                raise RuntimeError(
-                    f"the deny of {target} is lifted by address, but dnsmasq could not reload: "
-                    f"{exc}; to resolve the name again, run shield up, and restart the container "
-                    "if that does not help"
-                ) from exc
+            self._drop_lifted_sinkhole(container, sd, target)
         return posture
+
+    def _drop_lifted_sinkhole(self, container: str, sd: Path, name: str) -> None:
+        """Reload dnsmasq without the sinkhole of *name*, whose deny is lifted by address.
+
+        Raises:
+            RuntimeError: When dnsmasq cannot reload.  It says how to resolve
+                the name again.
+        """
+        try:
+            self._sync_dns_plane(container, sd, strict=True)
+        except (RuntimeError, ExecError, OSError) as exc:
+            raise RuntimeError(
+                f"the deny of {name} is lifted by address, but dnsmasq could not reload: {exc}; "
+                "to resolve the name again, run shield up, and restart the container if that "
+                "does not help"
+            ) from exc
 
     def _record(
         self, container: str, bundle: StateBundle, action: Action, targets: Sequence[str]
