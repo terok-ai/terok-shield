@@ -1427,8 +1427,9 @@ class HookMode:
                 container runs, when a file cannot be written, or when nft
                 cannot swap the running sets.  The deny stays then, in every
                 file and in the running ruleset.  Also, with the deny lifted
-                by address, when dnsmasq cannot reload: the name resolves
-                again after a restart of the container.
+                by address, when dnsmasq cannot reload.  ``shield up`` writes
+                a config that could not be written and loads it.  A dnsmasq
+                that did not come back needs a restart of the container.
         """
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
@@ -1447,9 +1448,11 @@ class HookMode:
                         self._repin(container, bundle, reseed_denies=True)
                     elif live and bundle.read_denied_ips() != denied:
                         self._reseed_denies(container, bundle)
-            except KeyboardInterrupt:  # nft can have taken the lift by then
-                if live:
+            except BaseException as failure:
+                if live and isinstance(failure, KeyboardInterrupt):  # nft can have the lift by then
                     self._repin(container, bundle, reseed_denies=True)
+                if live:  # a reload for another verdict can have read the lift
+                    self._sync_dns_plane(container, sd)
                 raise
             self._audit.log_event(
                 container,
@@ -1463,8 +1466,9 @@ class HookMode:
                 self._sync_dns_plane(container, sd, strict=True)
             except (RuntimeError, ExecError, OSError) as exc:
                 raise RuntimeError(
-                    f"the deny of {target} is lifted by address, but restart the container to "
-                    f"resolve the name again: dnsmasq could not reload: {exc}"
+                    f"the deny of {target} is lifted by address, but dnsmasq could not reload: "
+                    f"{exc}; to resolve the name again, run shield up, and restart the container "
+                    "if that does not help"
                 ) from exc
         return posture
 

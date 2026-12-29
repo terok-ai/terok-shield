@@ -1087,28 +1087,37 @@ def test_an_interrupted_lift_on_a_stopped_container_asks_nft_for_nothing(
     harness.runner.nft_via_nsenter.assert_not_called()
 
 
-def test_a_failed_lift_keeps_the_sinkhole_of_a_deny_beside_it(
+def test_a_failed_lift_reloads_dnsmasq_after_a_reload_that_has_read_the_lift(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:
-    """dnsmasq reloads for the other deny while nft fails here: its config is not ours to undo."""
+    """A reload for another verdict needs no lock, and would leave the name without its sinkhole."""
     config = make_config()
     harness = make_hook_mode(config=config)
     bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
-    bundle.overlay_set("-", LAN_HOST)
-    bundle.dnsmasq_conf.write_text("before")
+    bundle.overlay_set("-", LAN_HOST, LAN_DOMAIN, TEST_DOMAIN2)
+    loaded = []
+    rewrite = harness.mode._reload_dnsmasq
 
-    def fails_beside_a_reload(*_args: object, **_kwargs: object) -> None:
-        bundle.dnsmasq_conf.write_text("with the other sinkhole")
-        raise ExecError(["nft"], 1, "netns gone")
+    def reload(*where: object) -> bool:
+        rewrite(*where)
+        loaded.append(bundle.dnsmasq_conf.read_text())
+        return True
 
-    harness.runner.nft_via_nsenter.side_effect = fails_beside_a_reload
+    def refuses_beside_a_reload(*_args: object, **_kwargs: object) -> None:
+        reload("test-ctr", config.state_dir)
+        raise _NFT_REFUSED
+
+    reload("test-ctr", config.state_dir)
+    harness.runner.nft_via_nsenter.side_effect = refuses_beside_a_reload
     with (
-        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.UP),
+        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=reload),
         pytest.raises(RuntimeError, match="the same allow can be repeated"),
     ):
-        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
 
-    assert bundle.dnsmasq_conf.read_text() == "with the other sinkhole"
+    assert [f"/{LAN_DOMAIN}/" in conf for conf in loaded] == [True, False, True]
+    assert all(f"/{TEST_DOMAIN2}/" in conf for conf in loaded)
 
 
 @pytest.mark.parametrize(
@@ -1199,8 +1208,9 @@ def test_a_lift_that_dnsmasq_does_not_follow_holds_by_address(
         mock.patch.object(HookMode, "_sync_dns_plane", side_effect=_reload),
         pytest.raises(
             RuntimeError,
-            match=f"^the deny of {LAN_DOMAIN} is lifted by address, but restart the container to "
-            "resolve the name again: dnsmasq could not reload: dnsmasq dead$",
+            match=f"^the deny of {LAN_DOMAIN} is lifted by address, but dnsmasq could not reload: "
+            "dnsmasq dead; to resolve the name again, run shield up, and restart the container "
+            "if that does not help$",
         ),
     ):
         harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])

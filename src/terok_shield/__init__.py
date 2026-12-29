@@ -513,8 +513,8 @@ class Shield:
                 put back the pinned allow that a deny of the name took.  When
                 a file or nft cannot follow the lift of a deny, the deny stays
                 and the same allow can be repeated.  When dnsmasq cannot, the
-                deny is lifted by address, and the name resolves again after a
-                restart of the container.
+                deny is lifted by address, and the error says how to resolve
+                the name again.
                 When any other file cannot be written, the allow is not
                 complete, and a repeat completes it.
         """

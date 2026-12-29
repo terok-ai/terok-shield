@@ -214,10 +214,11 @@ stays refused while your `deny` holds it. The allow takes that deny back and
 grants nothing: the host is as reachable as it was before the deny. The verb
 says so and exits zero, and the audit log records `deny_lifted`. When a file
 cannot be written or nft fails, the deny stays and you can repeat the allow.
-When only dnsmasq fails to reload, the verb fails with the deny lifted: restart
-the container to resolve the name again. The lift takes back the
-deny of the target it is given: lift the deny of a name by that name, and the
-deny of a range by that range. With no such deny, the allow is refused as above.
+When only dnsmasq fails to reload, the verb fails with the deny lifted. To
+resolve the name again, run `up`, and restart the container if that does not
+help. The lift takes back the deny of the target it is given: lift the deny of
+a name by that name, and the deny of a range by that range. With no such deny,
+the allow is refused as above.
 
 **The security tier is not yours to flip.** A target the t20 security tier
 denies — a vault-relayed provider host the orchestrator keeps the agent from
@@ -301,8 +302,8 @@ still closes the running container, unless nft fails too and stderr says so.
 Repeat the deny until it succeeds. What opens the container again before that
 depends on the file:
 
-- `policy/live`: the deny is not on record. The next `allow`, `deny`, `up`,
-  `down` or start drops it.
+- `policy/live`: the deny is not on record. The next `up`, `down` or start
+  drops it, and so does the next verdict on another target.
 - `ruleset.nft`: the deny is on record, and `up` and `down` keep it. Only a
   plain `podman start` replays the ruleset from before the deny.
 

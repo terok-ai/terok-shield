@@ -16,7 +16,6 @@ starts later.  A container whose reader does not run gets it back first.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import select
@@ -145,7 +144,7 @@ class ClearanceSession:
         print("Watching for blocked connections... (Ctrl-C to stop)\n", flush=True)
         typed = ""
         partial: dict[socket.socket, str] = {}
-        with contextlib.ExitStack() as connections:
+        try:
             while not self._stop_requested:
                 readable, _, _ = select.select([sys.stdin, place.listener, *partial], [], [], 0.5)
                 self._check_events_can_come(place, idle=not readable)
@@ -153,15 +152,21 @@ class ClearanceSession:
                 if sys.stdin in readable:
                     typed = self._drain_stdin(sys.stdin.fileno(), typed)
                 if place.listener in readable:
-                    partial[connections.enter_context(place.listener.accept()[0])] = ""
+                    partial[place.listener.accept()[0]] = ""
                 self._drain_events(partial, readable)
+        finally:
+            for connection in partial:
+                connection.close()
 
     def _check_events_can_come(self, place: HubPlace, *, idle: bool) -> None:
         """Raise when another listener has *place*, or when there is no reader to connect to it.
 
         A reader that has ended counts only once the session is *idle*: what
-        it sent before is still to be read.
+        it sent before is still to be read.  Neither counts once the operator
+        has ended the session.
         """
+        if self._stop_requested:
+            return
         if not place.is_held:
             reason = _answered_elsewhere(self._container)
         elif idle and not _reader_runs(self._state_dir, self._container_id):
@@ -192,13 +197,13 @@ class ClearanceSession:
         *partial* loses a connection that has ended.
         """
         for connection in partial.keys() & readable:
-            buf, eof = _read_into_buffer(connection.fileno(), partial.pop(connection))
+            buf, eof = _read_into_buffer(connection.fileno(), partial[connection])
             for line in _drain_lines(buf):
                 self._handle_reader_event(line)
+            partial[connection] = _tail_partial(buf)
             if eof:
+                del partial[connection]
                 connection.close()
-            else:
-                partial[connection] = _tail_partial(buf)
 
     def _handle_reader_event(self, line: str) -> None:
         """Enqueue a pending event and prompt if it's the head of the queue.

@@ -74,7 +74,8 @@ def main() -> None:
 def _bridge_main(oci: dict, sd: Path, stage: str, log_path: Path) -> None:
     """Dispatch by stage — spawn at createRuntime, reap at poststop."""
     if stage == "poststop":
-        _reap_reader(sd)
+        with _one_hook_at_a_time(sd):
+            _reap_reader(sd)
         return
     if stage != "createRuntime":
         _oci_state.log(f"terok-shield bridge hook: unknown stage {stage!r}", log_path)
@@ -93,17 +94,18 @@ def _bridge_main(oci: dict, sd: Path, stage: str, log_path: Path) -> None:
     # they need to resolve dossiers for their hub events.  Spawn is the
     # costly step; the file write is one syscall and soft-fails on its own.
     _oci_state.persist_meta_path(sd, dossier.get("meta_path", ""))
-    with _starting_alone(sd):
+    with _one_hook_at_a_time(sd):
         _spawn_reader(sd, container_id, dossier, full_container_id)
 
 
 @contextlib.contextmanager
-def _starting_alone(sd: Path) -> Iterator[None]:
-    """Let one hook at a time look for the reader of *sd*, start it, and record it.
+def _one_hook_at_a_time(sd: Path) -> Iterator[None]:
+    """Let one hook at a time look for the reader of *sd*, and start or end it.
 
     A ``simple-clearance`` terminal runs this hook too.  Of two readers that
     start at once, only one gets the NFLOG group, and ``reader.pid`` could
-    name the other.
+    name the other.  A container that stops must find the reader that a hook
+    has just started: the next start would take it for its own.
     """
     directory = os.open(sd, os.O_RDONLY)
     try:

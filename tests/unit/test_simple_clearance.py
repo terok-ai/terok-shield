@@ -324,6 +324,19 @@ class TestSession:
 
         assert [pending.dest for pending in session._queue] == [TEST_IP1]
 
+    def test_a_signal_ends_it_also_when_the_reader_ends_with_it(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        keyboard: FileIO,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The operator has left, so the missing reader is no failure."""
+        monkeypatch.setattr(simple_clearance, "_reader_runs", lambda *_container: False)
+        threading.Timer(0.1, os.kill, [os.getpid(), signal.SIGTERM]).start()
+
+        _session(tmp_path).run(place)
+
     def test_what_a_reader_sent_before_its_end_is_still_asked(
         self,
         tmp_path: Path,

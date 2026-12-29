@@ -232,20 +232,23 @@ class TestMainSoftFailBranches:
 # ── Reader spawn ──────────────────────────────────────────────────────
 
 
-def test_one_hook_at_a_time_starts_a_reader(tmp_path: Path) -> None:
-    """The second one finds the reader of the first, and leaves ``reader.pid`` alone."""
+@pytest.mark.parametrize(
+    ("stage", "step"), [("createRuntime", "_spawn_reader"), ("poststop", "_reap_reader")]
+)
+def test_one_hook_at_a_time_starts_or_ends_a_reader(tmp_path: Path, stage: str, step: str) -> None:
+    """The second one finds the reader of the first, and ``reader.pid`` names it."""
 
-    def spawn(*_reader: object) -> None:
+    def alone(*_reader: object) -> None:
         directory = os.open(tmp_path, os.O_RDONLY)
         with pytest.raises(BlockingIOError):
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.close(directory)
 
-    with mock.patch.object(reader_hook, "_spawn_reader", side_effect=spawn) as spawned:
+    with mock.patch.object(reader_hook, step, side_effect=alone) as ran:
         reader_hook._bridge_main(
-            {"id": _CONTAINER_ID}, tmp_path, "createRuntime", tmp_path / "hook-error.log"
+            {"id": _CONTAINER_ID}, tmp_path, stage, tmp_path / "hook-error.log"
         )
-    spawned.assert_called_once()
+    ran.assert_called_once()
 
 
 class TestSpawnReader:
