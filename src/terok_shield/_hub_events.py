@@ -21,6 +21,9 @@ selects it.
 
 Fails silent when the hub isn't listening: flipping shield state must
 never be held up by a desktop-side daemon being absent.
+
+The other end of the socket is here too, for the terminal that serves it in
+the place of a hub.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import logging
 import os
 import socket
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from terok_shield._wire_sanitize import sanitize, sanitize_mapping
@@ -90,8 +94,25 @@ def hub_listens(container_id: str) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class HubPlace:
+    """The event socket of one container, for whoever listens there in the place of a hub."""
+
+    listener: socket.socket
+    path: Path
+    inode: int
+
+    @property
+    def is_held(self) -> bool:
+        """Whether new connections come here: no other listener has replaced the socket file."""
+        try:
+            return self.path.stat().st_ino == self.inode
+        except OSError:
+            return False
+
+
 @contextlib.contextmanager
-def listen_as_hub(container_id: str) -> Iterator[socket.socket]:
+def listen_as_hub(container_id: str) -> Iterator[HubPlace]:
     """Listen on the event socket of *container_id* for the block, in the place of a hub.
 
     The container's reader connects as soon as it has an event to report.  A
@@ -105,16 +126,15 @@ def listen_as_hub(container_id: str) -> Iterator[socket.socket]:
     path = _per_container_hub_socket(container_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
-        hub.bind(str(path))
-        own = path.stat().st_ino
-        hub.listen()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        place = HubPlace(listener, path, path.stat().st_ino)
+        listener.listen()
         try:
-            yield hub
+            yield place
         finally:
-            with contextlib.suppress(OSError):
-                if path.stat().st_ino == own:
-                    path.unlink()
+            if place.is_held:
+                path.unlink(missing_ok=True)
 
 
 class HubEventEmitter:

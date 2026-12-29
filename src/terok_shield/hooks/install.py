@@ -132,6 +132,11 @@ class HooksInstaller:
     target_dir: Path = field(default_factory=_default_target_dir)
     """Directory the hook scripts, ballast, and JSON descriptors all live in."""
 
+    @property
+    def reader_entrypoint(self) -> Path:
+        """The installed hook that starts the reader of a container, and ends it."""
+        return self.target_dir / _READER_ENTRYPOINT_NAME
+
     def _receipt(self) -> SetupReceipt:
         """Describe only Shield's own installed hook generation."""
         from ..paths import reader_script_path

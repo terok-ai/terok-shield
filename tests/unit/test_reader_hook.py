@@ -262,7 +262,6 @@ class TestSpawnReader:
             reader_hook._spawn_reader(tmp_path, _SHORT_ID, full_container_id=_CONTAINER_ID)
             assert dict(reader_hook.os.environ) == inherited_env
         popen.assert_called_once()
-        assert "--emit=socket" in popen.call_args.args[0]
         assert f"--container-id={_CONTAINER_ID}" in popen.call_args.args[0]
         assert popen.call_args.kwargs.get("env") is None
         assert (tmp_path / "reader.pid").read_text().strip() == "12345"
@@ -281,7 +280,6 @@ class TestSpawnReader:
         assert cmd[:3] == [sys.executable, "-I", str(reader)]
         assert str(tmp_path) in cmd
         assert _SHORT_ID in cmd
-        assert "--emit=socket" in cmd
         # Default-empty dossier is still serialised so the reader's argparse always sees the flag.
         assert "--annotations={}" in cmd
         # Full UUID flows through so the reader resolves the per-container hub socket.
@@ -450,7 +448,7 @@ class TestIsOurReader:
             + str(reader).encode()
             + b"\x00"
             + str(tmp_path).encode()
-            + b"\x00cccccccccccc\x00--emit=socket\x00--annotations={}\x00"
+            + b"\x00cccccccccccc\x00--annotations={}\x00"
             + b"--container-id="
             + _CONTAINER_ID.encode()
             + b"\x00"
@@ -810,13 +808,13 @@ def test_reader_identity_accepts_custom_interpreter(tmp_path: Path, isolated: bo
     argv = [str(tmp_path / "custom-python")]
     if isolated:
         argv += ["-I"]
-    argv += [str(reader), str(tmp_path), _CONTAINER_ID, "--emit=socket"]
+    argv += [str(reader), str(tmp_path), _CONTAINER_ID]
     with (
         mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
         mock.patch.object(Path, "read_bytes", return_value="\0".join(argv).encode()),
     ):
         assert reader_hook._is_our_reader(42, tmp_path)
-    argv[-1] = "--version"
+    argv.remove(str(tmp_path))
     with (
         mock.patch.object(reader_hook, "_reader_script_path", return_value=reader),
         mock.patch.object(Path, "read_bytes", return_value="\0".join(argv).encode()),

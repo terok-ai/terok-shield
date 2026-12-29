@@ -599,6 +599,59 @@ def test_a_deny_that_cannot_be_written_still_closes_the_running_container(
     harness.audit.log_event.assert_not_called()
 
 
+def test_a_deny_that_cannot_be_written_closes_what_the_project_pins_for_the_name_too(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The name can have moved since the launch that pinned it."""
+    harness, _bundle = _pinning_a_name(make_hook_mode, make_config)
+
+    with (
+        mock.patch.object(StateBundle, "overlay_set", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        harness.mode.deny_domain("test-ctr", LAN_DOMAIN, [RFC1918_HOST])
+
+    assert _stdins(harness) == [_deny_swap(LAN_HOST, RFC1918_HOST)]
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        pytest.param("policy_live", id="the-overlay"),
+        pytest.param("live_deny_resolved", id="the-cache"),
+    ],
+)
+def test_a_deny_closes_the_running_container_also_when_the_bundle_cannot_be_read(
+    make_hook_mode: HookModeHarnessFactory, damaged: str
+) -> None:
+    """Without the other denies there is no set to swap in, so the address joins the running one."""
+    harness = make_hook_mode()
+    bundle = _launched(harness.config.state_dir, DnsTier.LOOKUP)
+    getattr(bundle, damaged).write_bytes(b"\xff")
+
+    with pytest.raises(ValueError):
+        harness.mode.deny_ip("test-ctr", TEST_IP1)
+
+    assert _stdins(harness) == [add_deny_elements_dual([TEST_IP1])]
+
+
+def test_an_allow_that_cannot_be_recorded_leaves_the_running_sets_alone(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """nft has the allow by then, and a repeat records it."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.LOOKUP)
+
+    with (
+        mock.patch.object(StateBundle, "overlay_set", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        harness.mode.allow_ip("test-ctr", TEST_IP1)
+
+    (granted,) = _stdins(harness)
+    assert granted.endswith(_deny_swap())
+
+
 @pytest.mark.parametrize(
     ("posture", "denied"),
     [
@@ -1049,92 +1102,37 @@ def test_lift_deny_of_an_address_leaves_dnsmasq_alone(
     sync.assert_not_called()
 
 
-def test_lift_deny_that_dnsmasq_does_not_follow_takes_the_pin_back_out(
+def test_a_lift_that_dnsmasq_does_not_follow_holds_by_address(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:
-    """A pin can hold an address the denied name moved to, which the deny set never held."""
+    """dnsmasq reloads outside the lock, where other verdicts land, so there is no way back."""
     harness, bundle = _pinning_a_name(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
-    bundle.overlay_set("-", LAN_DOMAIN)
+    bundle.overlay_set("-", LAN_HOST, LAN_DOMAIN)
 
-    with (
-        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
-        mock.patch.object(HookMode, "_sync_dns_plane", side_effect=RuntimeError("dnsmasq dead")),
-        pytest.raises(RuntimeError, match=f"^the deny of {LAN_DOMAIN} stays"),
-    ):
-        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
-
-    pinned = [stdin for stdin in _stdins(harness) if stdin.startswith(flush_pinned_sets())]
-    assert [LAN_HOST in stdin for stdin in pinned] == [True, False]
-
-
-def test_lift_deny_that_dnsmasq_does_not_follow_leaves_the_deny_and_can_be_repeated(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
-) -> None:
-    """The deny is back in the bundle, in the running set and in the config on disk.
-
-    A reload can fail with the new config written.  A repeated lift compares
-    the policy with the file, so the file must say what the bundle says.
-    """
-    config = make_config()
-    harness = make_hook_mode(config=config)
-    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
-    bundle.overlay_set("-", LAN_HOST)
-    bundle.overlay_set("-", LAN_DOMAIN)
-    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST} {RFC1918_HOST}\n")
-    _replayed(harness, bundle)
-
-    def lift() -> ShieldState | None:
-        return harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
-
-    with (
-        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
-        mock.patch.object(dnsmasq, "_read_pid", side_effect=RuntimeError("dnsmasq dead")),
-    ):
-        with pytest.raises(
-            RuntimeError, match=f"^the deny of {LAN_DOMAIN} stays.*can be repeated.*dnsmasq dead"
-        ):
-            lift()
-
-        assert bundle.read_denied_ips() == {LAN_HOST, RFC1918_HOST}
-        assert _deny_swaps(harness) == [_deny_swap(), _deny_swap(LAN_HOST, RFC1918_HOST)]
-        assert LAN_HOST in bundle.ruleset.read_text()
-        assert _sinkhole(LAN_DOMAIN) in bundle.dnsmasq_conf.read_text()
-        harness.audit.log_event.assert_not_called()
-
-        with mock.patch.object(HookMode, "_reload_dnsmasq", return_value=True) as reload_dnsmasq:
-            assert lift() is ShieldState.UP
-
-    reload_dnsmasq.assert_called_once()
-    assert bundle.read_denied_ips() == set()
-    harness.audit.log_event.assert_called_once()
-
-
-def test_a_failed_lift_leaves_an_allow_that_came_in_between(
-    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
-) -> None:
-    """dnsmasq reloads outside the lock, so another verdict can land before the reload fails."""
-    config = make_config()
-    harness = make_hook_mode(config=config)
-    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_STATIC)
-    for target in (LAN_HOST, TEST_IP1, LAN_DOMAIN):
-        bundle.overlay_set("-", target)
-    bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST} {TEST_IP1}\n")
-    _replayed(harness, bundle)
-
-    def another_allow(*_args: object) -> None:
-        harness.mode.allow_ip("test-ctr", TEST_IP1)
+    def _reload(*_args: object, **_kwargs: object) -> None:
+        assert not _lock_held(bundle)
         raise RuntimeError("dnsmasq dead")
 
     with (
         mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
-        mock.patch.object(HookMode, "_reload_dnsmasq", side_effect=another_allow),
-        pytest.raises(RuntimeError, match=f"^the deny of {LAN_DOMAIN} stays"),
+        mock.patch.object(HookMode, "_sync_dns_plane", side_effect=_reload),
+        pytest.raises(
+            RuntimeError,
+            match=f"^the deny of {LAN_DOMAIN} is lifted by address, but dnsmasq could not reload "
+            "to resolve the name again: dnsmasq dead$",
+        ),
     ):
-        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST, TEST_IP1])
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
 
-    assert bundle.policy_live.read_text() == f"+{TEST_IP1}\n-{LAN_HOST}\n-{LAN_DOMAIN}\n"
-    assert bundle.read_denied_ips() == {LAN_HOST}
-    assert _deny_swaps(harness)[-1] == _deny_swap(LAN_HOST)
+    assert bundle.policy_live.read_text() == ""
+    assert _stdins(harness) == [_LIFT_WITH_ITS_PIN + _PORT_SEED]
+    harness.audit.log_event.assert_called_once()
+
+
+def _bundle_files(bundle: StateBundle) -> dict[Path, bytes]:
+    """The content of every file of *bundle* but its lock."""
+    files = {path for path in bundle.state_dir.rglob("*") if path.is_file()}
+    return {path: path.read_bytes() for path in files - {bundle.change_lock}}
 
 
 @pytest.mark.parametrize(
@@ -1144,88 +1142,106 @@ def test_a_failed_lift_leaves_an_allow_that_came_in_between(
         pytest.param(OSError("No such file or directory: netns gone"), id="nft-does-not-run"),
     ],
 )
-@pytest.mark.parametrize("failing", ["deny", "pinned"])
-def test_lift_deny_that_nft_refuses_leaves_the_deny_and_can_be_repeated(
+@pytest.mark.parametrize("pinned", [False, True], ids=["no-pin", "pin"])
+def test_a_lift_that_nft_refuses_changes_nothing_and_can_be_repeated(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
     failure: Exception,
-    failing: str,
+    pinned: bool,
 ) -> None:
-    """Whichever swap fails, the deny is back on record and in the running set."""
+    """The running sets take the lift in one transaction, so nothing of it is left in them."""
     config = make_config()
     harness = make_hook_mode(config=config)
     bundle = _launched(config.state_dir, DnsTier.LOOKUP)
-    bundle.write_tier("project_allow", f"+{LAN_HOST}\n")
+    bundle.write_tier("project_allow", f"+{LAN_HOST}\n" if pinned else "")
     bundle.overlay_set("-", LAN_HOST)
     _replayed(harness, bundle)
-    harness.runner.nft_via_nsenter.side_effect = {
-        "deny": [failure, failure],
-        "pinned": ["", failure, ""],
-    }[failing]
+    before = _bundle_files(bundle)
+    swap, sets = (_LIFT_WITH_ITS_PIN, "pinned sets") if pinned else (_deny_swap(), "deny set")
+    harness.runner.nft_via_nsenter.side_effect = failure
 
     with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
         with pytest.raises(
             RuntimeError,
-            match=f"^the deny of {LAN_HOST} stays.*can be repeated.*could not swap the {failing} "
-            "sets? of test-ctr's running ruleset.*netns gone",
+            match=f"^the deny of {LAN_HOST} stays.*can be repeated.*could not swap the {sets} "
+            "of test-ctr's running ruleset.*netns gone",
         ):
             harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
 
-        assert bundle.policy_live.read_text() == f"-{LAN_HOST}\n"
-        assert LAN_HOST in bundle.ruleset.read_text()
-        assert _stdins(harness)[-1] == _deny_swap(LAN_HOST)
+        assert _bundle_files(bundle) == before
+        assert _stdins(harness) == [swap]
         harness.audit.log_event.assert_not_called()
 
         harness.runner.nft_via_nsenter.side_effect = None
         assert harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST]) is ShieldState.UP
 
     assert bundle.policy_live.read_text() == ""
-    assert _stdins(harness)[-2:] == [_deny_swap(), flush_pinned_sets() + _LAN_HOST_SEED]
+    assert _stdins(harness) == [swap, swap]
     harness.audit.log_event.assert_called_once()
 
 
-@pytest.mark.parametrize("posture", [ShieldState.UP, ShieldState.OFFLINE])
+def test_a_lift_on_a_table_from_before_the_pinned_allow_empties_the_deny_set_alone(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The next rebuild brings the pinned sets, and seeds them from the bundle."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST, LAN_DOMAIN)
+    harness.runner.nft_via_nsenter.side_effect = [_NO_SUCH_SET, ""]
+
+    with mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP):
+        posture = harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert posture is ShieldState.UP
+    assert bundle.policy_live.read_text() == ""
+    assert _stdins(harness) == [_LIFT_WITH_ITS_PIN + _PORT_SEED, _deny_swap()]
+
+
 @pytest.mark.parametrize(
     "failure", [OSError("disk full"), RuntimeError("disk full")], ids=["os-error", "runtime-error"]
 )
 @pytest.mark.parametrize(
-    ("owner", "step"),
+    ("owner", "step", "posture"),
     [
-        pytest.param(StateBundle, "lift_live_denies", id="the-overlay"),
-        pytest.param(HookMode, "_write_ruleset", id="the-ruleset"),
+        pytest.param(StateBundle, "lift_live_denies", ShieldState.UP, id="the-overlay"),
+        pytest.param(HookMode, "_write_ruleset", ShieldState.UP, id="the-ruleset"),
+        pytest.param(HookMode, "_write_ruleset", ShieldState.OFFLINE, id="the-next-ruleset"),
+        pytest.param(dnsmasq, "rewrite_config", ShieldState.OFFLINE, id="the-next-config"),
     ],
 )
-def test_lift_deny_that_cannot_write_the_bundle_leaves_the_deny_and_can_be_repeated(
+def test_a_lift_that_cannot_be_written_changes_nothing_and_can_be_repeated(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
-    owner: type,
+    owner: object,
     step: str,
     failure: Exception,
     posture: ShieldState,
 ) -> None:
-    """The deny is on record again even when the ruleset cannot be written a second time either."""
+    """Whichever file fails, those written before it go back, and nft is not asked."""
     config = make_config()
     harness = make_hook_mode(config=config)
-    bundle = _launched(config.state_dir, DnsTier.LOOKUP)
-    bundle.overlay_set("-", LAN_HOST)
-    bundle.overlay_set("-", LAN_DOMAIN)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_STATIC)
+    bundle.overlay_set("-", LAN_HOST, LAN_DOMAIN)
     bundle.live_deny_resolved.write_text(f"{LAN_DOMAIN} {LAN_HOST} {RFC1918_HOST}\n")
     _replayed(harness, bundle)
+    before = _bundle_files(bundle)
 
     def lift() -> ShieldState | None:
         return harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
 
-    with mock.patch.object(HookMode, "confirmed_posture", return_value=posture):
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", return_value=posture),
+        mock.patch.object(HookMode, "_sync_dns_plane"),
+    ):
         with (
             mock.patch.object(owner, step, side_effect=failure),
             pytest.raises(
-                RuntimeError, match=f"^the deny of {LAN_DOMAIN} stays.*can be repeated.*disk full$"
+                RuntimeError, match=f"^the deny of {LAN_DOMAIN} stays.*can be repeated: disk full$"
             ),
         ):
             lift()
 
-        assert bundle.read_denied_ips() == {LAN_HOST, RFC1918_HOST}
-        assert LAN_HOST in bundle.ruleset.read_text()
+        assert _bundle_files(bundle) == before
+        harness.runner.nft_via_nsenter.assert_not_called()
         harness.audit.log_event.assert_not_called()
 
         assert lift() is posture
@@ -6079,6 +6095,9 @@ def _pinned_seed(set_name: str, *elements: str) -> str:
 _LAN_HOST_SEED = _pinned_seed("pinned_allow_v4", LAN_HOST)
 _PORT_SEED = _pinned_seed("pinned_port_allow_v4", f"{TEST_IP1} . {PINNED_PORT}")
 
+_LIFT_WITH_ITS_PIN = _deny_swap() + flush_pinned_sets() + _LAN_HOST_SEED
+"""The transaction that lifts the only deny there is, and pins the LAN host again."""
+
 
 @pytest.mark.parametrize("tier", [DnsTier.DNSMASQ_LIVE, DnsTier.LOOKUP])
 def test_authoring_pins_a_lan_host_and_a_port_into_the_ruleset(
@@ -6804,7 +6823,7 @@ def test_a_deny_reports_a_failed_swap_and_a_dnsmasq_that_is_gone_together(
 def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory, tier: DnsTier
 ) -> None:
-    """The deny took the pin by name, so its lift returns it — once the deny set let go."""
+    """The deny took the pin by name, so the transaction that lifts it returns the pin."""
     harness, bundle = _pinning_a_name(make_hook_mode, make_config, tier)
     bundle.overlay_set("-", LAN_HOST)
     bundle.overlay_set("-", LAN_DOMAIN)
@@ -6817,10 +6836,7 @@ def test_lift_deny_puts_the_pin_of_the_name_back_into_the_running_sets(
         harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
 
     assert bundle.policy_live.read_text() == ""
-    assert _stdins(harness) == [
-        _deny_swap(),
-        flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED,
-    ]
+    assert _stdins(harness) == [_LIFT_WITH_ITS_PIN + _PORT_SEED]
 
 
 def test_lift_deny_by_a_name_puts_back_the_pin_of_an_address_that_it_dropped(
@@ -6841,7 +6857,7 @@ def test_lift_deny_by_a_name_puts_back_the_pin_of_an_address_that_it_dropped(
     ):
         harness.mode.lift_deny("test-ctr", TEST_DOMAIN, [TEST_IP1])
 
-    assert _stdins(harness)[-1] == flush_pinned_sets() + _LAN_HOST_SEED + _PORT_SEED
+    assert _stdins(harness) == [_LIFT_WITH_ITS_PIN + _PORT_SEED]
 
 
 def test_lift_deny_of_a_target_without_a_pin_leaves_the_pinned_sets_alone(

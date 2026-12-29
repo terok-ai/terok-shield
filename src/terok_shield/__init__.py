@@ -38,7 +38,7 @@ from .config import (
     ShieldState,
 )
 from .paths import HOOK_ENTRYPOINT_NAME
-from .policy import port_of, validate_project_allow, validate_target
+from .policy import Action, parse_policy, port_of, validate_project_allow, validate_target
 from .state import (
     PrivateRangeRefusal,
     RotationRisk,
@@ -501,8 +501,9 @@ class Shield:
                 mixes grants and learned addresses takes none before a reload.
                 Nothing changed: every deny stays, and nothing is allowed.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
-            ValueError: When the target carries a port: a live allow opens a
-                whole host, and only a project allow is held to a port.
+            ValueError: When the target is no domain, IP or CIDR.  Also when it
+                carries a port: a live allow opens a whole host, and only a
+                project allow is held to a port.
             RuntimeError: When neither the ruleset nor podman says whether the
                 container runs — with nothing changed — or a stopped
                 container's bundle was never prepared by a launch.  A live
@@ -510,10 +511,11 @@ class Shield:
                 Also, on a running container with the addresses already added, when
                 its dnsmasq cannot reload to follow the name, or nft cannot
                 put back the pinned allow that a deny of the name took.  When
-                a file, nft or dnsmasq cannot follow the lift of a deny, the
-                deny stays and the same allow can be repeated.  When any other
-                file cannot be written, the allow is not complete, and a
-                repeat completes it.
+                a file or nft cannot follow the lift of a deny, the deny stays
+                and the same allow can be repeated.  When dnsmasq cannot, the
+                deny is lifted by address, but the name does not resolve yet.
+                When any other file cannot be written, the allow is not
+                complete, and a repeat completes it.
         """
         try:
             return self._allow(container, target)
@@ -531,7 +533,7 @@ class Shield:
         """The steps of [`allow`][terok_shield.Shield.allow]: check, then lift, record or grant."""
         from .run import ExecError
 
-        _refuse_port(target, "allow")
+        _refuse_unusable(target, "+")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
@@ -666,14 +668,15 @@ class Shield:
         and the list is empty.
 
         Raises:
-            ValueError: When the target carries a port: a deny refuses a whole host.
+            ValueError: When the target is no domain, IP or CIDR, or carries a
+                port: a deny refuses a whole host.
             RuntimeError: With the deny on record, when nft cannot swap the
                 running deny set or the pinned sets, or dnsmasq cannot reload
                 to sinkhole the name.  The message says what still holds.
                 When a file cannot be written, the deny is not complete, and a
                 repeat completes it.
         """
-        _refuse_port(target, "deny")
+        _refuse_unusable(target, "-")
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
@@ -898,8 +901,8 @@ class Shield:
         return self.profiles.compose_profiles(names)
 
 
-def _refuse_port(target: str, verb: str) -> None:
-    """Refuse a live *verb* whose *target* carries a port, before anything changes.
+def _refuse_unusable(target: str, action: Action) -> None:
+    """Refuse a *target* that no live verdict can carry, before anything changes.
 
     The live verbs act on a whole host: their sets hold addresses, so a port
     would be dropped and the grant — or the deny — would cover every port of
@@ -907,13 +910,17 @@ def _refuse_port(target: str, verb: str) -> None:
     authoring pins.
 
     Raises:
-        ValueError: Naming the target and where a port does hold.
+        ValueError: Naming the target, and where a port does hold.  Also for
+            text that the runtime overlay could not record.
     """
     if port_of(target) is not None:
+        verb = "allow" if action == "+" else "deny"
         raise ValueError(
             f"{target} carries a port, and a live {verb} acts on a whole host: "
             "a port is enforced on a project allow only"
         )
+    validate_target(target)
+    parse_policy(f"{action}{target}")  # ``localhost`` needs a port
 
 
 # The stable public contract.  Kept deliberately small: a symbol earns

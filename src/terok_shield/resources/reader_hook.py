@@ -171,7 +171,6 @@ def _spawn_reader(
                 str(reader),
                 str(sd),
                 container_id,
-                "--emit=socket",
                 f"--annotations={annotations_json}",
                 f"--container-id={full_container_id}",
             ],
@@ -307,12 +306,7 @@ def _is_our_reader(pid_int: int, sd: Path) -> bool:
     script_bytes = str(_reader_script_path()).encode()
     sd_bytes = str(sd).encode()
     tail = args[2:] if args[1] == b"-I" else args[1:]
-    return (
-        len(tail) >= 4
-        and tail[0] == script_bytes
-        and tail[1] == sd_bytes
-        and b"--emit=socket" in tail[3:]
-    )
+    return tail[:2] == [script_bytes, sd_bytes]
 
 
 #: Absolute path to the NFLOG reader script, baked into the hook by

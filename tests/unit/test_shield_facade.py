@@ -30,6 +30,7 @@ from terok_shield import (
 from terok_shield.dns import dnsmasq
 from terok_shield.hooks.mode import HookMode
 from terok_shield.nft.constants import NFT_TABLE, PASTA_DNS
+from terok_shield.policy import LOCALHOST
 from terok_shield.run import ShieldNeedsSetup
 
 from ..testfs import AUDIT_FILENAME, NFT_BINARY
@@ -451,6 +452,29 @@ def test_allow_and_deny_refuse_a_target_with_a_port(
     harness = make_shield()
 
     with pytest.raises(ValueError, match=f"a live {method} acts on a whole host"):
+        getattr(harness.shield, method)("test-ctr", target)
+
+    harness.dns.resolve_domains.assert_not_called()
+    assert harness.mode.mock_calls == []
+    harness.audit.log_event.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["allow", "deny"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(f"{TEST_DOMAIN}.", id="trailing-dot"),
+        pytest.param(f"{TEST_DOMAIN} # note", id="comment"),
+        pytest.param(LOCALHOST, id="localhost"),
+    ],
+)
+def test_allow_and_deny_refuse_a_target_that_the_overlay_cannot_hold(
+    make_shield: ShieldHarnessFactory, method: str, target: str
+) -> None:
+    """The resolver answers for such a name, so its addresses would be in force without it."""
+    harness = make_shield()
+
+    with pytest.raises(ValueError, match=target):
         getattr(harness.shield, method)("test-ctr", target)
 
     harness.dns.resolve_domains.assert_not_called()

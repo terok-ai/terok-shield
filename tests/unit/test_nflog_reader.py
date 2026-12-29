@@ -15,6 +15,7 @@ import json
 import re
 import socket
 import struct
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 from uuid import UUID
@@ -49,6 +50,7 @@ from ..testnet import (
     TEST_IP3,
     TEST_IP99,
 )
+from .helpers import ends_within
 
 # ── Packet-format helpers (pure constructors for fixtures) ────────────
 
@@ -150,48 +152,6 @@ class TestParseAttrsBoundary:
         """nfa_len smaller than its own header → parser stops, returns what it has."""
         bad = reader._NFA_HDR.pack(2, 0)  # nfa_len < header size
         assert reader._parse_attrs(bad) == {}
-
-
-class TestSelectEmitter:
-    """``_select_emitter`` picks the right emitter for ``--emit``."""
-
-    def test_json_mode_returns_json_emitter(self) -> None:
-        assert isinstance(reader._select_emitter("json"), reader.JsonEmitter)
-
-    def test_default_mode_returns_socket_emitter(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-        assert isinstance(
-            reader._select_emitter("socket", container_id="c" * 64),
-            reader.SocketEmitter,
-        )
-
-    def test_socket_emitter_uses_per_container_path(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """A non-empty ``container_id`` routes the socket emitter at the per-container path.
-
-        The basename uses the 12-char short ID so the path fits within
-        AF_UNIX's 108-byte ``sun_path`` limit.
-        """
-        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-        cid = "cafef00d" * 8
-        emitter = reader._select_emitter("socket", container_id=cid)
-        assert isinstance(emitter, reader.SocketEmitter)
-        assert emitter._path == (
-            tmp_path / EVENTS_RUNTIME_SUBPATH / cid[:12] / INGESTER_SOCKET_FILENAME
-        )
-
-    def test_socket_emitter_uses_explicit_hub_socket(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """An explicit ``hub_socket`` wins over the per-container default."""
-        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-        override = tmp_path / "custom.sock"
-        emitter = reader._select_emitter("socket", container_id="abc", hub_socket=str(override))
-        assert isinstance(emitter, reader.SocketEmitter)
-        assert emitter._path == override
 
 
 class TestParseAnnotations:
@@ -715,56 +675,7 @@ class TestDomainCache:
         assert cache.lookup(TEST_IP2) == DNSMASQ_DOMAIN
 
 
-# ── Emitters ──────────────────────────────────────────────────────────
-
-
-class TestJsonEmitter:
-    """``JsonEmitter`` writes one JSON object per event, one per line."""
-
-    def test_connection_blocked_prints_pending_line(self, capsys: pytest.CaptureFixture) -> None:
-        emitter = reader.JsonEmitter()
-        emitter.connection_blocked(
-            reader.BlockedEvent(
-                container="c1",
-                request_id="c1:1",
-                dest=TEST_IP1,
-                port=443,
-                proto=socket.IPPROTO_TCP,
-                domain=TEST_DOMAIN,
-            )
-        )
-        line = capsys.readouterr().out.strip()
-        payload = json.loads(line)
-        assert payload["type"] == "pending"
-        assert payload["container"] == "c1"
-        assert payload["dest"] == TEST_IP1
-        assert payload["domain"] == TEST_DOMAIN
-        assert payload["dossier"] == {}
-
-    def test_connection_blocked_carries_dossier(self, capsys: pytest.CaptureFixture) -> None:
-        """A non-empty ``dossier`` field lands as a JSON object on the wire."""
-        emitter = reader.JsonEmitter()
-        emitter.connection_blocked(
-            reader.BlockedEvent(
-                container="c1",
-                request_id="c1:1",
-                dest=TEST_IP1,
-                port=443,
-                proto=socket.IPPROTO_TCP,
-                domain=TEST_DOMAIN,
-                dossier={"task": "abc", "container_name": "n1"},
-            )
-        )
-        payload = json.loads(capsys.readouterr().out.strip())
-        assert payload["dossier"] == {"task": "abc", "container_name": "n1"}
-
-    def test_container_lifecycle_prints_own_types(self, capsys: pytest.CaptureFixture) -> None:
-        emitter = reader.JsonEmitter()
-        emitter.container_started("c1")
-        emitter.container_exited("c1", reason="poststop")
-        lines = capsys.readouterr().out.strip().splitlines()
-        types = [json.loads(line)["type"] for line in lines]
-        assert types == ["container_started", "container_exited"]
+# ── Emitter ───────────────────────────────────────────────────────────
 
 
 class TestSocketEmitter:
@@ -905,12 +816,35 @@ class TestSocketEmitter:
         fake_sock.close.assert_called_once()
         emitter.close()  # idempotent
 
+    def test_a_hub_that_hangs_does_not_hold_the_reader(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A suspended terminal keeps its connection, and takes nothing from it any more."""
+        monkeypatch.setattr(reader, "_IO_TIMEOUT_S", 0.05)
+        path = tmp_path / READER_EVENTS_SOCK_FILENAME
+        emitter = reader.SocketEmitter(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub, ends_within(20):
+            hub.bind(str(path))
+            hub.listen(0)
+            while emitter.connection_blocked(_blocked()):
+                pass
+        assert emitter.connection is None
+
 
 # ── Session integration ───────────────────────────────────────────────
 
 
+def _blocked() -> reader.BlockedEvent:
+    """Return the block of one connection."""
+    return reader.BlockedEvent(
+        container="c1", request_id="c1:1", dest=TEST_IP1, port=443, proto=6, domain=TEST_DOMAIN
+    )
+
+
 class _RecordingEmitter:
     """Test double that captures every emission in call-order."""
+
+    connection: socket.socket | None = None
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, object]] = []
@@ -1002,6 +936,39 @@ class TestReaderSession:
         session._maybe_emit(raw, now=0.0)
         session._maybe_emit(raw, now=1.0)
         assert emitter.calls == 2
+
+    def test_the_next_hub_is_asked_about_the_same_destination(self, tmp_path: Path) -> None:
+        """The open requests of a hub that ends are gone, long before the dedup window is."""
+        path = tmp_path / READER_EVENTS_SOCK_FILENAME
+        raw = reader._RawPacketEvent(dest=TEST_IP1, port=443, proto=socket.IPPROTO_TCP)
+        emitter = reader.SocketEmitter(path)
+        session = reader.ReaderSession(state_dir=tmp_path, container="c1", emitter=emitter)
+        asked: list[str] = []
+
+        def hubs_come_and_go(_nflog: socket.socket) -> Iterator[list[reader._RawPacketEvent]]:
+            for _ in range(2):
+                path.unlink(missing_ok=True)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+                    hub.bind(str(path))
+                    hub.listen()
+                    yield [raw]
+                    with hub.accept()[0] as connection:
+                        asked.append(json.loads(connection.recv(4096))["dest"])
+                yield []
+            session._stop_requested = True
+            yield []
+
+        kernel, nflog = socket.socketpair()
+        with (
+            kernel,
+            mock.patch.object(reader, "_open_nflog_socket", return_value=nflog),
+            mock.patch.object(reader, "_drain", side_effect=hubs_come_and_go(nflog)),
+            ends_within(20),
+        ):
+            kernel.sendall(b"a packet waits")
+            session.run()
+
+        assert asked == [TEST_IP1, TEST_IP1]
 
     def test_lifecycle_brackets_the_stream(self, tmp_path: Path) -> None:
         recorder = _RecordingEmitter()

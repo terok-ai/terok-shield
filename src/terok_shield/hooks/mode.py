@@ -27,7 +27,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Concatenate
 from urllib.parse import unquote
@@ -1190,11 +1190,14 @@ class HookMode:
             self._record(container, bundle, action, [*denied_ips, domain])
             repin = domain.lower() in bundle.read_effective().pinned_names()
             try:
-                self._reseed_denies(container, bundle, f"{recorded}, {_NEXT_REBUILD}")
-                for ip in denied_ips:
-                    self._audit.log_event(container, "denied", dest=ip, detail=f"target={domain}")
-                if repin:
-                    self._repin(container, bundle, f"{recorded}, {_NEXT_REBUILD}")
+                with _explained(f"{recorded}, {_NEXT_REBUILD}"):
+                    self._reseed_denies(container, bundle)
+                    for ip in denied_ips:
+                        self._audit.log_event(
+                            container, "denied", dest=ip, detail=f"target={domain}"
+                        )
+                    if repin:
+                        self._repin(container, bundle)
             except RuntimeError as exc:
                 nft_failure = exc
         try:
@@ -1380,8 +1383,7 @@ class HookMode:
                 raise refusal
             _refuse_denied_ranges(bundle, granted)
             _refuse_denied_names(bundle, target, granted)
-            for allowed in (*granted, target):
-                bundle.overlay_set("+", allowed)
+            bundle.overlay_set("+", *dict.fromkeys((*granted, target)))
             self._rewrite_replayed_artifacts(sd, dnsmasq_conf=True)
 
     # ── Live operations (lift) ──────────────────────────
@@ -1398,19 +1400,22 @@ class HookMode:
 
         The bundle lets go first, and the files that a plain start replays
         are written again.  On a running container each address that no other
-        deny holds then leaves the deny set, and dnsmasq reloads without the
-        sinkhole of a name.  The set is seeded with what the bundle still
-        denies: an address of the security tier, or of another runtime deny,
-        stays.  When a file, nft or dnsmasq fails, the deny goes back on
-        record (``_deny_again``), so the same allow can be repeated.  Only a
-        lift that succeeds is audited, as ``deny_lifted``.
+        deny holds then leaves the deny set.  The set is seeded with what the
+        bundle still denies: an address of the security tier, or of another
+        runtime deny, stays.
 
         A project allow that the deny named gets its pinned allow back.  The
         deny took it out of the bundle's pins by name
         ([`pinned_entries`][terok_shield.state.EffectivePolicy.pinned_entries]),
         and the deny itself or a rebuild since then took it out of the
         running sets.  So the running pinned sets are seeded with the
-        bundle's (``_repin``).
+        bundle's, in the same nft transaction (``_repin``).
+
+        Up to here a failure changes nothing: nft takes its transaction whole
+        or not at all, and the files go back to what they were
+        ([`undone_on_failure`][terok_shield.state.StateBundle.undone_on_failure]).
+        Then the lift is audited, as ``deny_lifted``, and dnsmasq reloads
+        without the sinkhole of a name.
 
         Returns:
             The posture the container held, OFFLINE for a stopped one, whose
@@ -1419,10 +1424,11 @@ class HookMode:
 
         Raises:
             RuntimeError: When neither the ruleset nor podman says whether the
-                container runs, before anything changes.  Also, with the deny
-                back on record, when a file cannot be written, when nft cannot
-                swap the running deny set or the pinned sets, or when dnsmasq
-                cannot reload to resolve the name again.
+                container runs, when a file cannot be written, or when nft
+                cannot swap the running sets.  The deny stays then, in every
+                file and in the running ruleset.  Also, with the deny lifted
+                by address, when dnsmasq cannot reload to resolve the name
+                again.
         """
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
@@ -1431,86 +1437,65 @@ class HookMode:
                 return None
             posture = self.confirmed_posture(container)
             live = posture is not ShieldState.OFFLINE
-            stays = f"the deny of {target} stays, and the same allow can be repeated"
             denied = bundle.read_denied_ips()
-            answers = read_name_resolution(bundle.live_deny_resolved) or {}
-            try:
+            stays = f"the deny of {target} stays, and the same allow can be repeated"
+            with _explained(stays), bundle.undone_on_failure():
                 bundle.lift_live_denies(target, ips)
                 self._rewrite_replayed_artifacts(sd, dnsmasq_conf=not live)
-            except (RuntimeError, OSError) as exc:
-                self._deny_again(container, bundle, dropped, answers, dnsmasq_conf=not live)
-                raise RuntimeError(f"{stays}: the bundle could not be written: {exc}") from exc
-            if live:
-                try:
-                    if bundle.read_denied_ips() != denied:
-                        self._reseed_denies(container, bundle, stays)
-                    if any(bundle.pins_of(entry.target) for entry in dropped):
-                        self._repin(container, bundle, stays)
-                except RuntimeError:
-                    self._deny_again(container, bundle, dropped, answers)
-                    raise
+                if live and any(bundle.pins_of(entry.target) for entry in dropped):
+                    self._repin(container, bundle, reseed_denies=True)
+                elif live and bundle.read_denied_ips() != denied:
+                    self._reseed_denies(container, bundle)
+            self._audit.log_event(
+                container,
+                "deny_lifted",
+                dest=target,
+                detail=", ".join(entry.target for entry in dropped)
+                + ("" if live else "; at next start"),
+            )
         if live and not is_ip(target):
             try:
                 self._sync_dns_plane(container, sd, strict=True)
             except (RuntimeError, ExecError, OSError) as exc:
-                with bundle.change():
-                    self._deny_again(container, bundle, dropped, answers, dnsmasq_conf=True)
-                    with contextlib.suppress(RuntimeError):
-                        self._repin(container, bundle, stays)
-                raise RuntimeError(f"{stays}: dnsmasq could not reload: {exc}") from exc
-        self._audit.log_event(
-            container,
-            "deny_lifted",
-            dest=target,
-            detail=", ".join(entry.target for entry in dropped)
-            + ("" if live else "; at next start"),
-        )
+                raise RuntimeError(
+                    f"the deny of {target} is lifted by address, but dnsmasq could not reload "
+                    f"to resolve the name again: {exc}"
+                ) from exc
         return posture
-
-    def _deny_again(
-        self,
-        container: str,
-        bundle: StateBundle,
-        dropped: Sequence[PolicyEntry],
-        answers: Mapping[str, Sequence[str]],
-        *,
-        dnsmasq_conf: bool = False,
-    ) -> None:
-        """Put the denies of a failed lift back, in the bundle and in the running deny set.
-
-        *answers* is the deny cache from before the lift
-        ([`restore_live_denies`][terok_shield.state.StateBundle.restore_live_denies]).
-        With *dnsmasq_conf* the config on disk gets its sinkhole back too.  A
-        repeated lift then finds a change to load, also when the failed reload
-        had written the new config.  The record comes first, so the deny is
-        back on it even when the files or the running set cannot follow.
-        """
-        bundle.restore_live_denies(dropped, answers)
-        with contextlib.suppress(RuntimeError, OSError):
-            self._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=dnsmasq_conf)
-        with contextlib.suppress(ExecError, OSError):
-            self._swap_deny_set(container, bundle.read_denied_ips())
 
     def _record(
         self, container: str, bundle: StateBundle, action: Action, targets: Sequence[str]
     ) -> None:
-        """Record *action* for each of *targets* in the overlay and in the ruleset a start replays.
+        """Record *action* for all of *targets* in the overlay and in the ruleset a start replays.
 
-        A deny that cannot be written still closes the running container, as
-        far as nft can, before the failure is raised.
+        A deny that cannot be recorded still closes the running container
+        (``_close``), before the failure is raised.
         """
         try:
-            for target in targets:
-                bundle.overlay_set(action, target)
+            bundle.overlay_set(action, *targets)
             self._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
-        except (RuntimeError, OSError):
+        except (RuntimeError, OSError, ValueError):
             if action == "-":
-                with contextlib.suppress(ExecError, OSError):
-                    denied = bundle.read_denied_ips().union(filter(is_ip, targets))
-                    self._swap_deny_set(container, denied)
+                self._close(container, bundle, targets)
             raise
 
-    def _reseed_denies(self, container: str, bundle: StateBundle, holds: str) -> None:
+    def _close(self, container: str, bundle: StateBundle, targets: Sequence[str]) -> None:
+        """Deny *targets* in the running ruleset alone, as far as nft can.
+
+        That covers what the project tier pins for them too.  When the bundle
+        cannot be read either, their own addresses are all there is to add.
+        """
+        addresses = set(filter(is_ip, targets))
+        try:
+            pins = [pin for target in targets for pin in bundle.pins_of(target)]
+            addresses.update(address for pin in pins for address in pin.addresses)
+            stdin = _deny_set_swap(bundle.read_denied_ips() | addresses)
+        except (OSError, ValueError):
+            stdin = add_deny_elements_dual(sorted(addresses))
+        with contextlib.suppress(ExecError, OSError):
+            self._runner.nft_via_nsenter(container, stdin=stdin)
+
+    def _reseed_denies(self, container: str, bundle: StateBundle) -> None:
         """Seed the running deny set with the bundle's.
 
         The swap does not depend on what the set held: a range and an address
@@ -1519,21 +1504,15 @@ class HookMode:
         (``_lets_nothing_out``).
 
         Raises:
-            RuntimeError: When nft cannot.  The message begins with *holds*,
-                which says what is true then.
+            RuntimeError: When nft cannot.  The running set stays as it was.
         """
         try:
-            self._swap_deny_set(container, bundle.read_denied_ips())
+            self._runner.nft_via_nsenter(container, stdin=_deny_set_swap(bundle.read_denied_ips()))
         except (ExecError, OSError) as exc:
             if not self._lets_nothing_out(container):
                 raise RuntimeError(
-                    f"{holds}: nft could not swap the deny set of {container}'s running "
-                    f"ruleset: {exc}"
+                    f"nft could not swap the deny set of {container}'s running ruleset: {exc}"
                 ) from exc
-
-    def _swap_deny_set(self, container: str, denied: Iterable[str]) -> None:
-        """Make *denied* the running deny set."""
-        self._runner.nft_via_nsenter(container, stdin=_deny_set_swap(denied))
 
     def _lets_nothing_out(self, container: str) -> bool:
         """Whether *container* is stopped or in quarantine; ``False`` when podman cannot say."""
@@ -1543,32 +1522,30 @@ class HookMode:
             return False
         return posture in (ShieldState.OFFLINE, ShieldState.QUARANTINE)
 
-    def _repin(self, container: str, bundle: StateBundle, holds: str) -> None:
+    def _repin(self, container: str, bundle: StateBundle, *, reseed_denies: bool = False) -> None:
         """Seed the running pinned sets with the bundle's, after a change of a deny.
 
         The pinned sets are flushed and seeded again in one nft transaction, so an
         address that another entry still pins never leaves its set.  The
         transaction does not depend on what the sets held, so a second one
-        repairs what a failed one left.  A container without pinned sets has
-        nothing to swap (``_has_no_pinned_sets``).
+        repairs what a failed one left.  With *reseed_denies* it seeds the
+        deny set too (``_reseed_denies``).  A container without pinned sets
+        has nothing to swap (``_has_no_pinned_sets``).
 
         Raises:
-            RuntimeError: When nft cannot.  The running ruleset keeps the
-                earlier pins, and the message begins with *holds*, which says
-                what is true then.
+            RuntimeError: When nft cannot.  The running sets stay as they were.
         """
+        denies = _deny_set_swap(bundle.read_denied_ips()) if reseed_denies else ""
+        pins = flush_pinned_sets() + _pinned_elements(bundle.read_pinned_allows())
         try:
-            self._runner.nft_via_nsenter(
-                container,
-                stdin=flush_pinned_sets() + _pinned_elements(bundle.read_pinned_allows()),
-            )
+            self._runner.nft_via_nsenter(container, stdin=denies + pins)
         except (ExecError, OSError) as exc:
-            if self._has_no_pinned_sets(container, exc):
-                return
-            raise RuntimeError(
-                f"{holds}: nft could not swap the pinned sets of {container}'s running "
-                f"ruleset: {exc}"
-            ) from exc
+            if not self._has_no_pinned_sets(container, exc):
+                raise RuntimeError(
+                    f"nft could not swap the pinned sets of {container}'s running ruleset: {exc}"
+                ) from exc
+            if reseed_denies:
+                self._reseed_denies(container, bundle)
 
     def _has_no_pinned_sets(self, container: str, failure: ExecError | OSError) -> bool:
         """Whether a swap of the pinned sets failed because *container* has none.
@@ -1596,12 +1573,12 @@ class HookMode:
 
         ``ruleset.nft`` and ``override.expiry`` are rewritten every time.
         With *dnsmasq_conf* the dnsmasq config is rewritten too, but only for
-        a stopped container and after a lift that failed: a running dnsmasq
-        is brought in line by a reload (``_sync_dns_plane``), which decides by
-        comparing the policy with the config on disk, so rewriting the file
-        first would hide the change from it.  Nothing is resolved: the caches
-        stand as they are, so the step needs no resolver.  A bundle that no
-        launch ever prepared has nothing to replay.
+        a stopped container: a running dnsmasq is brought in line by a reload
+        (``_sync_dns_plane``), which decides by comparing the policy with the
+        config on disk, so rewriting the file first would hide the change
+        from it.  Nothing is resolved: the caches stand as they are, so the
+        step needs no resolver.  A bundle that no launch ever prepared has
+        nothing to replay.
         """
         bundle = StateBundle(sd)
         tier = bundle.read_dns_tier()
@@ -1994,9 +1971,8 @@ class HookMode:
 
         with bundle.change():
             self._record(container, bundle, "-", [ip])
-            self._reseed_denies(
-                container, bundle, f"the deny of {ip} is on record, {_NEXT_REBUILD}"
-            )
+            with _explained(f"the deny of {ip} is on record, {_NEXT_REBUILD}"):
+                self._reseed_denies(container, bundle)
         self._audit.log_event(container, "denied", dest=ip, detail=f"target={ip}")
 
     def _require_project_seeds(self, container: str) -> None:
@@ -2645,6 +2621,15 @@ def _still_denied(ip: str, denied: str) -> ShieldRefusal:
         f"{ip} stays refused: your own runtime deny of {denied} holds it, "
         f"so allow {denied} to lift that deny"
     )
+
+
+@contextlib.contextmanager
+def _explained(holds: str) -> Iterator[None]:
+    """Say *holds*, what is true then, ahead of a failure of the block."""
+    try:
+        yield
+    except (RuntimeError, OSError) as exc:
+        raise RuntimeError(f"{holds}: {exc}") from exc
 
 
 def _deny_set_swap(denied: Iterable[str]) -> str:

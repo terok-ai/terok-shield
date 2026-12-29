@@ -88,6 +88,7 @@ EVENTS_RUNTIME_SUBPATH = Path("terok") / "events"
 INGESTER_SOCKET_FILENAME = "ingester.sock"
 READER_SCRIPT_FILENAME = "reader.py"
 READER_PID_FILENAME = "reader.pid"
+READER_LOG_FILENAME = "reader.log"
 HOOK_ENTRYPOINT_PATH = "/opt/terok-shield-hook"
 
 # ── Placeholder hooks_dir literal (for containers.conf parser tests) ──
