@@ -124,6 +124,18 @@ def test_failed_install_cannot_certify_setup(installer: HooksInstaller) -> None:
     assert not (installer.target_dir.parent / "setup.json").exists()
 
 
+def test_failed_install_keeps_the_reader_that_the_old_hooks_start(
+    installer: HooksInstaller,
+) -> None:
+    """A new hook can start an old reader, but a new reader can refuse what an old hook passes."""
+    installer.install()
+    reader_script_path().write_text("old reader")
+    with mock.patch("terok_shield.hooks.install._write_role_files", side_effect=OSError("full")):
+        with pytest.raises(OSError, match="full"):
+            installer.install()
+    assert reader_script_path().read_text() == "old reader"
+
+
 @pytest.mark.parametrize("operation", ["install", "uninstall", "register"])
 def test_busy_setup_leaves_artifacts_untouched(
     installer: HooksInstaller, tmp_path: Path, operation: str

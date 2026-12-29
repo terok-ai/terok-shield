@@ -31,6 +31,7 @@ from terok_shield.policy import (
 from tests.testfs import FORBIDDEN_TRAVERSAL
 from tests.testnet import (
     DEV_PYPI_DOMAIN,
+    IPV6_CLOUDFLARE,
     IPV6_NET1,
     IPV6_ULA,
     IPV6_VERBOSE_CANONICAL,
@@ -48,6 +49,8 @@ from tests.testnet import (
 )
 
 WILDCARD = f"*.{TEST_DOMAIN2}"
+IPV6_ZONE = f"{IPV6_CLOUDFLARE}%eth0"
+"""An address with an IPv6 zone: ``ipaddress`` parses it, and no nft set takes it."""
 
 
 def test_parses_allow_and_deny() -> None:
@@ -219,6 +222,9 @@ def test_render_target_keeps_the_port_and_brackets_ipv6(entry: PolicyEntry, expe
         "+a/b",  # slash (path-ish) in target
         f"+[{IPV6_VERBOSE_CANONICAL}",  # unterminated IPv6 bracket
         f"+[{IPV6_VERBOSE_CANONICAL}]junk",  # trailing junk after ']'
+        f"+{IPV6_ZONE}",  # IPv6 zone
+        f"-{IPV6_ZONE}/128",  # IPv6 zone in a range
+        f"+[{IPV6_ZONE}]:{PINNED_PORT}",  # IPv6 zone in brackets
         f"+{TEST_DOMAIN} bar",  # bare token without a '%' prefix
         f"+{TEST_DOMAIN} %nokey",  # metadata marker missing '=value'
         "+localhost",  # reserved 'localhost' grant needs an explicit port
@@ -248,6 +254,7 @@ def test_validate_target_accepts_what_a_policy_line_may_name(target: str) -> Non
         pytest.param(TEST_DOMAIN_ATTACK, id="control-bytes"),
         pytest.param(FORBIDDEN_TRAVERSAL, id="path-traversal"),
         pytest.param("a/b", id="slash"),
+        pytest.param(IPV6_ZONE, id="ipv6-zone"),
     ],
 )
 def test_validate_target_rejects_anything_else(bad: str) -> None:
@@ -363,6 +370,7 @@ def test_validate_project_allow_returns_the_host_and_port_the_tier_holds(
         pytest.param(f"+{TEST_DOMAIN}", "invalid target", id="action-prefix"),
         pytest.param(f"{TEST_DOMAIN} %{REASON_MARKER}=x", "invalid target", id="marker"),
         pytest.param("", "invalid target", id="empty"),
+        pytest.param(IPV6_ZONE, "invalid target", id="ipv6-zone"),
     ],
 )
 def test_validate_project_allow_refuses_what_authoring_would(bad: str, why: str) -> None:

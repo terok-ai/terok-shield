@@ -220,7 +220,7 @@ class TestLearnedStateLifecycle:
         assert_connectable(name, ip, port=ALLOWED_TARGET_HTTPS_PORT)
 
     def test_allowing_a_learned_address_grants_it_until_denied(self, learned_container) -> None:
-        """A live allow outlasts the learned copy. A deny removes both and beats a new lookup."""
+        """A live allow outlasts the learned copy. A deny beats both, and a new lookup too."""
         name, _sd, shield, _cid = learned_container
         pid = _container_pid(name)
         ip = ALLOWED_TARGET_IPS[0]
@@ -230,8 +230,7 @@ class TestLearnedStateLifecycle:
         _assert_only_the_learned_copy_expires(pid, ip)
 
         assert shield.deny(name, ip) == [ip]
-        assert ip not in _allow_set_v4(pid)
-        assert ip not in _allow_set_v4(pid, TIER_PROJECT_SEED)
+        assert_not_connectable(name, ip, port=ALLOWED_TARGET_HTTPS_PORT)
         _learn(name, pid)
         assert ip in _allow_set_v4(pid)
         assert_not_connectable(name, ip, port=ALLOWED_TARGET_HTTPS_PORT)

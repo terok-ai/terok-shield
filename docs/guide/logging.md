@@ -23,8 +23,8 @@ Each line is a JSON object:
 | `setup` | Firewall setup step (ruleset applied, IPs loaded, verification) |
 | `allowed` | Domain/IP added to allow set at runtime (`detail` says `at next start` when the container was stopped and the allow was recorded for its next start) |
 | `allow_refused` | Allow refused: the security tier denies the target (`dest` is the shared address when that was the cause; break-glass only), or the target is in a private range (`dest` is the private address; a project allow or an override opens it) |
-| `denied` | Domain/IP removed from allow set at runtime |
-| `deny_lifted` | An allow of a target in a private range took back the operator's own runtime deny of it, and granted nothing (`dest` is the target; `detail` lists the `policy/live` entries dropped, plus `at next start` when the container was stopped). Written when the deny leaves `policy/live`, before the running ruleset and dnsmasq follow — when they cannot, the allow fails with an error and the event stands |
+| `denied` | IP added to the deny set at runtime (`detail` names the target it belongs to) |
+| `deny_lifted` | An allow of a target in a private range took back the operator's own runtime deny of it, and granted nothing (`dest` is the target; `detail` lists the `policy/live` entries dropped, plus `at next start` when the container was stopped). Written only once the running ruleset has followed: when it cannot, the allow fails and the deny stays |
 | `shield_down` | Container switched to the DOWN posture |
 | `shield_up` | Container restored to deny-all mode |
 | `reload` | The caller's current policy applied to the container, in the posture it holds (`detail` carries `posture=`; `posture=offline` means the policy waits for the next start) |

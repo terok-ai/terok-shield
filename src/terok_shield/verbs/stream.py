@@ -34,7 +34,7 @@ def _handle_watch(shield: Shield, container: str) -> None:
 
 
 def _handle_simple_clearance(shield: Shield, container: str) -> None:
-    """Run the terminal clearance fallback for hosts without the D-Bus hub."""
+    """Run the terminal clearance fallback for a container without a clearance hub."""
     from ..simple_clearance import run_simple_clearance
 
     run_simple_clearance(shield.config.state_dir, container)
@@ -50,7 +50,7 @@ WATCH = CommandDef(
 
 SIMPLE_CLEARANCE = CommandDef(
     name="simple-clearance",
-    help="Terminal clearance fallback — prompts operator for each blocked connection (no D-Bus)",
+    help="Terminal clearance fallback — prompts operator for each blocked connection (no hub)",
     handler=_handle_simple_clearance,
     extras=NEEDS_CTR,
     args=(CONTAINER_ARG,),

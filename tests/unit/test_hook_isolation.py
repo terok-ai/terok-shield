@@ -25,7 +25,9 @@ _RESOURCES = Path(__file__).parents[2] / "src" / "terok_shield" / "resources"
 
 _STDLIB = {
     "__future__",
+    "collections",
     "contextlib",
+    "fcntl",
     "ipaddress",
     "json",
     "os",

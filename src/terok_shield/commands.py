@@ -128,7 +128,7 @@ COMMANDS: CommandTree = CommandTree(
         ),
         _lazy(
             "simple-clearance",
-            "Terminal clearance fallback — prompts operator for each blocked connection (no D-Bus)",
+            "Terminal clearance fallback — prompts operator for each blocked connection (no hub)",
             "stream:SIMPLE_CLEARANCE",
         ),
         _lazy("logs", "Show audit log entries", "observe:LOGS"),

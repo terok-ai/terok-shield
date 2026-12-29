@@ -23,7 +23,7 @@ from terok_shield.commands import COMMANDS, is_container_arg, needs_container, s
 from terok_shield.config import DnsTier, ShieldConfig, ShieldReading, ShieldState
 from terok_shield.nft.constants import PASTA_DNS, PASTA_HOST_LOOPBACK_MAP
 from terok_shield.policy import LOCALHOST
-from terok_shield.state import RotationRisk, StateBundle
+from terok_shield.state import RotationRisk, ShieldRefusal, StateBundle
 from terok_shield.verbs._common import format_seconds
 from terok_shield.verbs.control import (
     _ESTABLISHED_KEEP_RUNNING,
@@ -160,25 +160,23 @@ class TestHandlers:
     """Test registry handler functions directly."""
 
     @pytest.mark.parametrize(
-        ("handler", "method_name", "outcome", "message"),
+        ("handler", "verb", "outcome"),
         [
-            pytest.param(_handle_allow, "allow", AllowResult("bad"), "No IPs allowed", id="allow"),
-            pytest.param(_handle_deny, "deny", [], "No IPs denied", id="deny"),
+            pytest.param(_handle_allow, "allow", AllowResult(TEST_DOMAIN), id="allow"),
+            pytest.param(_handle_deny, "deny", [], id="deny"),
         ],
     )
-    def test_handle_allow_and_deny_raise_on_failure(
-        self,
-        handler: Callable[..., None],
-        method_name: str,
-        outcome: object,
-        message: str,
+    def test_handle_allow_and_deny_refuse_a_name_without_an_address(
+        self, handler: Callable[..., None], verb: str, outcome: object
     ) -> None:
-        """_handle_allow/_handle_deny raise RuntimeError when no IPs change."""
+        """Nothing changed, so it is a refusal: it names the target and says why."""
         shield = mock.MagicMock()
-        getattr(shield, method_name).return_value = outcome
-        with pytest.raises(RuntimeError) as ctx:
-            handler(shield, "ctr", target="bad")
-        assert message in str(ctx.value)
+        getattr(shield, verb).return_value = outcome
+        with pytest.raises(ShieldRefusal) as ctx:
+            handler(shield, "ctr", target=TEST_DOMAIN)
+        assert (
+            str(ctx.value) == f"{TEST_DOMAIN} resolves to no address, so there is nothing to {verb}"
+        )
 
     def test_handle_allow_prints_the_addresses_a_running_container_took(
         self, capsys: pytest.CaptureFixture[str]
@@ -236,10 +234,10 @@ class TestHandlers:
     def test_handle_allow_turns_a_security_refusal_into_the_break_glass_hint(
         self, refusal: SecurityTierRefusal, named: str
     ) -> None:
-        """The refusal fails the verb with its cause and the override as the way through."""
+        """The verb refuses too, with the cause and the override as the way through."""
         shield = mock.MagicMock()
         shield.allow.side_effect = refusal
-        with pytest.raises(RuntimeError) as ctx:
+        with pytest.raises(ShieldRefusal) as ctx:
             _handle_allow(shield, "ctr", target=TEST_DOMAIN)
         message = str(ctx.value)
         assert named in message
@@ -247,11 +245,11 @@ class TestHandlers:
         assert ctx.value.__cause__ is refusal
 
     def test_handle_allow_turns_a_private_range_refusal_into_the_two_ways_through(self) -> None:
-        """The refusal fails the verb with its cause, the project allow and the override."""
+        """The verb refuses too, with the cause, the project allow and the override."""
         shield = mock.MagicMock()
         refusal = PrivateRangeRefusal(TEST_DOMAIN, address=LAN_HOST)
         shield.allow.side_effect = refusal
-        with pytest.raises(RuntimeError) as ctx:
+        with pytest.raises(ShieldRefusal) as ctx:
             _handle_allow(shield, "ctr", target=TEST_DOMAIN)
         message = str(ctx.value)
         assert f"{TEST_DOMAIN} resolves to {LAN_HOST}, in a private network range" in message

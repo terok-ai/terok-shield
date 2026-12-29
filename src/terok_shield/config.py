@@ -365,12 +365,12 @@ class ShieldModeBackend(Protocol):
         """Raise when the t20 security tier refuses *target* (by name, suffix or any of *ips*)."""
         ...
 
-    def allow_ip(self, container: str, ip: str) -> None:
-        """Live-allow an IP for a running container; an address in the security tier is refused."""
+    def allow_ip(self, container: str, *ips: str) -> None:
+        """Allow *ips* on a running container, all or none; one in the security tier is refused."""
         ...
 
-    def allow_offline(self, target: str) -> None:
-        """Record an allow of *target* for a stopped container, applied at its next start."""
+    def allow_offline(self, target: str, ips: Sequence[str] = ()) -> None:
+        """Record an allow of *target* and *ips*, its addresses, for a stopped container's next start."""
         ...
 
     def allow_domain(self, container: str, domain: str) -> None:
@@ -390,11 +390,11 @@ class ShieldModeBackend(Protocol):
         ...
 
     def deny_ip(self, container: str, ip: str) -> None:
-        """Live-deny an IP for a running container."""
+        """Deny an IP on a container, in its running ruleset when it has one."""
         ...
 
-    def deny_domain(self, container: str, domain: str) -> None:
-        """Live-deny a domain (reload dnsmasq if active)."""
+    def deny_domain(self, container: str, domain: str, ips: Sequence[str] = ()) -> None:
+        """Deny a domain and *ips*, the addresses it has now (reload dnsmasq if active)."""
         ...
 
     def list_rules(self, container: str) -> str:

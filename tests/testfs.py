@@ -30,6 +30,10 @@ FAKE_XDG_CONFIG_HOME = _BASE / "xdg-config"
 NONEXISTENT_DIR = Path("/nonexistent")
 NONEXISTENT_SENTINEL: str = str(NONEXISTENT_DIR / "sentinel")
 
+# ── The kernel's view of the processes (read for real) ──
+
+PROC_DIR = Path("/proc")
+
 # ── Forbidden path inputs (validation must reject these) ──
 # Values are deliberately harmless — even a catastrophic test failure
 # won't touch real system files or secrets.
@@ -88,6 +92,7 @@ EVENTS_RUNTIME_SUBPATH = Path("terok") / "events"
 INGESTER_SOCKET_FILENAME = "ingester.sock"
 READER_SCRIPT_FILENAME = "reader.py"
 READER_PID_FILENAME = "reader.pid"
+READER_LOG_FILENAME = "reader.log"
 HOOK_ENTRYPOINT_PATH = "/opt/terok-shield-hook"
 
 # ── Placeholder hooks_dir literal (for containers.conf parser tests) ──

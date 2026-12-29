@@ -1,64 +1,108 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Terminal-based clearance fallback for hosts without the D-Bus hub.
+"""Terminal-based clearance fallback for hosts without a clearance hub.
 
 ``simple-clearance`` is the stripped-down sibling of the full Clearance
-flow: instead of desktop notifications and a TUI sharing signals over
-``org.terok.Shield1``, it streams blocked-connection events from a
-subprocess NFLOG reader and prompts the operator on a terminal.
-Verdicts are applied by shelling out to the audited
-``terok-shield allow|deny`` CLI, so the trust boundary is identical.
+flow: instead of desktop notifications and a TUI fed by a hub, it prompts
+the operator on a terminal for each blocked connection.  Verdicts are
+applied by shelling out to the audited ``terok-shield allow|deny`` CLI, so
+the trust boundary is identical.
 
-Refuses to run when the D-Bus hub is active on the session bus —
-concurrent application from both paths would race on the same verdict,
-so only one is enabled at a time.
+The container's reader reports to a socket.  The fallback listens there in
+the place of a hub: it refuses to run beside one, and gives way to one that
+starts later.  A container whose reader does not run gets it back first.
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import select
 import signal
+import socket
 import subprocess  # nosec B404
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from terok_util import require_host_tool
-
-from .paths import reader_script_path
+from ._hub_events import HubPlace, listen_as_hub
+from ._wire_sanitize import sanitize
+from .config import ANNOTATION_STATE_DIR_KEY
+from .hooks.install import HooksInstaller
+from .resources._oci_state import read_meta_path
+from .state import StateBundle
 from .subprocess_env import child_process_env
-
-_HUB_BUS_NAME = "org.terok.Shield1"
-
 
 # ── Entry point ──────────────────────────────────────────
 
 
 def run_simple_clearance(state_dir: Path, container: str) -> None:
-    """Run the terminal clearance fallback for *container*.
-
-    Refuses to start when ``org.terok.Shield1`` already has an owner on
-    the session bus — the D-Bus hub would race this tool on every verdict.
+    """Prompt for the blocked connections of *container*, until the operator leaves.
 
     Args:
         state_dir: Per-container shield state directory.
         container: Container name.
-    """
-    if _dbus_hub_active():
-        print(
-            "D-Bus hub (org.terok.Shield1) is active — use a D-Bus clearance "
-            "client (desktop notifier or TUI).  To use this terminal fallback, "
-            "stop the hub first:  systemctl --user stop terok-clearance-hub",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
 
-    session = ClearanceSession(state_dir=state_dir, container=container)
-    session.run()
+    Raises:
+        RuntimeError: When they do not come here, from the start or at some
+            point: a clearance hub or another terminal gets them, or the
+            container has no reader to report them.
+    """
+    container_id = StateBundle(state_dir).read_container_id()
+    if container_id is None:
+        raise RuntimeError(f"{container} has not started under the shield yet")
+    session = ClearanceSession(state_dir=state_dir, container=container, container_id=container_id)
+    with listen_as_hub(container_id) as place:
+        if not place.is_held:
+            raise RuntimeError(_answered_elsewhere(container))
+        if not _reader_runs(state_dir, container_id):
+            _start_reader(state_dir, container_id)
+        session.run(place)
+
+
+def _answered_elsewhere(container: str) -> str:
+    """Tell the operator where the blocked connections of *container* go."""
+    return (
+        f"a clearance hub or another terminal gets the blocked connections of {container}, "
+        "so answer them there; `terok clearance` shows those of a hub"
+    )
+
+
+# ── The container's reader ───────────────────────────────
+
+
+def _reader_runs(state_dir: Path, container_id: str) -> bool:
+    """Whether the reader of the container runs, which reports to the socket of *container_id*."""
+    try:
+        pid = int(StateBundle(state_dir).reader_pid.read_text())
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return False
+    return {os.fsencode(state_dir.resolve()), container_id.encode()} <= set(command)
+
+
+def _start_reader(state_dir: Path, container_id: str) -> None:
+    """Have the OCI hook start the reader of the container once more.
+
+    The reader belongs to the container, not to this terminal: it runs on
+    after it, and the hook ends it with the container.  The hook says on
+    stderr why it could not start one.
+    """
+    oci_state = {
+        "id": container_id,
+        "annotations": {
+            ANNOTATION_STATE_DIR_KEY: str(state_dir.resolve()),
+            "dossier.meta_path": read_meta_path(state_dir),
+        },
+    }
+    subprocess.run(  # nosec B603
+        [sys.executable, "-I", str(HooksInstaller().reader_entrypoint), "createRuntime"],
+        input=json.dumps(oci_state),
+        text=True,
+        check=False,
+    )
 
 
 # ── Session ──────────────────────────────────────────────
@@ -77,118 +121,108 @@ class _Pending:
 class ClearanceSession:
     """Drive the terminal clearance loop for a single container.
 
-    Owns the reader subprocess, the operator prompt UI, and the verdict
-    subprocess calls.  Lives until the reader exits or the operator
-    interrupts with Ctrl-C.
+    Owns the operator prompt UI and the verdict subprocess calls.  Lives
+    until the operator leaves (Ctrl-C, or the end of stdin), or until no
+    event can come any more.
     """
 
-    def __init__(self, *, state_dir: Path, container: str) -> None:
-        """Prepare the session — the reader is spawned in [`run`][terok_shield.simple_clearance.ClearanceSession.run]."""
+    def __init__(self, *, state_dir: Path, container: str, container_id: str) -> None:
+        """Prepare the session — it starts in [`run`][terok_shield.simple_clearance.ClearanceSession.run]."""
         self._state_dir = state_dir
         self._container = container
+        self._container_id = container_id
         self._queue: list[_Pending] = []
         self._stop_requested = False
 
-    def run(self) -> None:  # pragma: no cover - real subprocess + tty I/O, integration path
-        """Spawn the reader, then multiplex its stdout with stdin prompts."""
-        reader = self._spawn_reader()
-        if reader.stdout is None:
-            print("Error: reader stdout is closed.", file=sys.stderr)
-            raise SystemExit(1)
+    def run(self, place: HubPlace) -> None:
+        """Take events from the connections to *place*, and the operator's verdicts from stdin.
 
+        Raises:
+            RuntimeError: When no event can come any more.
+        """
         self._install_signal_handlers()
         print("Watching for blocked connections... (Ctrl-C to stop)\n", flush=True)
+        typed = ""
+        partial: dict[socket.socket, str] = {}
         try:
-            self._event_loop(reader)
+            while not self._stop_requested:
+                readable, _, _ = select.select([sys.stdin, place.listener, *partial], [], [], 0.5)
+                self._check_events_can_come(place, idle=not readable)
+                # What is typed already cannot answer an event that is not on the screen yet.
+                if sys.stdin in readable:
+                    typed = self._drain_stdin(sys.stdin.fileno(), typed)
+                if place.listener in readable:
+                    partial[place.listener.accept()[0]] = ""
+                self._drain_events(partial, readable)
         finally:
-            self._shutdown_reader(reader)
+            for connection in partial:
+                connection.close()
 
-    def _spawn_reader(self) -> subprocess.Popen:
-        """Start the NFLOG reader subprocess in JSON mode."""
-        reader = reader_script_path()
-        if not reader.exists():
-            print(f"Error: NFLOG reader script missing at {reader}", file=sys.stderr)
-            raise SystemExit(1)
-        return subprocess.Popen(  # nosec B603
-            [
-                sys.executable,
-                "-I",
-                str(reader),
-                str(self._state_dir),
-                self._container,
-                "--emit=json",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=None,
-            text=True,
-            bufsize=1,
-        )
+    def _check_events_can_come(self, place: HubPlace, *, idle: bool) -> None:
+        """Raise when another listener has *place*, or when there is no reader to connect to it.
 
-    def _shutdown_reader(self, reader: subprocess.Popen) -> None:
-        """Terminate the reader cleanly on loop exit."""
-        if reader.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                reader.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                reader.wait(timeout=2)
-        if reader.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                reader.kill()
-
-    def _event_loop(self, reader: subprocess.Popen) -> None:  # pragma: no cover
-        """Read reader JSON lines on stdout and operator verdicts on stdin.
-
-        No-cover because the loop ticks require a real reader subprocess and
-        a real stdin fd set to non-blocking.  The per-fd drain helpers
-        (``_drain_reader``, ``_drain_stdin``) are covered directly.
+        A reader that has ended counts only once the session is *idle*: what
+        it sent before is still to be read.  Neither counts once the operator
+        has ended the session.
         """
-        reader_fd = reader.stdout.fileno()  # type: ignore[union-attr]
-        stdin_fd = sys.stdin.fileno()
-        _set_nonblocking(stdin_fd)
-        reader_buf = ""
-        stdin_buf = ""
-        while not self._stop_requested:
-            try:
-                readable, _, _ = select.select([reader_fd, stdin_fd], [], [], 0.5)
-            except (OSError, ValueError):
-                return
-            reader_buf, reader_eof = self._drain_reader(reader_fd, reader_buf, readable)
-            stdin_buf, stdin_eof = self._drain_stdin(stdin_fd, stdin_buf, readable)
-            if reader_eof or stdin_eof:
-                return
+        if self._stop_requested:
+            return
+        if not place.is_held:
+            reason = _answered_elsewhere(self._container)
+        elif idle and not _reader_runs(self._state_dir, self._container_id):
+            reason = (
+                f"nothing reports the blocked connections of {self._container}: it has stopped, "
+                f"or its reader has ended (see {StateBundle(self._state_dir).reader_log})"
+            )
+        else:
+            return
+        print(flush=True)
+        raise RuntimeError(reason)
 
-    def _drain_reader(self, reader_fd: int, buf: str, readable: list[int]) -> tuple[str, bool]:
-        """Dispatch any reader-side events sitting in the pipe; carry over partials."""
-        if reader_fd not in readable:
-            return buf, False
-        buf, eof = _read_into_buffer(reader_fd, buf)
-        for line in _drain_lines(buf):
-            self._handle_reader_event(line)
-        return _tail_partial(buf), eof
+    def _drain_stdin(self, stdin_fd: int, buf: str) -> str:
+        """Dispatch the operator keystrokes that have arrived; carry over partials.
 
-    def _drain_stdin(self, stdin_fd: int, buf: str, readable: list[int]) -> tuple[str, bool]:
-        """Dispatch any operator keystrokes sitting on stdin; carry over partials."""
-        if stdin_fd not in readable:
-            return buf, False
+        The end of stdin ends the session.
+        """
         buf, eof = _read_into_buffer(stdin_fd, buf)
         for line in _drain_lines(buf):
             self._handle_operator_input(line.strip())
-        return _tail_partial(buf), eof
+        if eof:
+            self._stop_requested = True
+        return _tail_partial(buf)
+
+    def _drain_events(self, partial: dict[socket.socket, str], readable: Iterable[object]) -> None:
+        """Dispatch the events that have arrived on *readable* connections; carry over partials.
+
+        *partial* loses a connection that has ended.
+        """
+        for connection in partial.keys() & readable:
+            buf, eof = _read_into_buffer(connection.fileno(), partial[connection])
+            for line in _drain_lines(buf):
+                self._handle_reader_event(line)
+            partial[connection] = _tail_partial(buf)
+            if eof:
+                del partial[connection]
+                connection.close()
 
     def _handle_reader_event(self, line: str) -> None:
-        """Enqueue a pending event and prompt if it's the head of the queue."""
+        """Enqueue a pending event and prompt if it's the head of the queue.
+
+        Every process of the user can write to the socket, so a line that is
+        no event is dropped, and nothing in one reaches the terminal raw.
+        """
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+            if event["type"] != "pending":
+                return
+            pending = _Pending(
+                request_id=str(event["id"]),
+                dest=sanitize(str(event["dest"])),
+                port=int(event["port"]),
+                domain=sanitize(str(event["domain"])),
+            )
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             return
-        if event.get("type") != "pending":
-            return
-        pending = _Pending(
-            request_id=str(event.get("id", "")),
-            dest=str(event.get("dest", "")),
-            port=int(event.get("port", 0)),
-            domain=str(event.get("domain", "")),
-        )
         self._queue.append(pending)
         if len(self._queue) > 1:
             label = f"{pending.dest} ({pending.domain})" if pending.domain else pending.dest
@@ -253,39 +287,13 @@ class ClearanceSession:
         print(f"[BLOCKED] {label} :{head.port} \u2014 allow/deny? ", end="", flush=True)
 
     def _install_signal_handlers(self) -> None:
-        """Arrange a clean exit on SIGINT / SIGTERM."""
-        signal.signal(signal.SIGINT, self._on_stop_signal)
-        signal.signal(signal.SIGTERM, self._on_stop_signal)
+        """Arrange a clean exit on Ctrl-C, on a request to end, and when the terminal closes."""
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, self._on_stop_signal)
 
     def _on_stop_signal(self, _signum: int, _frame: object) -> None:
         """Flip the stop flag — the select loop picks it up on the next tick."""
         self._stop_requested = True
-
-
-# ── Hub-liveness guard ───────────────────────────────────
-
-
-def _dbus_hub_active() -> bool:
-    """Return True when ``org.terok.Shield1`` is owned on the session bus."""
-    try:
-        result = subprocess.run(  # nosec B603, B607
-            [
-                require_host_tool("dbus-send"),
-                "--session",
-                "--print-reply",
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.NameHasOwner",
-                f"string:{_HUB_BUS_NAME}",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and "boolean true" in result.stdout
 
 
 # ── Operator-input vocabulary ────────────────────────────
@@ -302,11 +310,14 @@ _INPUT_MAP: dict[str, str] = {
 
 
 def _read_into_buffer(fd: int, buf: str) -> tuple[str, bool]:
-    """Append readable bytes from *fd* to *buf*; returns the buffer and EOF flag."""
+    """Append readable bytes from *fd* to *buf*; returns the buffer and EOF flag.
+
+    A stream that fails has ended too: the terminal is gone, or a peer was killed.
+    """
     try:
         data = os.read(fd, 4096)
     except OSError:
-        return buf, False
+        return buf, True
     if not data:
         return buf, True
     return buf + data.decode("utf-8", errors="replace"), False
@@ -325,11 +336,3 @@ def _tail_partial(buf: str) -> str:
     if "\n" not in buf:
         return buf
     return buf.rsplit("\n", 1)[-1]
-
-
-def _set_nonblocking(fd: int) -> None:
-    """Put a file descriptor into non-blocking mode for the select loop."""
-    import fcntl
-
-    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)

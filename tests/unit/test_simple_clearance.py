@@ -6,7 +6,14 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import socket
 import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from io import FileIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -14,72 +21,378 @@ from unittest import mock
 import pytest
 
 from terok_shield import simple_clearance
+from terok_shield._hub_events import HubPlace, _per_container_hub_socket, listen_as_hub
+from terok_shield.config import ANNOTATION_STATE_DIR_KEY
+from terok_shield.hooks.install import HooksInstaller, _write_role_files
+from terok_shield.paths import reader_script_path
+from terok_shield.resources import nflog_reader
+from terok_shield.state import StateBundle
 
-from ..testnet import TEST_DOMAIN, TEST_IP1, TEST_IP2
+from ..testfs import FAKE_STATE_DIR, PROC_DIR
+from ..testnet import TEST_DOMAIN, TEST_DOMAIN_ATTACK, TEST_IP1, TEST_IP2
+from .helpers import ends_within
 
 _CONTAINER = "c1"
+_CONTAINER_ID = "0123456789ab"
 
 
-# ── Hub-liveness guard ────────────────────────────────────────────────
+def _session(state_dir: Path) -> simple_clearance.ClearanceSession:
+    """Build a session of the one container of these tests."""
+    return simple_clearance.ClearanceSession(
+        state_dir=state_dir, container=_CONTAINER, container_id=_CONTAINER_ID
+    )
+
+
+def _event(**changed: object) -> str:
+    """Return a blocked connection as the reader reports it, on its own line."""
+    event = {"type": "pending", "id": "1", "dest": TEST_IP1, "port": 443, "domain": ""}
+    return f"{json.dumps(event | changed)}\n"
 
 
 @pytest.fixture
-def _dbus_send_available(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mocked D-Bus subprocess tests do not need the host client installed."""
-    monkeypatch.setattr(simple_clearance, "require_host_tool", lambda name: name)
+def keyboard(monkeypatch: pytest.MonkeyPatch) -> Iterator[FileIO]:
+    """What the operator types on: the other end of the terminal's stdin."""
+    terminal, keys = os.pipe()
+    with open(terminal) as stdin, open(keys, "wb", buffering=0) as keyboard:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        yield keyboard
 
 
-@pytest.mark.usefixtures("_dbus_send_available")
-class TestDbusHubActive:
-    """The guard must reliably detect whether the hub already owns the name."""
+@pytest.fixture
+def verdicts(keyboard: FileIO, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """The verdicts of an operator who allows each block, and leaves when none is left."""
+    prompt = simple_clearance.ClearanceSession._prompt_head
+    given: list[tuple[str, str]] = []
 
-    def test_dbus_send_reports_owner_returns_true(self) -> None:
-        fake_result = SimpleNamespace(returncode=0, stdout="   boolean true\n", stderr="")
-        with mock.patch.object(
-            simple_clearance.subprocess, "run", return_value=fake_result
-        ) as m_run:
-            assert simple_clearance._dbus_hub_active() is True
-        cmd = m_run.call_args[0][0]
-        assert cmd[0] == "dbus-send"
-        assert any(arg.endswith("org.terok.Shield1") for arg in cmd)
+    def answered(session: simple_clearance.ClearanceSession) -> None:
+        prompt(session)
+        keyboard.write(b"a\n") if session._queue else keyboard.close()
 
-    def test_dbus_send_reports_no_owner_returns_false(self) -> None:
-        fake_result = SimpleNamespace(returncode=0, stdout="   boolean false\n", stderr="")
-        with mock.patch.object(simple_clearance.subprocess, "run", return_value=fake_result):
-            assert simple_clearance._dbus_hub_active() is False
+    def applied(
+        _session: simple_clearance.ClearanceSession,
+        pending: simple_clearance._Pending,
+        action: str,
+    ) -> tuple[bool, str]:
+        given.append((action, pending.dest))
+        return True, ""
 
-    def test_missing_dbus_send_returns_false(self) -> None:
-        with mock.patch.object(simple_clearance.subprocess, "run", side_effect=FileNotFoundError):
-            assert simple_clearance._dbus_hub_active() is False
-
-
-# ── Entry-point guard behaviour ───────────────────────────────────────
+    monkeypatch.setattr(simple_clearance.ClearanceSession, "_prompt_head", answered)
+    monkeypatch.setattr(simple_clearance.ClearanceSession, "_apply_verdict", applied)
+    return given
 
 
+@pytest.fixture
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Give the sockets a short path, bound each session, and put its signal handlers back."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    signums = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    handlers = [signal.getsignal(signum) for signum in signums]
+    with ends_within(30):
+        yield
+    for signum, handler in zip(signums, handlers, strict=True):
+        signal.signal(signum, handler)
+
+
+# ── Entry point ───────────────────────────────────────────────────────
+
+#: A reader that reports one block as soon as somebody takes it.
+_READER = f"""
+import sys, time
+sys.path.insert(0, {str(Path(nflog_reader.__file__).parent)!r})
+import nflog_reader
+
+container_id = sys.argv[2]
+block = nflog_reader.BlockedEvent(
+    container=container_id, request_id="1", dest={TEST_IP1!r}, port=443, proto=6, domain=""
+)
+emitter = nflog_reader.SocketEmitter(nflog_reader._resolve_hub_socket_path(container_id))
+while not emitter.connection_blocked(block):
+    time.sleep(0.01)
+time.sleep(60)
+"""
+
+
+def _run_hook(state_dir: Path, stage: str) -> None:
+    """Run the installed hook as podman does it for the container."""
+    annotations = {ANNOTATION_STATE_DIR_KEY: str(state_dir)}
+    subprocess.run(
+        [sys.executable, "-I", HooksInstaller().reader_entrypoint, stage],
+        input=json.dumps({"id": _CONTAINER_ID, "annotations": annotations}),
+        text=True,
+        check=True,
+    )
+
+
+@pytest.mark.usefixtures("host")
 class TestRunSimpleClearance:
-    """``run_simple_clearance`` must refuse when the D-Bus hub is already active."""
+    """The fallback takes the place of a hub, never that of the container's reader."""
 
-    def test_refuses_when_hub_active(self, tmp_path: Path) -> None:
-        with mock.patch.object(simple_clearance, "_dbus_hub_active", return_value=True):
-            with pytest.raises(SystemExit):
-                simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+    @pytest.fixture(autouse=True)
+    def _container(self, host: None, tmp_path: Path) -> Iterator[None]:
+        """A container that has started under the installed hooks, and has lost its reader."""
+        hooks = HooksInstaller().target_dir
+        hooks.mkdir(parents=True)
+        _write_role_files(hooks)
+        reader_script_path().parent.mkdir(parents=True, exist_ok=True)
+        reader_script_path().write_text(_READER)
+        StateBundle(tmp_path).container_id.write_text(f"{_CONTAINER_ID}\n")
+        yield
+        _run_hook(tmp_path, "poststop")
 
-    def test_starts_session_when_hub_absent(self, tmp_path: Path) -> None:
-        with (
-            mock.patch.object(simple_clearance, "_dbus_hub_active", return_value=False),
-            mock.patch.object(simple_clearance, "ClearanceSession") as cls,
-        ):
+    def test_takes_the_place_of_the_hub(
+        self, tmp_path: Path, verdicts: list[tuple[str, str]]
+    ) -> None:
+        """The container's reader reports to the terminal, and runs on after it."""
+        _run_hook(tmp_path, "createRuntime")
+        reader = StateBundle(tmp_path).reader_pid.read_text()
+
+        simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        assert verdicts == [("allow", TEST_IP1)]
+        assert StateBundle(tmp_path).reader_pid.read_text() == reader
+        assert simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
+        assert not _per_container_hub_socket(_CONTAINER_ID).exists()
+
+    def test_gives_a_container_its_reader_back(
+        self, tmp_path: Path, verdicts: list[tuple[str, str]]
+    ) -> None:
+        """It knows the task as before, outlives the terminal, and ends with the container."""
+        task = str(tmp_path / "task.json")
+        (tmp_path / "meta_path").write_text(task)
+
+        simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+        assert verdicts == [("allow", TEST_IP1)]
+        assert simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
+        assert StateBundle(tmp_path).reader_log.exists()
+        reader = PROC_DIR / StateBundle(tmp_path).reader_pid.read_text().strip() / "cmdline"
+        assert task.encode() in reader.read_bytes()
+        _run_hook(tmp_path, "poststop")
+        assert not simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
+
+    def test_ends_with_the_reader(
+        self, tmp_path: Path, keyboard: FileIO, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A terminal that nobody reports to would look as if nothing were blocked."""
+        monkeypatch.setattr(
+            simple_clearance.ClearanceSession,
+            "_prompt_head",
+            lambda _session: _run_hook(tmp_path, "poststop"),
+        )
+        with pytest.raises(RuntimeError, match=f"reader has ended .*{tmp_path / 'reader.log'}"):
             simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
-        cls.assert_called_once_with(state_dir=tmp_path, container=_CONTAINER)
-        cls.return_value.run.assert_called_once_with()
+
+    def test_refuses_while_somebody_listens(self, tmp_path: Path) -> None:
+        """The operator answers there, and that hub or terminal keeps its socket."""
+        with listen_as_hub(_CONTAINER_ID) as first:
+            with pytest.raises(RuntimeError, match="`terok clearance`"):
+                simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+            assert first.is_held
+
+    def test_refuses_a_container_that_has_never_started(self, tmp_path: Path) -> None:
+        """Nothing has said yet which socket its reader will report to."""
+        StateBundle(tmp_path).container_id.unlink()
+        with pytest.raises(RuntimeError, match="has not started under the shield yet"):
+            simple_clearance.run_simple_clearance(tmp_path, _CONTAINER)
+
+
+@pytest.mark.parametrize(
+    ("command", "runs"),
+    [
+        pytest.param(["{state}", _CONTAINER_ID], True, id="its-reader"),
+        pytest.param(["{state}-2", _CONTAINER_ID], False, id="of-another-container"),
+        pytest.param(["{state}", _CONTAINER_ID[::-1]], False, id="of-an-earlier-container"),
+        pytest.param([], False, id="a-recycled-pid"),
+    ],
+)
+def test_reader_runs_only_when_it_reports_for_the_container(
+    tmp_path: Path, command: list[str], runs: bool
+) -> None:
+    """``reader.pid`` can outlive its reader, and its number can be given to any process."""
+    argv = [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"]
+    argv += [arg.format(state=tmp_path) for arg in command]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE) as process:
+        process.stdout.readline()  # until then /proc can show no command line for it
+        StateBundle(tmp_path).reader_pid.write_text(f"{process.pid}\n")
+        seen = simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
+        process.kill()
+    assert seen is runs
+    assert not simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
+
+
+# ── The session ───────────────────────────────────────────────────────
+
+
+@pytest.mark.usefixtures("host")
+class TestSession:
+    """What a session makes of the events and the answers that reach it."""
+
+    @pytest.fixture
+    def place(self, host: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[HubPlace]:
+        """The event socket of a container whose reader runs."""
+        monkeypatch.setattr(simple_clearance, "_reader_runs", lambda *_container: True)
+        with listen_as_hub(_CONTAINER_ID) as place:
+            yield place
+
+    @pytest.fixture
+    def reader(self, place: HubPlace) -> Iterator[socket.socket]:
+        """The reader's end of its connection."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reader:
+            reader.connect(str(place.path))
+            yield reader
+
+    def test_an_event_can_arrive_in_parts(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        verdicts: list[tuple[str, str]],
+    ) -> None:
+        """A connection is a stream, not a sequence of lines."""
+        first, rest = _event().encode().split(b",", 1)
+        reader.sendall(first)
+        threading.Timer(0.1, reader.sendall, [b"," + rest]).start()
+
+        _session(tmp_path).run(place)
+
+        assert verdicts == [("allow", TEST_IP1)]
+
+    def test_a_reader_can_connect_again(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        verdicts: list[tuple[str, str]],
+    ) -> None:
+        """What the first connection has left unfinished is lost, and spoils nothing."""
+        reader.sendall(b'{"type": "pend')
+        reader.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as again:
+            again.connect(str(place.path))
+            again.sendall(_event().encode())
+
+            _session(tmp_path).run(place)
+
+        assert verdicts == [("allow", TEST_IP1)]
+
+    def test_an_answer_never_comes_before_its_question(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        keyboard: FileIO,
+        verdicts: list[tuple[str, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """What is typed at an empty prompt does not decide the connection that arrives with it."""
+        prompt = simple_clearance.ClearanceSession._prompt_head
+
+        def hasty(session: simple_clearance.ClearanceSession) -> None:
+            if session._queue or len(verdicts) > 1:
+                prompt(session)
+            else:
+                keyboard.write(b"d\n")
+                reader.sendall(_event(dest=TEST_IP2).encode())
+
+        monkeypatch.setattr(simple_clearance.ClearanceSession, "_prompt_head", hasty)
+        reader.sendall(_event().encode())
+
+        _session(tmp_path).run(place)
+
+        assert verdicts == [("allow", TEST_IP1), ("allow", TEST_IP2)]
+
+    @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+    def test_a_signal_ends_it(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        keyboard: FileIO,
+        monkeypatch: pytest.MonkeyPatch,
+        signum: signal.Signals,
+    ) -> None:
+        """Ctrl-C, a request to end, and a terminal that closes leave the question open."""
+        monkeypatch.setattr(
+            simple_clearance.ClearanceSession,
+            "_prompt_head",
+            lambda _session: os.kill(os.getpid(), signum),
+        )
+        reader.sendall(_event().encode())
+        session = _session(tmp_path)
+
+        session.run(place)
+
+        assert [pending.dest for pending in session._queue] == [TEST_IP1]
+
+    def test_a_signal_ends_it_also_when_the_reader_ends_with_it(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        keyboard: FileIO,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The operator has left, so the missing reader is no failure."""
+        monkeypatch.setattr(simple_clearance, "_reader_runs", lambda *_container: False)
+        threading.Timer(0.1, os.kill, [os.getpid(), signal.SIGTERM]).start()
+
+        _session(tmp_path).run(place)
+
+    def test_what_a_reader_sent_before_its_end_is_still_asked(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        verdicts: list[tuple[str, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The session ends for want of a reader only when nothing is left to read."""
+        monkeypatch.setattr(simple_clearance, "_reader_runs", lambda *_container: False)
+        reader.sendall(_event().encode())
+        reader.close()
+
+        _session(tmp_path).run(place)
+
+        assert verdicts == [("allow", TEST_IP1)]
+
+    def test_a_connection_that_has_ended_is_closed(self, tmp_path: Path) -> None:
+        """A session can outlast many of them."""
+        ours, readers = socket.socketpair()
+        readers.close()
+        partial = {ours: "unfinished"}
+
+        _session(tmp_path)._drain_events(partial, [ours])
+
+        assert partial == {}
+        assert ours.fileno() == -1
+
+    @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+    def test_gives_way_to_a_hub_that_comes_later(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        keyboard: FileIO,
+        monkeypatch: pytest.MonkeyPatch,
+        busy: bool,
+    ) -> None:
+        """New connections go there, so that the terminal would show no block any more."""
+        if busy:  # each block brings the next one
+            reader.sendall(_event().encode())
+            monkeypatch.setattr(
+                simple_clearance.ClearanceSession,
+                "_prompt_head",
+                lambda _session: reader.sendall(_event().encode()),
+            )
+        session = _session(tmp_path)
+        place.path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+            hub.bind(str(place.path))
+            hub.listen()
+            with pytest.raises(RuntimeError, match="answer them there"):
+                session.run(place)
 
 
 # ── Event handling ────────────────────────────────────────────────────
-
-
-def _session(tmp_path: Path) -> simple_clearance.ClearanceSession:
-    """Build a session rooted under *tmp_path* with no reader attached."""
-    return simple_clearance.ClearanceSession(state_dir=tmp_path, container=_CONTAINER)
 
 
 class TestHandleReaderEvent:
@@ -89,14 +402,7 @@ class TestHandleReaderEvent:
         self, tmp_path: Path, capsys: pytest.CaptureFixture
     ) -> None:
         session = _session(tmp_path)
-        event = {
-            "type": "pending",
-            "id": f"{_CONTAINER}:1",
-            "dest": TEST_IP1,
-            "port": 443,
-            "domain": TEST_DOMAIN,
-        }
-        session._handle_reader_event(json.dumps(event))
+        session._handle_reader_event(_event(domain=TEST_DOMAIN))
         assert len(session._queue) == 1
         assert session._queue[0].dest == TEST_IP1
         assert "[BLOCKED]" in capsys.readouterr().out
@@ -106,26 +412,43 @@ class TestHandleReaderEvent:
         session._handle_reader_event('{"type":"container_started","container":"c1"}')
         assert session._queue == []
 
-    def test_invalid_json_is_ignored(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "line",
+        [
+            pytest.param("not json", id="no-json"),
+            pytest.param('["pending"]', id="no-object"),
+            pytest.param('{"type": "pending"}', id="no-fields"),
+            pytest.param(_event(port=None), id="no-port"),
+            pytest.param(_event(port="https"), id="port-by-name"),
+            pytest.param(_event(port=float("inf")), id="endless-port"),
+            pytest.param("[" * 100_000, id="endless-nesting"),
+        ],
+    )
+    def test_a_line_that_is_no_event_is_ignored(self, tmp_path: Path, line: str) -> None:
         session = _session(tmp_path)
-        session._handle_reader_event("not json")
+        session._handle_reader_event(line)
         assert session._queue == []
+
+    def test_nothing_in_an_event_controls_the_terminal(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The name comes from the workload's own lookup, and any process can write a line."""
+        session = _session(tmp_path)
+        for _ in range(2):
+            session._handle_reader_event(
+                _event(dest=f"{TEST_IP1}\x1b[2J", domain=TEST_DOMAIN_ATTACK)
+            )
+        shown = capsys.readouterr().out
+        assert shown.count(TEST_IP1) == 3
+        assert "\x1b" not in shown
 
     def test_second_pending_is_queued_with_marker(
         self, tmp_path: Path, capsys: pytest.CaptureFixture
     ) -> None:
         session = _session(tmp_path)
-        session._handle_reader_event(
-            json.dumps(
-                {"type": "pending", "id": "c1:1", "dest": TEST_IP1, "port": 80, "domain": ""}
-            )
-        )
+        session._handle_reader_event(_event(port=80))
         capsys.readouterr()  # drain first prompt
-        session._handle_reader_event(
-            json.dumps(
-                {"type": "pending", "id": "c1:2", "dest": TEST_IP2, "port": 443, "domain": ""}
-            )
-        )
+        session._handle_reader_event(_event(id="2", dest=TEST_IP2))
         assert len(session._queue) == 2
         assert "queued" in capsys.readouterr().out
 
@@ -229,141 +552,44 @@ class TestBufferHelpers:
         assert simple_clearance._tail_partial("partial") == "partial"
 
 
-# ── Drain helpers (reader / stdin) ────────────────────────────────────
-
-
-def _make_session() -> simple_clearance.ClearanceSession:
-    """Test fixture: a bare ClearanceSession with no real subprocess."""
-    return simple_clearance.ClearanceSession(state_dir=Path("/tmp/sd"), container="c1")
-
-
-class TestDrainReader:
-    """``_drain_reader`` ticks the reader pipe, handling EOF + not-readable."""
-
-    def test_not_readable_returns_buf_unchanged(self) -> None:
-        session = _make_session()
-        buf, eof = session._drain_reader(reader_fd=5, buf="stale", readable=[])
-        assert buf == "stale"
-        assert eof is False
-
-    def test_readable_dispatches_complete_lines(self) -> None:
-        session = _make_session()
-        with mock.patch.object(simple_clearance, "_read_into_buffer", return_value=("x\n", False)):
-            session._handle_reader_event = mock.MagicMock()  # type: ignore[method-assign]
-            buf, eof = session._drain_reader(reader_fd=5, buf="", readable=[5])
-        session._handle_reader_event.assert_called_once_with("x")
-        assert buf == ""
-        assert eof is False
-
-    def test_eof_is_propagated(self) -> None:
-        session = _make_session()
-        with mock.patch.object(simple_clearance, "_read_into_buffer", return_value=("", True)):
-            _, eof = session._drain_reader(reader_fd=5, buf="", readable=[5])
-        assert eof is True
+# ── Drain helper (stdin) ──────────────────────────────────────────────
 
 
 class TestDrainStdin:
-    """``_drain_stdin`` ticks the operator prompt pipe, same contract as reader."""
-
-    def test_not_readable_returns_buf_unchanged(self) -> None:
-        session = _make_session()
-        buf, eof = session._drain_stdin(stdin_fd=0, buf="  ", readable=[])
-        assert buf == "  "
-        assert eof is False
+    """``_drain_stdin`` takes what the operator typed."""
 
     def test_dispatches_stripped_input(self) -> None:
-        session = _make_session()
+        session = _session(FAKE_STATE_DIR)
         with mock.patch.object(simple_clearance, "_read_into_buffer", return_value=("a\n", False)):
             session._handle_operator_input = mock.MagicMock()  # type: ignore[method-assign]
-            session._drain_stdin(stdin_fd=0, buf="", readable=[0])
+            session._drain_stdin(stdin_fd=0, buf="")
         session._handle_operator_input.assert_called_once_with("a")
-
-
-# ── Reader spawn + shutdown ───────────────────────────────────────────
-
-
-class TestSpawnReader:
-    """Missing reader script exits with SystemExit; happy path returns Popen."""
-
-    def test_missing_reader_script_exits(self) -> None:
-        session = _make_session()
-        with mock.patch.object(Path, "exists", return_value=False):
-            with pytest.raises(SystemExit, match="1"):
-                session._spawn_reader()
-
-    def test_spawn_passes_expected_argv(self) -> None:
-        session = simple_clearance.ClearanceSession(state_dir=Path("/sd"), container="cname")
-        fake_proc = mock.MagicMock()
-        with (
-            mock.patch.object(Path, "exists", return_value=True),
-            mock.patch.object(
-                simple_clearance.subprocess, "Popen", return_value=fake_proc
-            ) as popen,
-        ):
-            result = session._spawn_reader()
-        assert result is fake_proc
-        argv = popen.call_args[0][0]
-        assert argv[-4:] == [
-            str(simple_clearance.reader_script_path()),
-            "/sd",
-            "cname",
-            "--emit=json",
-        ]
-
-
-class TestShutdownReader:
-    """``_shutdown_reader`` escalates SIGTERM → SIGKILL when the child lingers."""
-
-    def test_already_exited_process_no_signals(self) -> None:
-        session = _make_session()
-        reader = mock.MagicMock()
-        reader.poll.return_value = 0
-        session._shutdown_reader(reader)
-        reader.terminate.assert_not_called()
-        reader.kill.assert_not_called()
-
-    def test_running_process_gets_sigterm_then_sigkill(self) -> None:
-        session = _make_session()
-        reader = mock.MagicMock()
-        reader.poll.side_effect = [None, None, None]
-        reader.wait.side_effect = subprocess.TimeoutExpired(cmd="", timeout=2)
-        session._shutdown_reader(reader)
-        reader.terminate.assert_called_once()
-        reader.kill.assert_called_once()
-
-    def test_terminated_after_wait_no_sigkill(self) -> None:
-        session = _make_session()
-        reader = mock.MagicMock()
-        reader.poll.side_effect = [None, 0]
-        session._shutdown_reader(reader)
-        reader.terminate.assert_called_once()
-        reader.kill.assert_not_called()
 
 
 # ── Signal handling ──────────────────────────────────────────────────
 
 
 class TestSignalHandling:
-    """Stop handler sets the flag; install wires SIGINT + SIGTERM to it."""
+    """Stop handler sets the flag; install wires every way to leave to it."""
 
     def test_on_stop_signal_sets_flag(self) -> None:
-        session = _make_session()
+        session = _session(FAKE_STATE_DIR)
         assert session._stop_requested is False
         session._on_stop_signal(2, None)
         assert session._stop_requested is True
 
-    def test_install_signal_handlers_registers_both(self) -> None:
-        session = _make_session()
+    def test_install_signal_handlers_registers_each(self) -> None:
+        """Ctrl-C, a request to end, and a terminal that closes."""
+        session = _session(FAKE_STATE_DIR)
         installed: list[int] = []
         with mock.patch.object(
             simple_clearance.signal, "signal", side_effect=lambda sig, _h: installed.append(sig)
         ):
             session._install_signal_handlers()
-        assert simple_clearance.signal.SIGINT in installed
-        assert simple_clearance.signal.SIGTERM in installed
+        assert installed == [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
 
 
-# ── Read-into-buffer + nonblocking ───────────────────────────────────
+# ── Read-into-buffer ─────────────────────────────────────────────────
 
 
 class TestReadIntoBuffer:
@@ -379,27 +605,8 @@ class TestReadIntoBuffer:
             buf, eof = simple_clearance._read_into_buffer(fd=3, buf="head")
         assert (buf, eof) == ("headx\n", False)
 
-    def test_oserror_returns_buf_unchanged(self) -> None:
+    def test_a_failed_read_is_the_end_of_the_stream(self) -> None:
+        """A terminal that is gone stays readable, and every read of it fails."""
         with mock.patch.object(simple_clearance.os, "read", side_effect=OSError):
             buf, eof = simple_clearance._read_into_buffer(fd=3, buf="head")
-        assert (buf, eof) == ("head", False)
-
-
-class TestSetNonblocking:
-    """``_set_nonblocking`` flips O_NONBLOCK on a real file descriptor."""
-
-    def test_flips_o_nonblock_on_real_fd(self) -> None:
-        """Take a pipe read-end, flip the flag, and verify via F_GETFL."""
-        import fcntl
-        import os
-
-        r, w = os.pipe()
-        try:
-            before = fcntl.fcntl(r, fcntl.F_GETFL)
-            assert not (before & os.O_NONBLOCK)
-            simple_clearance._set_nonblocking(r)
-            after = fcntl.fcntl(r, fcntl.F_GETFL)
-            assert after & os.O_NONBLOCK
-        finally:
-            os.close(r)
-            os.close(w)
+        assert (buf, eof) == ("head", True)

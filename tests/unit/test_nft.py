@@ -32,6 +32,7 @@ from terok_shield.nft.constants import (
 from terok_shield.nft.rules import (
     RulesetBuilder,
     _is_v4,
+    _outermost,
     _safe_timeout,
     add_deny_elements_dual,
     add_elements,
@@ -39,10 +40,9 @@ from terok_shield.nft.rules import (
     add_override_elements_dual,
     add_pinned_elements_dual,
     arm_bypass_window,
-    delete_deny_elements_dual,
     disarm_bypass_window,
-    flush_override_sets,
     flush_pinned_sets,
+    flush_sets,
     learned_addresses,
     parse_window_expiry,
     safe_ip,
@@ -64,6 +64,7 @@ from ..testnet import (
     LOCALHOST_GRANT_PORT,
     PINNED_PORT,
     PINNED_PORT2,
+    RFC1918_CIDR_10,
     RFC1918_CIDR_192,
     RFC1918_HOST,
     SLIRP4NETNS_DNS,
@@ -72,7 +73,9 @@ from ..testnet import (
     TEST_DOMAIN,
     TEST_IP1,
     TEST_IP2,
+    TEST_IP3,
     TEST_NET1,
+    TEST_NET1_HOST,
 )
 
 _ALLOW_V4_SET = "set t40_project_allow_v4 { type ipv4_addr; flags interval; }"
@@ -133,6 +136,8 @@ def _dns_accept_rules(ruleset: str) -> set[str]:
             IPV4_CIDR_HOST_BITS_CANONICAL,
             id="normalizes-ipv4-cidr-host-bits",
         ),
+        pytest.param(f"{TEST_IP1}/32", TEST_IP1, id="ipv4-network-of-one"),
+        pytest.param(f"{IPV6_CLOUDFLARE}/128", IPV6_CLOUDFLARE, id="ipv6-network-of-one"),
     ],
 )
 def test_safe_ip_accepts_and_normalizes_valid_input(raw: str, expected: str) -> None:
@@ -147,11 +152,13 @@ def test_safe_ip_accepts_and_normalizes_valid_input(raw: str, expected: str) -> 
         pytest.param(f"{TEST_IP1}; drop", id="command-injection"),
         pytest.param("", id="empty-string"),
         pytest.param("not-an-ip", id="nonsense"),
+        pytest.param(f"{IPV6_CLOUDFLARE}%eth0", id="ipv6-zone"),
+        pytest.param(f"{IPV6_CLOUDFLARE}%eth0/128", id="ipv6-zone-with-prefix"),
     ],
 )
 def test_safe_ip_rejects_invalid_input(raw: str) -> None:
-    """safe_ip() rejects hostnames, injections, and malformed addresses."""
-    with pytest.raises(ValueError):
+    """safe_ip() rejects hostnames, injections, malformed addresses and IPv6 zones."""
+    with pytest.raises(ValueError, match="Invalid IP/CIDR"):
         safe_ip(raw)
 
 
@@ -466,17 +473,12 @@ def test_no_learned_elements_when_no_valid_ips_remain(ips: list[str]) -> None:
     assert add_learned_elements_dual(ips) == ""
 
 
-# ── add_deny_elements_dual() / delete_deny_elements_dual() -----------
+# ── add_deny_elements_dual() ----------------------------------------
 
 
 def _deny_add_element_command(set_name: str, *ips: str) -> str:
     """Build the exact add-element command expected for deny sets."""
     return f"add element {NFT_TABLE} {set_name} {{ {', '.join(ips)} }}\n"
-
-
-def _deny_delete_element_command(set_name: str, *ips: str) -> str:
-    """Build the exact delete-element command expected for deny sets."""
-    return f"delete element {NFT_TABLE} {set_name} {{ {', '.join(ips)} }}\n"
 
 
 @pytest.mark.parametrize(
@@ -520,39 +522,37 @@ def test_add_deny_elements_dual_returns_empty_when_no_valid_ips(ips: list[str]) 
     assert add_deny_elements_dual(ips) == ""
 
 
-@pytest.mark.parametrize(
-    ("ips", "expected"),
-    [
-        pytest.param(
-            [TEST_IP1, TEST_IP2],
-            _deny_delete_element_command("t20_security_deny_v4", TEST_IP1, TEST_IP2),
-            id="ipv4-only",
-        ),
-        pytest.param(
-            [IPV6_CLOUDFLARE],
-            _deny_delete_element_command("t20_security_deny_v6", IPV6_CLOUDFLARE),
-            id="ipv6-only",
-        ),
-        pytest.param(
-            [TEST_IP1, IPV6_CLOUDFLARE],
-            _deny_delete_element_command("t20_security_deny_v4", TEST_IP1)
-            + _deny_delete_element_command("t20_security_deny_v6", IPV6_CLOUDFLARE),
-            id="mixed-families",
-        ),
-    ],
-)
-def test_delete_deny_elements_dual_classifies_by_family(ips: list[str], expected: str) -> None:
-    """delete_deny_elements_dual() emits IPv4 delete commands before IPv6 ones."""
-    assert delete_deny_elements_dual(ips) == expected
+def test_add_elements_leaves_out_an_address_inside_a_range_it_adds() -> None:
+    """nft refuses a transaction with overlapping interval elements.  Neighbours are not joined."""
+    ips = [TEST_NET1_HOST, TEST_NET1, TEST_IP3, IPV6_CLOUDFLARE, TEST_IP1]
+    assert add_deny_elements_dual(ips) == (
+        _deny_add_element_command("t20_security_deny_v4", TEST_NET1, TEST_IP3)
+        + _deny_add_element_command("t20_security_deny_v6", IPV6_CLOUDFLARE)
+    )
+    neighbours = [TEST_IP2, str(ipaddress.ip_address(TEST_IP2) + 1)]
+    assert add_deny_elements_dual(neighbours) == _deny_add_element_command(
+        "t20_security_deny_v4", *neighbours
+    )
 
 
-@pytest.mark.parametrize(
-    "ips",
-    [pytest.param([], id="empty-list"), pytest.param(["bad", "worse"], id="all-invalid")],
-)
-def test_delete_deny_elements_dual_returns_empty_when_no_valid_ips(ips: list[str]) -> None:
-    """delete_deny_elements_dual() returns empty when all inputs are invalid."""
-    assert delete_deny_elements_dual(ips) == ""
+def test_outermost_keeps_the_order_of_its_input_across_families() -> None:
+    """A network inside another one goes, at any depth, and equal starts put the wider one first."""
+    wider = str(ipaddress.ip_network(TEST_NET1).supernet(prefixlen_diff=8))
+    ips = [ANY_IPV6, TEST_IP1, TEST_NET1_HOST, IPV6_CLOUDFLARE, wider, TEST_NET1, TEST_IP3]
+    assert _outermost(ips) == [ANY_IPV6, wider, TEST_IP3]
+    assert _outermost([TEST_IP3, IPV6_CLOUDFLARE, TEST_NET1]) == [
+        TEST_IP3,
+        IPV6_CLOUDFLARE,
+        TEST_NET1,
+    ]
+
+
+def test_outermost_takes_a_policy_of_many_ranges() -> None:
+    """One sweep over thousands of ranges: comparing each pair would take many seconds."""
+    nets = list(ipaddress.ip_network(RFC1918_CIDR_10).subnets(new_prefix=24))[5000:0:-1]
+    ranges = [str(net) for net in nets]
+
+    assert _outermost([str(net[7]) for net in nets] + ranges) == ranges
 
 
 # ── override set + bypass window ─────────────────────────
@@ -601,11 +601,18 @@ def test_the_override_sets_carry_their_own_element_timeouts() -> None:
         assert "set t10_override_v6 { type ipv6_addr; flags interval, timeout; }" in rs
 
 
-def test_flush_override_sets_empties_both_families() -> None:
-    """The head of an atomic t10 reseed."""
-    assert flush_override_sets() == (
-        f"flush set {NFT_TABLE} t10_override_v4\nflush set {NFT_TABLE} t10_override_v6\n"
+@pytest.mark.parametrize("base", ["t10_override", "t20_security_deny", "t40_project_seed"])
+def test_flush_sets_empties_both_families(base: str) -> None:
+    """The head of an atomic reseed: a family left out would keep its old elements."""
+    assert flush_sets(base) == (
+        f"flush set inet terok_shield {base}_v4\nflush set inet terok_shield {base}_v6\n"
     )
+
+
+def test_flush_sets_takes_only_a_set_name() -> None:
+    """The name goes into the nft command as it is."""
+    with pytest.raises(ValueError, match="Unsafe"):
+        flush_sets("t10_override_v4; delete table inet terok_shield")
 
 
 def test_flush_pinned_sets_empties_the_address_sets_and_the_pair_sets() -> None:

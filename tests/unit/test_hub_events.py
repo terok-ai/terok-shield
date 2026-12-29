@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import socket
@@ -14,7 +15,13 @@ from pathlib import Path
 
 import pytest
 
-from terok_shield._hub_events import HubEventEmitter, _per_container_hub_socket
+from terok_shield import _hub_events
+from terok_shield._hub_events import (
+    HubEventEmitter,
+    _per_container_hub_socket,
+    hub_listens,
+    listen_as_hub,
+)
 
 from ..testfs import EVENTS_RUNTIME_SUBPATH, INGESTER_SOCKET_FILENAME, RUN_USER_PREFIX
 
@@ -257,6 +264,113 @@ class TestHubEventEmitter:
         finally:
             rec_a.stop()
             rec_b.stop()
+
+
+def test_hub_listens_only_while_somebody_takes_connections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A socket file alone is no hub, and a hub whose queue is full is one."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+    path.parent.mkdir(parents=True)
+    assert not hub_listens(_CONTAINER_ID)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+        hub.bind(str(path))
+        hub.listen(0)
+        assert [hub_listens(_CONTAINER_ID) for _ in range(3)] == [True] * 3
+
+    assert path.exists()
+    assert not hub_listens(_CONTAINER_ID)
+
+
+def test_listen_as_hub_receives_the_events_and_takes_its_socket_along(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """It replaces the file that a killed hub left, and only its own user can reach it."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+    for _ in range(2):
+        with listen_as_hub(_CONTAINER_ID) as place:
+            assert place.is_held
+            assert hub_listens(_CONTAINER_ID)
+            place.listener.accept()[0].close()
+            HubEventEmitter().shield_up(_CONTAINER, _CONTAINER_ID)
+            connection, _ = place.listener.accept()
+            with connection:
+                assert json.loads(connection.recv(4096))["type"] == "shield_up"
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert not path.exists()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as killed:
+            killed.bind(str(path))
+
+
+@pytest.mark.parametrize("hub_first", [True, False], ids=["just-before", "just-after"])
+def test_listen_as_hub_never_takes_the_place_of_a_hub_that_starts_with_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hub_first: bool
+) -> None:
+    """A hub that binds around the moment the file appears has the place, and keeps it."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+    appear = Path.hardlink_to
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+
+        def start_hub() -> None:
+            path.unlink(missing_ok=True)
+            hub.bind(str(path))
+            hub.listen()
+
+        def beside_a_hub(target: Path, unnamed: Path) -> None:
+            if hub_first:
+                start_hub()
+            appear(target, unnamed)
+            if not hub_first:
+                start_hub()
+
+        monkeypatch.setattr(Path, "hardlink_to", beside_a_hub)
+        with listen_as_hub(_CONTAINER_ID) as place:
+            assert not place.is_held
+        assert hub_listens(_CONTAINER_ID)
+        assert [file.name for file in path.parent.iterdir()] == [path.name]
+
+
+def test_one_terminal_at_a_time_looks_for_a_listener_and_moves_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Two that start together could both find nobody, and the later one takes the file away."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    looks = []
+
+    def look(container_id: str) -> bool:
+        directory = os.open(_per_container_hub_socket(container_id).parent, os.O_RDONLY)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(directory)
+        looks.append(hub_listens(container_id))
+        return looks[-1]
+
+    monkeypatch.setattr(_hub_events, "hub_listens", look)
+    with listen_as_hub(_CONTAINER_ID) as first, listen_as_hub(_CONTAINER_ID) as second:
+        assert (first.is_held, second.is_held) == (True, False)
+        assert looks == [False, True]
+
+
+def test_listen_as_hub_leaves_the_socket_of_a_hub_that_came_later(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The container's events go there from its reader's next connection on."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    path = _per_container_hub_socket(_CONTAINER_ID)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as later:
+        with listen_as_hub(_CONTAINER_ID) as place:
+            path.unlink()
+            assert not place.is_held
+            later.bind(str(path))
+            later.listen()
+            assert not place.is_held
+        assert hub_listens(_CONTAINER_ID)
 
 
 def _received_one_line(recorder: _SocketRecorder) -> str:

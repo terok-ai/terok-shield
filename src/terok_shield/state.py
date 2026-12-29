@@ -39,6 +39,8 @@ Bundle layout::
     ├── dnsmasq.log                    # dnsmasq query log (for shield watch)
     ├── resolv.conf                    # bind-mounted over /etc/resolv.conf on every tier
     ├── container.id                   # podman container ID (short, 12-char hex)
+    ├── reader.pid                     # PID of the container's NFLOG reader (the head of its process group)
+    ├── reader.log                     # stderr of the NFLOG reader
     └── audit.jsonl                    # per-container audit log
 """
 # WAYPOINT: HookMode (hooks.mode)
@@ -49,6 +51,7 @@ import contextlib
 import fcntl
 import ipaddress
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -147,6 +150,11 @@ def _canonical_ip(value: str) -> str | None:
         return _nft_spelling(ipaddress.ip_network(value.strip(), strict=False))
     except ValueError:
         return None
+
+
+def _canonical_ips(values: Iterable[str]) -> set[str]:
+    """The canonical texts of the IPs and CIDRs among *values*."""
+    return set(filter(None, map(_canonical_ip, values)))
 
 
 def _same_target(recorded: str, wanted: str) -> bool:
@@ -329,6 +337,9 @@ def _exclusive(lock: Path) -> Iterator[None]:
     so two spellings of one state directory are one lock.  It is released
     when the outermost block ends, however it ends.
 
+    A disk that turned read-only still gives the lock when its file exists:
+    a deny needs it to reach the running ruleset, which needs no file.
+
     Raises:
         RuntimeError: When there is no state directory to hold the lock:
             no bundle, so nothing to change.
@@ -339,6 +350,10 @@ def _exclusive(lock: Path) -> Iterator[None]:
         raise RuntimeError(
             f"{lock.parent} holds no state bundle, so there is nothing to change"
         ) from exc
+    except OSError:
+        if not lock.is_file():
+            raise
+        fd = os.open(lock, os.O_RDONLY | os.O_CLOEXEC)
     try:
         identity = ((status := os.fstat(fd)).st_dev, status.st_ino)
         if identity in _HELD.locks:
@@ -913,10 +928,20 @@ class RotationRisk:
         )
 
 
+# ── Refusals ────────────────────────────────────────────
+
+
+class ShieldRefusal(RuntimeError):
+    """A verdict the shield turned down: every allow and deny stays as it was.
+
+    Any other error of an allow or a deny can leave a part of it in place.
+    """
+
+
 # ── Tier authority: the t20 security tier ───────────────
 
 
-class SecurityTierRefusal(RuntimeError):
+class SecurityTierRefusal(ShieldRefusal):
     """A grant the t20 security tier refuses: only a break-glass override reaches the target.
 
     The security tier (``policy/20-security-deny``) holds what the
@@ -1036,7 +1061,7 @@ class SecurityTier:
 # ── Tier authority: the private ranges ──────────────────
 
 
-class PrivateRangeRefusal(RuntimeError):
+class PrivateRangeRefusal(ShieldRefusal):
     """A live allow the private-range reject would void: the address would join a set below it.
 
     A live allow feeds the allow sets, and the private-range reject sits
@@ -1370,6 +1395,35 @@ class StateBundle:
         """
         return _exclusive(self.change_lock)
 
+    @contextlib.contextmanager
+    def undone_on_failure(self, *, dnsmasq_conf: bool) -> Iterator[None]:
+        """Leave the runtime denies and what a start replays as they were when the block fails.
+
+        The files are copied before the block changes them.  So the way back
+        is a rename: it needs no space on a full disk, and a cache comes back
+        with its age.
+
+        *dnsmasq_conf* says whether the block writes that file too.  A reload
+        for another verdict can write it meanwhile, because a reload does not
+        hold the lock, and its config must stay.
+        """
+        files = [self.live_deny_resolved, self.policy_live, self.ruleset, self.override_expiry]
+        if dnsmasq_conf:
+            files.append(self.dnsmasq_conf)
+        with tempfile.TemporaryDirectory(
+            dir=self.state_dir, prefix=".undo.", ignore_cleanup_errors=True
+        ) as spare:
+            kept = {path: shutil.copy2(path, spare) for path in files if path.is_file()}
+            try:
+                yield
+            except BaseException:
+                for path in files:
+                    if path in kept:
+                        os.replace(kept[path], path)
+                    else:
+                        path.unlink(missing_ok=True)
+                raise
+
     @property
     def authoring_lock(self) -> Path:
         """The lock file [`authoring`][terok_shield.state.StateBundle.authoring] holds.
@@ -1490,21 +1544,32 @@ class StateBundle:
             live=self.read_tier(self.policy_live),
         )
 
-    def overlay_set(self, action: Action, target: str) -> None:
-        """Upsert ``{action}{target}`` into the runtime overlay (``policy/live``).
+    def overlay_set(self, action: Action, *targets: str) -> None:
+        """Upsert ``{action}{target}`` for each of *targets* into the runtime overlay (``policy/live``).
 
-        The target is validated through the parser (a malformed domain/IP
-        raises).  Any prior entry for *target* is dropped first, so a later
-        ``shield allow`` flips an earlier ``deny`` (and vice-versa) rather
-        than stacking.  An allow also drops the denied name's cached
-        addresses, or a start would replay the deny after the flip.
+        The targets are validated through the parser, and written as one: a
+        malformed domain/IP raises with none of them on record.  Any prior
+        entry for one of them, however it is spelled, is dropped first, so a
+        later ``shield allow`` flips an earlier ``deny`` (and vice-versa)
+        rather than stacking.
+
+        An allow also edits the cache of what denied names resolved to, or a
+        rebuild would bring the deny back after the flip.  An allowed name
+        leaves it with all its addresses.  An allowed address leaves the
+        answers of every denied name, but only until the name is resolved
+        again: the deny of the name then holds the address again.  To keep
+        the address, allow the name.
         """
-        (entry,) = parse_policy(f"{action}{target}")
-        kept = [e for e in self.read_tier(self.policy_live) if e.target != entry.target]
-        kept.append(entry)
-        if action == "+" and not is_ip(entry.target):
-            self._forget_deny_answers({entry.target})
-        _replace_text(self.policy_live, render_policy(kept))
+        entries = [entry for (entry,) in (parse_policy(f"{action}{target}") for target in targets)]
+        named = [entry.target for entry in entries]
+        kept = [
+            entry
+            for entry in self.read_tier(self.policy_live)
+            if not any(_same_target(entry.target, target) for target in named)
+        ]
+        if action == "+":
+            self._forget_deny_answers(set(named))
+        _replace_text(self.policy_live, render_policy([*kept, *entries]))
 
     def live_denies_of(self, target: str, addresses: Iterable[str] = ()) -> list[PolicyEntry]:
         """The operator's own runtime denies of *target*: its ``-`` entries in the overlay.
@@ -1537,16 +1602,25 @@ class StateBundle:
         dropped = _denies_of(entries, (target, *addresses))
         if not dropped:
             return []
-        self._forget_deny_answers({entry.target for entry in dropped})
+        self._forget_deny_answers({entry.target for entry in dropped if not is_ip(entry.target)})
         _replace_text(self.policy_live, render_policy([e for e in entries if e not in dropped]))
         return dropped
 
     def _forget_deny_answers(self, lifted: set[str]) -> None:
-        """Remove only the lifted names from the deny cache before publishing the overlay."""
-        cached = read_name_resolution(self.live_deny_resolved) or {}
-        still_denied = {name: ips for name, ips in cached.items() if name not in lifted}
-        if len(still_denied) < len(cached):
-            write_name_resolution(self.live_deny_resolved, still_denied)
+        """Take *lifted* out of the deny cache before the overlay is published.
+
+        A name goes with all its answers, an address goes from the answers of
+        every name.  The flat form has only addresses.
+        """
+        cached = _read_cached_ips(self.live_deny_resolved)
+        kept: list[str] = []
+        for line in cached:
+            head, *answers = line.split()
+            left = [ip for ip in answers if ip not in lifted]
+            if head.lower() not in lifted and (left or not answers):
+                kept.append(" ".join([head, *left]))
+        if kept != cached:
+            _replace_text(self.live_deny_resolved, "".join(f"{line}\n" for line in kept))
 
     def upsert_override(self, target: str, expires: str, *, reason: str) -> None:
         """Record ``+target %expires=… %reason=…`` in the t10 tier, replacing any earlier entry for *target*.
@@ -1663,6 +1737,11 @@ class StateBundle:
         return self.state_dir / "reader.pid"
 
     @property
+    def reader_log(self) -> Path:
+        """Path where the NFLOG reader says why it could not start, or ended."""
+        return self.state_dir / "reader.log"
+
+    @property
     def audit(self) -> Path:
         """Path to the per-container audit log."""
         return self.state_dir / "audit.jsonl"
@@ -1722,7 +1801,7 @@ class StateBundle:
             self.live_deny_resolved, denied_names=set(effective.live_deny_targets())
         )
         return (
-            set(effective.deny_ips())
+            _canonical_ips(effective.deny_ips())
             | set(_read_resolved_addresses(self.deny_resolved))
             | set(answers)
         )
@@ -1738,7 +1817,7 @@ class StateBundle:
         answers = _read_resolved_addresses(
             self.live_deny_resolved, denied_names=set(domain_targets(denies))
         )
-        return set(ip_targets(denies)) | set(answers)
+        return _canonical_ips(ip_targets(denies)) | set(answers)
 
     def read_security_tier(self, extra_addresses: Iterable[str] = ()) -> SecurityTier:
         """The t20 security tier this bundle records, as a [`SecurityTier`][terok_shield.state.SecurityTier] matcher.

@@ -58,11 +58,20 @@ from ..testfs import (
     VOLUME_MOUNT_DATA,
     VOLUME_MOUNT_HOST,
 )
-from ..testnet import LAN_HOST, TEST_DOMAIN, TEST_IP1
+from ..testnet import (
+    IPV6_CLOUDFLARE,
+    LAN_HOST,
+    TEST_DOMAIN,
+    TEST_IP1,
+    TEST_NET1,
+    TEST_NET1_HOST,
+    VAULT_HOST,
+)
 from .helpers import write_jsonl
 
 _CONTAINER = "test"
 _CONTAINER_ID = "deadbeefcafe1234"
+_RUNNING_PID = "4242"
 _IMAGE = "alpine:latest"
 
 _CLEARANCE_STDERR_CAP = 512
@@ -803,24 +812,77 @@ def test_status_output_formatting(
         pytest.param("deny", "deny", [], id="deny"),
     ],
 )
-def test_allow_and_deny_exit_1_when_nothing_changes(
+def test_allow_and_deny_exit_3_when_nothing_changes(
     cli_dispatch: CliDispatchHarness,
     command: str,
     method_name: str,
     outcome: object,
 ) -> None:
-    """allow/deny fail with exit code 1 when no IPs are changed."""
+    """allow/deny fail with exit code 3 when no IPs are changed."""
     getattr(cli_dispatch.shield, method_name).return_value = outcome
     with pytest.raises(SystemExit) as ctx:
         main([command, _CONTAINER, TEST_DOMAIN])
-    assert ctx.value.code == 1
+    assert ctx.value.code == 3
 
 
-def test_allow_refused_by_the_security_tier_exits_1_naming_the_way_through(
+@pytest.fixture
+def running_container(force_hook_mode: None, state_root: Path) -> Iterator[StateBundle]:
+    """The bundle of a running container whose nft fails, and whose names have no address.
+
+    Everything between the command line and the runner is real.
+    """
+    bundle = StateBundle(state_root / CONTAINERS_DIR_NAME / _CONTAINER)
+    bundle.ensure_dirs()
+    bundle.dns_tier.write_text(f"{DnsTier.LOOKUP.value}\n")
+    runner = mock.MagicMock()
+    runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "nft is gone")
+    runner.podman_inspect.return_value = _RUNNING_PID
+    runner.lookup_all.return_value = []
+    with mock.patch("terok_shield.run.SubprocessRunner", return_value=runner):
+        yield bundle
+
+
+@pytest.mark.parametrize(
+    ("command", "target", "status", "said"),
+    [
+        pytest.param("allow", VAULT_HOST, 3, "break-glass only", id="security-tier"),
+        pytest.param("allow", LAN_HOST, 3, "in a private network range", id="private-range"),
+        pytest.param(
+            "allow", TEST_NET1_HOST, 3, f"allow {TEST_NET1} to lift that deny", id="denied-range"
+        ),
+        pytest.param("allow", TEST_DOMAIN, 3, "nothing to allow", id="allow-without-an-address"),
+        pytest.param("deny", TEST_DOMAIN, 3, "nothing to deny", id="deny-without-an-address"),
+        pytest.param("allow", IPV6_CLOUDFLARE, 3, "so nothing changed", id="nft-fails-an-allow"),
+        pytest.param("deny", IPV6_CLOUDFLARE, 1, "is on record", id="nft-fails-a-deny"),
+    ],
+)
+def test_exit_status_3_says_that_the_verdict_changed_nothing(
+    running_container: StateBundle,
+    state_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    target: str,
+    status: int,
+    said: str,
+) -> None:
+    """The program that runs the CLI tells a refusal from a verdict that is in place in part."""
+    running_container.write_tier("security_deny", f"-{VAULT_HOST}\n")
+    running_container.overlay_set("-", TEST_NET1)
+    overlay = running_container.policy_live.read_text()
+
+    with pytest.raises(SystemExit) as ctx:
+        main(["--state-dir", str(state_root), command, _CONTAINER, target])
+
+    assert ctx.value.code == status
+    assert said in capsys.readouterr().err
+    assert (running_container.policy_live.read_text() == overlay) is (status == 3)
+
+
+def test_allow_refused_by_the_security_tier_exits_3_naming_the_way_through(
     cli_dispatch: CliDispatchHarness,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A security-tier refusal is an exit-1 error that names the shared address and the override.
+    """A security-tier refusal is an exit-3 error that names the shared address and the override.
 
     The clearance popup shows this stderr verbatim, so it carries the reason
     and the one remedy rather than a generic failure.
@@ -830,17 +892,17 @@ def test_allow_refused_by_the_security_tier_exits_1_naming_the_way_through(
     )
     with pytest.raises(SystemExit) as ctx:
         main(["allow", _CONTAINER, TEST_DOMAIN])
-    assert ctx.value.code == 1
+    assert ctx.value.code == 3
     err = capsys.readouterr().err
     assert TEST_IP1 in err
     assert "break-glass only: use a shield.override" in err
 
 
-def test_allow_refused_for_a_private_address_exits_1_naming_both_ways_through(
+def test_allow_refused_for_a_private_address_exits_3_naming_both_ways_through(
     cli_dispatch: CliDispatchHarness,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A private-range refusal is an exit-1 error, in one line a clearance popup can show whole.
+    """A private-range refusal is an exit-3 error, in one line a clearance popup can show whole.
 
     The verdict helper forwards 512 bytes of stderr, so the line has to say
     why and what to do next within them.
@@ -848,7 +910,7 @@ def test_allow_refused_for_a_private_address_exits_1_naming_both_ways_through(
     cli_dispatch.shield.allow.side_effect = PrivateRangeRefusal(TEST_DOMAIN, address=LAN_HOST)
     with pytest.raises(SystemExit) as ctx:
         main(["allow", _CONTAINER, TEST_DOMAIN])
-    assert ctx.value.code == 1
+    assert ctx.value.code == 3
     err = capsys.readouterr().err
     assert f"{TEST_DOMAIN} resolves to {LAN_HOST}, in a private network range" in err
     assert "write it into shield.allow and reload the policy" in err

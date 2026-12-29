@@ -333,14 +333,10 @@ def validate_target(target: str) -> None:
     wildcards, no CIDRs — layers its own check on top.
 
     Raises:
-        ValueError: When *target* is neither a domain, an IP literal, nor a CIDR.
+        ValueError: When *target* is neither a domain, an IP literal, nor a
+            CIDR, or carries an IPv6 zone (``%eth0``), which no nft set takes.
     """
-    try:
-        ipaddress.ip_network(target, strict=False)
-        return
-    except ValueError:
-        pass
-    if not _DOMAIN.fullmatch(target):
+    if "%" in target or not (is_ip(target) or _DOMAIN.fullmatch(target)):
         raise ValueError(f"invalid target: {target!r}")
 
 

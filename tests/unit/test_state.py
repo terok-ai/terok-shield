@@ -3,6 +3,7 @@
 
 """Tests for per-container state bundle layout (state.py)."""
 
+import errno
 import fcntl
 import ipaddress
 import os
@@ -28,6 +29,7 @@ from terok_shield.state import (
     RotationRisk,
     SecurityTier,
     SecurityTierRefusal,
+    ShieldRefusal,
     StateBundle,
     check_private_range,
     override_entry,
@@ -40,7 +42,7 @@ from terok_shield.state import (
     write_name_resolution,
 )
 
-from ..testfs import FAKE_STATE_DIR, READER_PID_FILENAME
+from ..testfs import FAKE_STATE_DIR, READER_LOG_FILENAME, READER_PID_FILENAME
 from ..testnet import (
     ANY_IPV4,
     AWS_IMDS_V4,
@@ -103,6 +105,7 @@ def test_bundle_version_is_positive_int() -> None:
         pytest.param("dns_tier", FAKE_STATE_DIR / "dns.tier", id="dns-tier"),
         pytest.param("container_id", FAKE_STATE_DIR / "container.id", id="container-id"),
         pytest.param("reader_pid", FAKE_STATE_DIR / READER_PID_FILENAME, id="reader-pid"),
+        pytest.param("reader_log", FAKE_STATE_DIR / READER_LOG_FILENAME, id="reader-log"),
         pytest.param("change_lock", FAKE_STATE_DIR / "change.lock", id="change-lock"),
         pytest.param("authoring_lock", FAKE_STATE_DIR / "authoring.lock", id="authoring-lock"),
         pytest.param(
@@ -553,6 +556,139 @@ def test_a_lift_of_a_target_no_deny_holds_writes_nothing(
     assert bundle.lift_live_denies(LAN_HOST, [LAN_HOST]) == []
 
     replace_text.assert_not_called()
+
+
+def _files(bundle: StateBundle) -> dict[Path, tuple[bytes, int]]:
+    """Every file under the state directory, with its content and its age."""
+    return {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in bundle.state_dir.rglob("*")
+        if path.is_file()
+    }
+
+
+def _replayable(tmp_path: Path) -> StateBundle:
+    """A bundle with a denied name, its answers and an old ruleset, but no deadlines of overrides."""
+    bundle = _overlay(tmp_path, f"-{LAN_DOMAIN}\n")
+    write_name_resolution(bundle.live_deny_resolved, {LAN_DOMAIN: [LAN_HOST]})
+    bundle.write_ruleset("as denied")
+    os.utime(bundle.live_deny_resolved, (1, 1))
+    return bundle
+
+
+@pytest.mark.parametrize("failure", [OSError("disk full"), KeyboardInterrupt()], ids=repr)
+def test_a_failed_change_leaves_every_file_as_it_was(
+    tmp_path: Path, failure: BaseException
+) -> None:
+    """The cache comes back with its age, a file that the block made goes, and no copy stays."""
+    bundle = _replayable(tmp_path)
+    before = _files(bundle)
+
+    def change() -> None:
+        with bundle.undone_on_failure(dnsmasq_conf=True):
+            bundle.lift_live_denies(LAN_DOMAIN)
+            bundle.write_ruleset("as lifted")
+            bundle.override_expiry.write_text("new")
+            bundle.dnsmasq_conf.write_text("new")
+            raise failure
+
+    with pytest.raises(type(failure)):
+        change()
+
+    assert _files(bundle) == before
+
+
+def test_a_failed_change_keeps_the_config_of_a_reload_beside_it(tmp_path: Path) -> None:
+    """dnsmasq reloads for another verdict without the lock, and its sinkhole must stay."""
+    bundle = _replayable(tmp_path)
+    bundle.dnsmasq_conf.write_text("before")
+
+    def change() -> None:
+        with bundle.undone_on_failure(dnsmasq_conf=False):
+            bundle.dnsmasq_conf.write_text("of the other verdict")
+            raise OSError("nft failed")
+
+    with pytest.raises(OSError, match="nft failed"):
+        change()
+
+    assert bundle.dnsmasq_conf.read_text() == "of the other verdict"
+
+
+def test_a_change_that_succeeds_keeps_what_it_wrote(tmp_path: Path) -> None:
+    """Only a failure puts the files back, and the copies go either way."""
+    bundle = _replayable(tmp_path)
+
+    with bundle.undone_on_failure(dnsmasq_conf=True):
+        bundle.lift_live_denies(LAN_DOMAIN)
+        bundle.write_ruleset("as lifted")
+
+    assert {path.name: content for path, (content, _age) in _files(bundle).items()} == {
+        bundle.policy_live.name: b"",
+        bundle.live_deny_resolved.name: b"",
+        bundle.ruleset.name: b"as lifted",
+    }
+
+
+def test_a_change_succeeds_also_when_its_copies_cannot_go(tmp_path: Path) -> None:
+    """What the block did holds, so the caller must not hear of a failure."""
+    bundle = _replayable(tmp_path)
+
+    try:
+        with bundle.undone_on_failure(dnsmasq_conf=True):
+            bundle.write_ruleset("as lifted")
+            bundle.state_dir.chmod(0o500)
+    finally:
+        bundle.state_dir.chmod(0o700)
+
+    assert bundle.ruleset.read_text() == "as lifted"
+
+
+def test_a_change_does_not_begin_without_room_for_the_way_back(tmp_path: Path) -> None:
+    """On a full disk the copies fail first, with every file still as it was."""
+    bundle = _replayable(tmp_path)
+    before = _files(bundle)
+
+    with (
+        mock.patch("terok_shield.state.shutil.copy2", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+        bundle.undone_on_failure(dnsmasq_conf=True),
+    ):
+        pytest.fail("the block ran")
+
+    assert _files(bundle) == before
+
+
+def test_the_overlay_records_a_group_of_targets_in_one_write(tmp_path: Path) -> None:
+    """A denied name brings its addresses along, and each of them flips its earlier entry."""
+    bundle = _overlay(tmp_path, f"+{TEST_IP1}/32\n-{TEST_IP2}\n+{TEST_DOMAIN}\n")
+
+    with mock.patch("terok_shield.state.os.replace", wraps=os.replace) as replace:
+        bundle.overlay_set("-", TEST_IP1, LAN_HOST, TEST_DOMAIN)
+
+    replace.assert_called_once()
+    assert bundle.policy_live.read_text() == (
+        f"-{TEST_IP2}\n-{TEST_IP1}\n-{LAN_HOST}\n-{TEST_DOMAIN}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        pytest.param(f"{TEST_DOMAIN}.", id="trailing-dot"),
+        pytest.param(f"{TEST_DOMAIN}\n+{TEST_DOMAIN2}", id="two-entries"),
+        pytest.param("# nothing", id="no-entry"),
+    ],
+)
+def test_the_overlay_records_none_of_a_group_with_a_malformed_target(
+    tmp_path: Path, malformed: str
+) -> None:
+    """Half a deny on record would come up at the next rebuild, after an error said otherwise."""
+    bundle = _overlay(tmp_path, f"+{TEST_IP1}\n")
+
+    with pytest.raises(ValueError):
+        bundle.overlay_set("-", TEST_IP1, malformed)
+
+    assert bundle.policy_live.read_text() == f"+{TEST_IP1}\n"
 
 
 def test_resolve_only_domains_joins_the_overrides_and_the_port_allows(tmp_path: Path) -> None:
@@ -1119,9 +1255,11 @@ def test_security_tier_skips_an_unparsable_cached_address() -> None:
     assert SecurityTier(addresses=("garbage", TEST_IP1)).address_refusing(TEST_IP1) == TEST_IP1
 
 
-def test_security_tier_refusal_is_a_runtime_error() -> None:
-    """Callers that treat runtime failures alike (both CLIs) report it without special-casing."""
-    assert isinstance(SecurityTierRefusal(VAULT_HOST, entry=VAULT_HOST), RuntimeError)
+@pytest.mark.parametrize("refusal", [SecurityTierRefusal, PrivateRangeRefusal])
+def test_a_refusal_of_tier_authority_is_a_shield_refusal(refusal: type[Exception]) -> None:
+    """One class says that nothing changed.  To a caller that needs no more it is a RuntimeError."""
+    assert issubclass(refusal, ShieldRefusal)
+    assert issubclass(ShieldRefusal, RuntimeError)
 
 
 # ── the private ranges, for a live allow ──────────────────────────────────
@@ -1755,6 +1893,39 @@ def test_a_change_makes_another_thread_wait(tmp_path: Path) -> None:
     other.join(timeout=5)
     assert entered.is_set()
     assert not _lock_taken(bundle.change_lock)
+
+
+_OPEN = os.open
+
+
+def _read_only_disk(path: Path, flags: int, *args: int) -> int:
+    """``os.open`` on a filesystem that was remounted read-only."""
+    if flags & os.O_RDWR:
+        raise OSError(errno.EROFS, "Read-only file system")
+    return _OPEN(path, flags, *args)
+
+
+def test_a_read_only_disk_still_gives_the_lock(tmp_path: Path) -> None:
+    """A deny takes the lock first, and nft can close the container without a file."""
+    bundle = _override_bundle(tmp_path, "")
+    bundle.change_lock.touch()
+
+    with mock.patch("terok_shield.state.os.open", _read_only_disk):
+        with bundle.change():
+            assert _lock_taken(bundle.change_lock)
+        assert not _lock_taken(bundle.change_lock)
+
+
+def test_a_read_only_disk_without_the_lock_file_gives_no_lock(tmp_path: Path) -> None:
+    """There is nothing to hold, so the change does not begin."""
+    bundle = _override_bundle(tmp_path, "")
+
+    with (
+        mock.patch("terok_shield.state.os.open", _read_only_disk),
+        pytest.raises(OSError, match="Read-only file system"),
+        bundle.change(),
+    ):
+        pytest.fail("the block ran")
 
 
 def test_an_authoring_leaves_the_change_lock_free(tmp_path: Path) -> None:

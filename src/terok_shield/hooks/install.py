@@ -132,6 +132,11 @@ class HooksInstaller:
     target_dir: Path = field(default_factory=_default_target_dir)
     """Directory the hook scripts, ballast, and JSON descriptors all live in."""
 
+    @property
+    def reader_entrypoint(self) -> Path:
+        """The installed hook that starts the reader of a container, and ends it."""
+        return self.target_dir / _READER_ENTRYPOINT_NAME
+
     def _receipt(self) -> SetupReceipt:
         """Describe only Shield's own installed hook generation."""
         from ..paths import reader_script_path
@@ -207,9 +212,9 @@ class HooksInstaller:
         require_setup(self._check_tools())
         receipt = self._receipt()
         receipt.clear()
-        install_reader_resource()
         self.target_dir.mkdir(parents=True, exist_ok=True)
         _write_role_files(self.target_dir)
+        install_reader_resource()  # last: a new hook can start an old reader, not the reverse
         ensure_user_hooks_dir_configured(self.target_dir)
         require_setup(self._check_artifacts())
         receipt.write()

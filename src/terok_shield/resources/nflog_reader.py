@@ -24,19 +24,11 @@ all; the clearance prompts still flow.
 
 Subscribes to the kernel's NFLOG group inside a single container's network
 namespace, deduplicates by destination, and publishes each unique terminal
-refusal as an event.  Events always travel as JSON; the reader itself never
-speaks D-Bus.  Two destinations are supported:
-
-* ``--emit=socket`` (default): write events to a unix socket served by the
-  ``terok-clearance`` hub.  The hub lives in the *host* user namespace, where
-  it can emit the matching ``org.terok.Shield1`` signals onto the session
-  bus.  The reader itself is stuck inside ``NS_ROOTLESS`` (that's where
-  the container netns lives) and the session ``dbus-daemon`` rejects its
-  ``SO_PEERCRED`` check — so the reader can't emit D-Bus directly.
-
-* ``--emit=json``: write events as JSON lines on stdout.  Drives the
-  ``terok-shield simple-clearance`` terminal fallback, which runs in the
-  operator's own userns and parses the stream directly.
+refusal as an event: one JSON line to a unix socket.  A ``terok-clearance``
+hub serves it, or the ``terok-shield simple-clearance`` terminal in its place.
+Both live in the *host* user namespace, the reader inside ``NS_ROOTLESS``
+(that's where the container netns lives); a socket file in the user's runtime
+dir crosses that boundary.
 
 The OCI bridge hook spawns one reader per shielded container at
 ``createRuntime`` and SIGTERMs it at ``poststop`` — the process tree is what
@@ -65,7 +57,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from uuid import uuid4
 
 _log = logging.getLogger("terok-shield.nflog-reader")
 
@@ -74,6 +66,10 @@ _log = logging.getLogger("terok-shield.nflog-reader")
 # import the canonical constants from ``terok_shield._hub_events``.
 _EVENT_SOCKET_RELATIVE_ROOT = Path("terok") / "events"
 _INGESTER_SOCKET_BASENAME = "ingester.sock"
+
+#: Cap on each connect and send, so that a hub which hangs, or a terminal that
+#: is suspended, does not stop the audit log.
+_IO_TIMEOUT_S = 0.5
 
 # Keep in sync with ``terok_shield.validation.SAFE_CONTAINER_ID``.  This
 # script is installed as a standalone resource and cannot import the
@@ -226,10 +222,9 @@ def main() -> None:  # pragma: no cover - real argparse + subprocess re-exec
     On first entry (``_TEROK_SHIELD_NFLOG_NSENTER`` unset) this process re-execs
     itself under ``nsenter`` — with ``podman unshare`` prepended when we're not
     already in ``NS_ROOTLESS`` — so the NFLOG bind happens in the container's
-    netns.  The re-exec carries the same ``--emit``, ``--annotations``,
-    ``--container-id`` and ``--hub-socket`` choice forward, so the destination
-    (unix socket or stdout JSON), the per-container hub path, and the
-    orchestrator dossier all stay whatever the caller picked.
+    netns.  The re-exec carries the same ``--annotations``, ``--container-id``
+    and ``--hub-socket`` choice forward, so the hub path and the orchestrator
+    dossier stay whatever the caller picked.
     """
     args = _parse_args()
     logging.basicConfig(level=logging.INFO, format="nflog-reader: %(message)s")
@@ -238,14 +233,13 @@ def main() -> None:  # pragma: no cover - real argparse + subprocess re-exec
         _reexec_inside_container_netns(
             args.state_dir,
             args.container,
-            args.emit,
             args.annotations_raw,
             args.container_id,
             args.hub_socket,
         )
         return
 
-    emitter = _select_emitter(args.emit, args.container_id, args.hub_socket)
+    emitter = SocketEmitter(_resolve_hub_socket_path(args.container_id, args.hub_socket))
     session = ReaderSession(
         state_dir=args.state_dir,
         container=args.container,
@@ -256,18 +250,6 @@ def main() -> None:  # pragma: no cover - real argparse + subprocess re-exec
         session.run()
     finally:
         emitter.close()
-
-
-def _select_emitter(mode: str, container_id: str = "", hub_socket: str = "") -> EventEmitter:
-    """Pick the emitter matching ``--emit`` — socket by default, JSON for the CLI.
-
-    The socket emitter's target is resolved by ``_resolve_hub_socket_path``,
-    which honours an explicit ``--hub-socket`` override or a per-container
-    path derived from ``--container-id``.
-    """
-    if mode == "json":
-        return JsonEmitter()
-    return SocketEmitter(_resolve_hub_socket_path(container_id, hub_socket))
 
 
 def _validate_container_id(container_id: str) -> str:
@@ -337,7 +319,6 @@ def _resolve_hub_socket_path(container_id: str = "", hub_socket: str = "") -> Pa
 def _reexec_inside_container_netns(
     state_dir: Path,
     container: str,
-    emit: str,
     annotations_raw: str,
     container_id: str,
     hub_socket: str,
@@ -371,7 +352,6 @@ def _reexec_inside_container_netns(
         str(script),
         str(state_dir),
         container,
-        f"--emit={emit}",
         f"--annotations={annotations_raw}",
         f"--container-id={container_id}",
         f"--hub-socket={hub_socket}",
@@ -497,7 +477,7 @@ class ReaderSession:
         *,
         state_dir: Path,
         container: str,
-        emitter: EventEmitter,
+        emitter: SocketEmitter,
         static_dossier: Dossier | None = None,
     ) -> None:
         """Prepare the session; the socket is opened in [`run`][terok_shield.resources.nflog_reader.ReaderSession.run].
@@ -544,6 +524,8 @@ class ReaderSession:
         self._last_emit: dict[str, float] = {}
         self._last_audit: dict[str, float] = {}
         self._pruned_at = float("-inf")
+        # A restarted reader must not repeat the IDs of requests the hub still holds.
+        self._request_nonce = uuid4().hex
         self._next_id = 1
         self._stop_requested = False
 
@@ -566,10 +548,14 @@ class ReaderSession:
         """Read NFLOG messages, dedupe per rolling window, emit one signal per hit."""
         self._domain_cache.refresh()
         while not self._stop_requested:
+            hub = self._emitter.connection
             try:
-                readable, _, _ = select.select([sock], [], [], 1.0)
+                readable, _, _ = select.select([sock, hub] if hub else [sock], [], [], 1.0)
             except (OSError, ValueError):
                 return
+            if hub in readable:  # a hub never writes: its connection has ended
+                self._emitter.close()
+                self._last_emit.clear()
             if sock not in readable:
                 continue
             now = time.monotonic()
@@ -625,11 +611,8 @@ class ReaderSession:
         dossier = self._resolve_dossier()
         if audit_fresh and self._append_audit_record(event, domain, dossier):
             self._last_audit[dedup_key] = now
-        if emit_fresh:
-            request_id = f"{self._container}:{self._next_id}"
-            self._next_id += 1
-            if self._emit_connection_blocked(event, domain, request_id, dossier):
-                self._last_emit[dedup_key] = now
+        if emit_fresh and self._emit_connection_blocked(event, domain, dossier):
+            self._last_emit[dedup_key] = now
 
     def _prune(self, now: float) -> None:
         """Forget dedup keys whose window has passed — at most once per window.
@@ -658,10 +641,14 @@ class ReaderSession:
         self,
         event: _RawPacketEvent,
         domain: str,
-        request_id: str,
         dossier: Dossier,
     ) -> bool:
         """Publish one ``ConnectionBlocked`` for *event* — caller supplies the domain.
+
+        The wire dedup window belongs to one connection.  Whoever listens at
+        the end of a new one knows none of the earlier requests, so the
+        window starts again and the next refusal of each destination goes
+        out at once.
 
         Audit-vs-wire dedup is split: ``_maybe_emit`` decides
         independently whether each side should fire and tracks them
@@ -672,7 +659,10 @@ class ReaderSession:
         when it was dropped (socket emitter: hub unreachable).  Callers
         use the result to decide whether to mark the wire dedup window.
         """
-        return self._emitter.connection_blocked(
+        request_id = f"{self._request_nonce}:{self._next_id}"
+        self._next_id += 1
+        hub = self._emitter.connection
+        accepted = self._emitter.connection_blocked(
             BlockedEvent(
                 container=self._container,
                 request_id=request_id,
@@ -683,6 +673,9 @@ class ReaderSession:
                 dossier=dossier,
             )
         )
+        if self._emitter.connection is not hub:
+            self._last_emit.clear()
+        return accepted
 
     def _resolve_dossier(self) -> Dossier:
         """Merge the orchestrator's wire-dossier JSON file into the static floor.
@@ -774,8 +767,7 @@ class ReaderSession:
 
 # ── Wire-payload builders ─────────────────────────────────────────────
 #
-# One canonical place for the JSON shape so the two emitters can't
-# silently drift on a future field addition.
+# One canonical place for the JSON shape of the events.
 
 
 def _started_payload(container: str) -> dict:
@@ -813,52 +805,23 @@ def _pending_payload(event: BlockedEvent) -> dict:
     }
 
 
-# ── Emission strategies ───────────────────────────────────────────────
-
-
-class EventEmitter(Protocol):
-    """The two publishing channels a reader can speak — hub socket or JSON stdout."""
-
-    def container_started(self, container: str) -> None:
-        """Publish a ``ContainerStarted`` lifecycle event."""
-        ...
-
-    def container_exited(self, container: str, *, reason: str) -> None:
-        """Publish a ``ContainerExited`` lifecycle event."""
-        ...
-
-    def connection_blocked(self, event: BlockedEvent) -> bool:
-        """Publish one unique-destination block event.
-
-        Returns ``True`` if the event was successfully delivered,
-        ``False`` if it was dropped (e.g. hub socket unreachable).
-        """
-        ...
-
-    def close(self) -> None:
-        """Release any held resources (sockets, file handles); no-op when stateless."""
-        ...
+# ── Emission ──────────────────────────────────────────────────────────
 
 
 class SocketEmitter:
     """Stream JSON events to the hub's unix-socket ingester.
 
-    The hub owns the D-Bus bus name in host userns and re-emits the signals
-    we feed it.  We only have the socket file to cross the userns boundary:
-    ``dbus-send --session`` from ``NS_ROOTLESS`` is rejected by the session
-    ``dbus-daemon``'s ``SO_PEERCRED`` check, but a plain AF_UNIX stream to
-    the same user's runtime dir still works fine.
-
     Reconnect-on-failure lazily, so a hub restart doesn't kill the reader.
     A persistent missing hub is logged once and then silently swallowed —
     the NFLOG reader stays useful (counter, audit log) even when no hub is
-    up to receive the events.
+    up to receive the events.  A hub that hangs holds each event up for no
+    longer than ``_IO_TIMEOUT_S`` per try.
     """
 
     def __init__(self, path: Path) -> None:
         """Remember the socket path but don't connect until the first send."""
         self._path = path
-        self._sock: socket.socket | None = None
+        self.connection: socket.socket | None = None
         self._warned_unreachable = False
 
     def container_started(self, container: str) -> None:
@@ -875,17 +838,18 @@ class SocketEmitter:
 
     def close(self) -> None:
         """Disconnect from the hub socket if we're currently connected."""
-        if self._sock is not None:
+        if self.connection is not None:
             with contextlib.suppress(OSError):
-                self._sock.close()
-            self._sock = None
+                self.connection.close()
+            self.connection = None
 
     def _ensure_connected(self) -> bool:
         """Lazily connect; return True on success, False when the hub is absent."""
-        if self._sock is not None:
+        if self.connection is not None:
             return True
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(_IO_TIMEOUT_S)
             sock.connect(str(self._path))
         except OSError:
             # ConnectionError subclasses OSError — covered by the single catch.
@@ -893,28 +857,23 @@ class SocketEmitter:
                 _log.warning("hub event socket unreachable at %s", self._path)
                 self._warned_unreachable = True
             return False
-        self._sock = sock
+        self.connection = sock
         self._warned_unreachable = False
         return True
 
     def _send(self, payload: dict) -> bool:
         """Serialise *payload* to a JSON line and push it to the hub socket.
 
-        Returns ``True`` on successful send, ``False`` when the hub
-        swallowed neither a fresh nor a reconnected attempt.  One
-        reconnect is tried automatically: a hub restart leaves our
-        cached socket fd dangling, so the first write fails with
-        ``BrokenPipeError`` / ``ConnectionResetError``; reopening
-        against the (now fresh) socket file lets the same event land
-        on the new hub instead of being silently lost to
-        ``_maybe_emit``'s dedup window.
+        Returns ``True`` when the socket took the line; the hub does not
+        confirm it.  A hub restart leaves the cached socket dangling, so one
+        reconnect sends the same line again.
         """
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
         for attempt in (1, 2):
-            if not self._ensure_connected() or self._sock is None:
+            if not self._ensure_connected() or self.connection is None:
                 return False
             try:
-                self._sock.sendall(line)
+                self.connection.sendall(line)
                 return True
             except OSError as exc:
                 # ConnectionError subclasses OSError — covered by the single catch.
@@ -924,28 +883,6 @@ class SocketEmitter:
                     _log.warning("hub event socket send failed: %s", exc)
                 self.close()
         return False
-
-
-class JsonEmitter:
-    """Publish events as JSON lines on stdout — drives the terminal fallback CLI."""
-
-    def container_started(self, container: str) -> None:
-        """Emit a ``container_started`` JSON line."""
-        _print_json(_started_payload(container))
-
-    def container_exited(self, container: str, *, reason: str) -> None:
-        """Emit a ``container_exited`` JSON line."""
-        _print_json(_exited_payload(container, reason))
-
-    def connection_blocked(self, event: BlockedEvent) -> bool:
-        """Emit a ``pending`` JSON line carrying the full event payload."""
-        _print_json(_pending_payload(event))
-        # Stdout writes are effectively unfailable here; the fallback
-        # CLI treats every emit as delivered.
-        return True
-
-    def close(self) -> None:
-        """No-op — the JSON emitter holds no external state."""
 
 
 # ── NFLOG socket / parsing ────────────────────────────────────────────
@@ -1171,22 +1108,13 @@ class _DomainCache:
 
 
 def _parse_args() -> argparse.Namespace:  # pragma: no cover - thin argparse wrapper
-    """Define the CLI surface — positional state_dir + container, ``--emit``, dossier."""
+    """Define the CLI surface — positional state_dir + container, hub socket, dossier."""
     parser = argparse.ArgumentParser(
         prog="nflog-reader",
         description="Stream one container's blocked-connection events to the clearance flow.",
     )
     parser.add_argument("state_dir", type=Path, help="Per-container shield state directory.")
     parser.add_argument("container", help="Container name (carried in event payloads).")
-    parser.add_argument(
-        "--emit",
-        choices=("socket", "json"),
-        default="socket",
-        help=(
-            "Where to publish events: the hub's unix-socket ingester (default) "
-            "or JSON lines on stdout for the terminal fallback CLI."
-        ),
-    )
     parser.add_argument(
         "--annotations",
         default="{}",
@@ -1241,11 +1169,6 @@ def _parse_annotations(raw: str) -> Dossier:
         _log.warning("ignoring non-object --annotations payload: %r", raw)
         return {}
     return {str(k): str(v) for k, v in decoded.items()}
-
-
-def _print_json(payload: dict) -> None:
-    """Emit *payload* as a single compact JSON line on stdout."""
-    print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":  # pragma: no cover - script entry point

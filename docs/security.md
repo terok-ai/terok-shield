@@ -306,8 +306,8 @@ is a live `allow`, `deny` and lift, an override grant and revoke, a rebuild
 table it publishes, a reset of the allow sets, and the timed window. So no
 verb acts on a policy that another verb is changing, and a rebuild never
 seeds a set from a policy older than the one on record. An `allow` or a
-`deny` of a name is several changes: it takes the lock once for each address
-and once for the name.
+`deny` of a name is up to two changes: an `allow` takes the lock once for all
+addresses and once for the name, a `deny` once for the whole.
 
 The lock is held for kernel and file work only. Names are resolved and
 dnsmasq is restarted outside it, so a `deny` or a revoke never waits on a

@@ -29,7 +29,7 @@ from .. import Shield, ShieldConfig, ShieldMode, ShieldState
 from ..commands import COMMANDS, needs_container
 from ..container import resolve_state_dir as resolve_container_state_dir
 from ..run import ExecError
-from ..state import recorded_dns_tier
+from ..state import ShieldRefusal, recorded_dns_tier
 from ..verbs._common import print_rotation_risk
 
 if TYPE_CHECKING:
@@ -37,6 +37,9 @@ if TYPE_CHECKING:
 from ..validation import validate_container_name
 
 # ── Entry point ──────────────────────────────────────────
+
+# A refused verdict changed nothing.  Any other failure exits with 1, a usage error with 2.
+_EXIT_REFUSED = 3
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -73,7 +76,7 @@ def main(argv: list[str] | None = None) -> None:
         _dispatch(args)
     except (RuntimeError, ValueError, ExecError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(_EXIT_REFUSED if isinstance(e, ShieldRefusal) else 1)
 
 
 # ── Command dispatch ─────────────────────────────────────
