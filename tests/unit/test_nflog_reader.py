@@ -918,6 +918,7 @@ class TestReaderSession:
         """Hub unreachable → emit fails → retry on next NFLOG tick must still fire."""
 
         class _FlakyEmitter:
+            connection = None
             calls = 0
 
             def container_started(self, container: str) -> None: ...
@@ -936,6 +937,30 @@ class TestReaderSession:
         session._maybe_emit(raw, now=0.0)
         session._maybe_emit(raw, now=1.0)
         assert emitter.calls == 2
+
+    def test_a_hub_that_comes_in_the_middle_of_a_send_is_asked_again_too(
+        self, tmp_path: Path
+    ) -> None:
+        """The emitter reconnects on its own then, so that nobody sees the old connection end."""
+        path = tmp_path / READER_EVENTS_SOCK_FILENAME
+        emitter = reader.SocketEmitter(path)
+        session = reader.ReaderSession(state_dir=tmp_path, container="c1", emitter=emitter)
+        first, second = (
+            reader._RawPacketEvent(dest=dest, port=443, proto=socket.IPPROTO_TCP)
+            for dest in (TEST_IP1, TEST_IP2)
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+            hub.bind(str(path))
+            hub.listen()
+            session._maybe_emit(first, now=0.0)
+            hub.accept()[0].close()
+            for event in (second, first, second):
+                session._maybe_emit(event, now=1.0)
+            with hub.accept()[0] as connection:
+                emitter.close()
+                asked = [json.loads(line)["dest"] for line in connection.makefile()]
+
+        assert asked == [TEST_IP2, TEST_IP1]
 
     def test_the_next_hub_is_asked_about_the_same_destination(self, tmp_path: Path) -> None:
         """The open requests of a hub that ends are gone, long before the dedup window is."""
@@ -1193,6 +1218,8 @@ class TestAuditBlockAppend:
         """
 
         class _AlwaysFailingEmitter:
+            connection = None
+
             def container_started(self, container: str) -> None: ...
             def container_exited(self, container: str, *, reason: str) -> None: ...
             def close(self) -> None: ...
@@ -1246,6 +1273,8 @@ class TestAuditBlockAppend:
         """
 
         class _AlwaysFailingEmitter:
+            connection = None
+
             def container_started(self, container: str) -> None: ...
             def container_exited(self, container: str, *, reason: str) -> None: ...
             def close(self) -> None: ...

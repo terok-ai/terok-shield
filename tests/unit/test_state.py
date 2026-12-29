@@ -584,20 +584,33 @@ def test_a_failed_change_leaves_every_file_as_it_was(
     bundle = _replayable(tmp_path)
     before = _files(bundle)
 
-    with pytest.raises(type(failure)), bundle.undone_on_failure():
+    with pytest.raises(type(failure)), bundle.undone_on_failure(dnsmasq_conf=True):
         bundle.lift_live_denies(LAN_DOMAIN)
         bundle.write_ruleset("as lifted")
         bundle.override_expiry.write_text("new")
+        bundle.dnsmasq_conf.write_text("new")
         raise failure
 
     assert _files(bundle) == before
+
+
+def test_a_failed_change_keeps_the_config_of_a_reload_beside_it(tmp_path: Path) -> None:
+    """dnsmasq reloads for another verdict without the lock, and its sinkhole must stay."""
+    bundle = _replayable(tmp_path)
+    bundle.dnsmasq_conf.write_text("before")
+
+    with pytest.raises(OSError), bundle.undone_on_failure(dnsmasq_conf=False):
+        bundle.dnsmasq_conf.write_text("of the other verdict")
+        raise OSError("nft failed")
+
+    assert bundle.dnsmasq_conf.read_text() == "of the other verdict"
 
 
 def test_a_change_that_succeeds_keeps_what_it_wrote(tmp_path: Path) -> None:
     """Only a failure puts the files back, and the copies go either way."""
     bundle = _replayable(tmp_path)
 
-    with bundle.undone_on_failure():
+    with bundle.undone_on_failure(dnsmasq_conf=True):
         bundle.lift_live_denies(LAN_DOMAIN)
         bundle.write_ruleset("as lifted")
 
@@ -608,6 +621,20 @@ def test_a_change_that_succeeds_keeps_what_it_wrote(tmp_path: Path) -> None:
     }
 
 
+def test_a_change_succeeds_also_when_its_copies_cannot_go(tmp_path: Path) -> None:
+    """What the block did holds, so the caller must not hear of a failure."""
+    bundle = _replayable(tmp_path)
+
+    try:
+        with bundle.undone_on_failure(dnsmasq_conf=True):
+            bundle.write_ruleset("as lifted")
+            bundle.state_dir.chmod(0o500)
+    finally:
+        bundle.state_dir.chmod(0o700)
+
+    assert bundle.ruleset.read_text() == "as lifted"
+
+
 def test_a_change_does_not_begin_without_room_for_the_way_back(tmp_path: Path) -> None:
     """On a full disk the copies fail first, with every file still as it was."""
     bundle = _replayable(tmp_path)
@@ -616,7 +643,7 @@ def test_a_change_does_not_begin_without_room_for_the_way_back(tmp_path: Path) -
     with (
         mock.patch("terok_shield.state.shutil.copy2", side_effect=OSError("disk full")),
         pytest.raises(OSError, match="disk full"),
-        bundle.undone_on_failure(),
+        bundle.undone_on_failure(dnsmasq_conf=True),
     ):
         pytest.fail("the block ran")
 

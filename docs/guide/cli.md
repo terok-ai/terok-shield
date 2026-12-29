@@ -214,8 +214,8 @@ stays refused while your `deny` holds it. The allow takes that deny back and
 grants nothing: the host is as reachable as it was before the deny. The verb
 says so and exits zero, and the audit log records `deny_lifted`. When a file
 cannot be written or nft fails, the deny stays and you can repeat the allow.
-When only dnsmasq fails to reload, the verb fails with the deny lifted: the
-name resolves again after the next reload or start. The lift takes back the
+When only dnsmasq fails to reload, the verb fails with the deny lifted: restart
+the container to resolve the name again. The lift takes back the
 deny of the target it is given: lift the deny of a name by that name, and the
 deny of a range by that range. With no such deny, the allow is refused as above.
 
@@ -293,10 +293,12 @@ The deny is recorded as a `-` line in the `policy/live` overlay, so it persists
 across `up`/`down` cycles and container restarts and flips any prior allow of
 the same target. The running container takes all addresses of the target into
 its `t20_security_deny` set, or none of them: then the verb fails, and the next
-`up` or `down` applies the deny. Repeating the verb repairs it too. When the
-deny cannot be recorded, on a full disk for example, the verb fails but still
-closes the running container: repeat the deny, or the next `up` or `down` opens
-it again. A stopped container applies the deny at its next start.
+`up` or `down` applies the deny. Repeating the verb repairs it too. When a file
+cannot be written, on a full disk for example, the verb fails but still closes
+the running container, unless nft fails too and stderr says so. Repeat the deny
+until it succeeds: before that, the next `allow`, `deny`, `up`, `down` or start
+can open the container again. A stopped container applies the deny at its next
+start.
 
 Every tier records the name as well as its addresses. A project allow of
 that name loses its [pins](../security.md#the-pinned-allow) immediately.

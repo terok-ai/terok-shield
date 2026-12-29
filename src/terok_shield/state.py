@@ -1396,21 +1396,23 @@ class StateBundle:
         return _exclusive(self.change_lock)
 
     @contextlib.contextmanager
-    def undone_on_failure(self) -> Iterator[None]:
+    def undone_on_failure(self, *, dnsmasq_conf: bool) -> Iterator[None]:
         """Leave the runtime denies and what a start replays as they were when the block fails.
 
         The files are copied before the block changes them.  So the way back
         is a rename: it needs no space on a full disk, and a cache comes back
         with its age.
+
+        *dnsmasq_conf* says whether the block writes that file too.  A reload
+        for another verdict can write it meanwhile, because a reload does not
+        hold the lock, and its config must stay.
         """
-        files = (
-            self.live_deny_resolved,
-            self.policy_live,
-            self.ruleset,
-            self.override_expiry,
-            self.dnsmasq_conf,
-        )
-        with tempfile.TemporaryDirectory(dir=self.state_dir, prefix=".undo.") as spare:
+        files = [self.live_deny_resolved, self.policy_live, self.ruleset, self.override_expiry]
+        if dnsmasq_conf:
+            files.append(self.dnsmasq_conf)
+        with tempfile.TemporaryDirectory(
+            dir=self.state_dir, prefix=".undo.", ignore_cleanup_errors=True
+        ) as spare:
             kept = {path: shutil.copy2(path, spare) for path in files if path.is_file()}
             try:
                 yield

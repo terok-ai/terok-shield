@@ -599,6 +599,24 @@ def test_a_deny_that_cannot_be_written_still_closes_the_running_container(
     harness.audit.log_event.assert_not_called()
 
 
+def test_a_deny_that_reaches_neither_the_disk_nor_nft_reports_both(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """The operator must know that the container is still open."""
+    harness = make_hook_mode()
+    _launched(harness.config.state_dir, DnsTier.LOOKUP)
+    harness.runner.nft_via_nsenter.side_effect = _NFT_REFUSED
+
+    with (
+        mock.patch.object(StateBundle, "overlay_set", side_effect=OSError("disk full")),
+        pytest.raises(
+            RuntimeError,
+            match="^disk full; and nft could not close test-ctr either: .*not permitted",
+        ),
+    ):
+        harness.mode.deny_ip("test-ctr", TEST_IP1)
+
+
 def test_a_deny_that_cannot_be_written_closes_what_the_project_pins_for_the_name_too(
     make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
 ) -> None:
@@ -1030,6 +1048,69 @@ def test_lift_deny_changes_nothing_when_nobody_says_whether_the_container_runs(
     harness.audit.log_event.assert_not_called()
 
 
+def test_an_interrupted_lift_puts_the_deny_back_into_the_running_sets_too(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """Ctrl-C can come after nft took the lift, and before anybody knows."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST, LAN_DOMAIN)
+    harness.runner.nft_via_nsenter.side_effect = [KeyboardInterrupt, ""]
+
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.UP),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == f"-{LAN_HOST}\n-{LAN_DOMAIN}\n"
+    assert _stdins(harness) == [
+        _LIFT_WITH_ITS_PIN + _PORT_SEED,
+        _deny_swap(LAN_HOST) + flush_pinned_sets() + _PORT_SEED,
+    ]
+
+
+def test_an_interrupted_lift_on_a_stopped_container_asks_nft_for_nothing(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """The files alone hold the deny then."""
+    harness, bundle = _pinning_a_name(make_hook_mode, make_config, DnsTier.LOOKUP)
+    bundle.overlay_set("-", LAN_HOST)
+
+    with (
+        mock.patch.object(HookMode, "confirmed_posture", return_value=ShieldState.OFFLINE),
+        mock.patch.object(HookMode, "_rewrite_replayed_artifacts", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert bundle.policy_live.read_text() == f"-{LAN_HOST}\n"
+    harness.runner.nft_via_nsenter.assert_not_called()
+
+
+def test_a_failed_lift_keeps_the_sinkhole_of_a_deny_beside_it(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    """dnsmasq reloads for the other deny while nft fails here: its config is not ours to undo."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    bundle = _launched(config.state_dir, DnsTier.DNSMASQ_LIVE)
+    bundle.overlay_set("-", LAN_HOST)
+    bundle.dnsmasq_conf.write_text("before")
+
+    def fails_beside_a_reload(*_args: object, **_kwargs: object) -> None:
+        bundle.dnsmasq_conf.write_text("with the other sinkhole")
+        raise ExecError(["nft"], 1, "netns gone")
+
+    harness.runner.nft_via_nsenter.side_effect = fails_beside_a_reload
+    with (
+        mock.patch.object(HookMode, "shield_state", return_value=ShieldState.UP),
+        pytest.raises(RuntimeError, match="the same allow can be repeated"),
+    ):
+        harness.mode.lift_deny("test-ctr", LAN_HOST, [LAN_HOST])
+
+    assert bundle.dnsmasq_conf.read_text() == "with the other sinkhole"
+
+
 @pytest.mark.parametrize(
     "also_held_by",
     [pytest.param("security-tier", id="security-tier"), pytest.param("name", id="denied-name")],
@@ -1118,8 +1199,8 @@ def test_a_lift_that_dnsmasq_does_not_follow_holds_by_address(
         mock.patch.object(HookMode, "_sync_dns_plane", side_effect=_reload),
         pytest.raises(
             RuntimeError,
-            match=f"^the deny of {LAN_DOMAIN} is lifted by address, but dnsmasq could not reload "
-            "to resolve the name again: dnsmasq dead$",
+            match=f"^the deny of {LAN_DOMAIN} is lifted by address, but restart the container to "
+            "resolve the name again: dnsmasq could not reload: dnsmasq dead$",
         ),
     ):
         harness.mode.lift_deny("test-ctr", LAN_DOMAIN, [LAN_HOST])

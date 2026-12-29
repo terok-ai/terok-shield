@@ -12,8 +12,10 @@ entrypoint is gone — each role script is its own binary now.
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -228,6 +230,22 @@ class TestMainSoftFailBranches:
 
 
 # ── Reader spawn ──────────────────────────────────────────────────────
+
+
+def test_one_hook_at_a_time_starts_a_reader(tmp_path: Path) -> None:
+    """The second one finds the reader of the first, and leaves ``reader.pid`` alone."""
+
+    def spawn(*_reader: object) -> None:
+        directory = os.open(tmp_path, os.O_RDONLY)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(directory)
+
+    with mock.patch.object(reader_hook, "_spawn_reader", side_effect=spawn) as spawned:
+        reader_hook._bridge_main(
+            {"id": _CONTAINER_ID}, tmp_path, "createRuntime", tmp_path / "hook-error.log"
+        )
+    spawned.assert_called_once()
 
 
 class TestSpawnReader:

@@ -553,23 +553,14 @@ class ReaderSession:
                 readable, _, _ = select.select([sock, hub] if hub else [sock], [], [], 1.0)
             except (OSError, ValueError):
                 return
-            if hub in readable:
-                self._forget_hub()
+            if hub in readable:  # a hub never writes: its connection has ended
+                self._emitter.close()
+                self._last_emit.clear()
             if sock not in readable:
                 continue
             now = time.monotonic()
             for event in _drain(sock):
                 self._maybe_emit(event, now)
-
-    def _forget_hub(self) -> None:
-        """Drop a connection that the hub has closed, together with all that was sent to it.
-
-        A hub never writes, so its connection is readable only at its end.
-        The next one to listen knows none of the requests: the next refusal
-        of each destination goes to it at once.
-        """
-        self._emitter.close()
-        self._last_emit.clear()
 
     def _maybe_emit(self, event: _RawPacketEvent, now: float) -> None:
         """Filter noise, dedupe by domain-or-dest, emit if fresh.
@@ -579,6 +570,9 @@ class ReaderSession:
         poison the 30-s window when the write fails (hub restarted,
         socket unreachable, …), silently suppressing retries even
         though the operator never saw a popup for the first attempt.
+        The window belongs to one connection: whoever listens next knows
+        none of the requests, so the next refusal of each destination goes
+        out at once.
 
         Audit dedup is independent (``_last_audit``): it's marked
         whenever the JSONL append succeeds, regardless of whether the
@@ -623,7 +617,10 @@ class ReaderSession:
         if emit_fresh:
             request_id = f"{self._request_nonce}:{self._next_id}"
             self._next_id += 1
+            hub = self._emitter.connection
             if self._emit_connection_blocked(event, domain, request_id, dossier):
+                if self._emitter.connection is not hub:
+                    self._last_emit.clear()
                 self._last_emit[dedup_key] = now
 
     def _prune(self, now: float) -> None:

@@ -1427,8 +1427,8 @@ class HookMode:
                 container runs, when a file cannot be written, or when nft
                 cannot swap the running sets.  The deny stays then, in every
                 file and in the running ruleset.  Also, with the deny lifted
-                by address, when dnsmasq cannot reload to resolve the name
-                again.
+                by address, when dnsmasq cannot reload: the name resolves
+                again after a restart of the container.
         """
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
@@ -1439,13 +1439,18 @@ class HookMode:
             live = posture is not ShieldState.OFFLINE
             denied = bundle.read_denied_ips()
             stays = f"the deny of {target} stays, and the same allow can be repeated"
-            with _explained(stays), bundle.undone_on_failure():
-                bundle.lift_live_denies(target, ips)
-                self._rewrite_replayed_artifacts(sd, dnsmasq_conf=not live)
-                if live and any(bundle.pins_of(entry.target) for entry in dropped):
+            try:
+                with _explained(stays), bundle.undone_on_failure(dnsmasq_conf=not live):
+                    bundle.lift_live_denies(target, ips)
+                    self._rewrite_replayed_artifacts(sd, dnsmasq_conf=not live)
+                    if live and any(bundle.pins_of(entry.target) for entry in dropped):
+                        self._repin(container, bundle, reseed_denies=True)
+                    elif live and bundle.read_denied_ips() != denied:
+                        self._reseed_denies(container, bundle)
+            except KeyboardInterrupt:  # nft can have taken the lift by then
+                if live:
                     self._repin(container, bundle, reseed_denies=True)
-                elif live and bundle.read_denied_ips() != denied:
-                    self._reseed_denies(container, bundle)
+                raise
             self._audit.log_event(
                 container,
                 "deny_lifted",
@@ -1458,8 +1463,8 @@ class HookMode:
                 self._sync_dns_plane(container, sd, strict=True)
             except (RuntimeError, ExecError, OSError) as exc:
                 raise RuntimeError(
-                    f"the deny of {target} is lifted by address, but dnsmasq could not reload "
-                    f"to resolve the name again: {exc}"
+                    f"the deny of {target} is lifted by address, but restart the container to "
+                    f"resolve the name again: dnsmasq could not reload: {exc}"
                 ) from exc
         return posture
 
@@ -1469,18 +1474,24 @@ class HookMode:
         """Record *action* for all of *targets* in the overlay and in the ruleset a start replays.
 
         A deny that cannot be recorded still closes the running container
-        (``_close``), before the failure is raised.
+        (``_close``), before the failure is raised.  The error says so when
+        nft fails too.
         """
         try:
             bundle.overlay_set(action, *targets)
             self._rewrite_replayed_artifacts(bundle.state_dir, dnsmasq_conf=False)
-        except (RuntimeError, OSError, ValueError):
+        except (RuntimeError, OSError, ValueError) as unrecorded:
             if action == "-":
-                self._close(container, bundle, targets)
+                try:
+                    self._close(container, bundle, targets)
+                except (ExecError, OSError) as refused:
+                    raise RuntimeError(
+                        f"{unrecorded}; and nft could not close {container} either: {refused}"
+                    ) from unrecorded
             raise
 
     def _close(self, container: str, bundle: StateBundle, targets: Sequence[str]) -> None:
-        """Deny *targets* in the running ruleset alone, as far as nft can.
+        """Deny *targets* in the running ruleset alone.
 
         That covers what the project tier pins for them too.  When the bundle
         cannot be read either, their own addresses are all there is to add.
@@ -1492,8 +1503,7 @@ class HookMode:
             stdin = _deny_set_swap(bundle.read_denied_ips() | addresses)
         except (OSError, ValueError):
             stdin = add_deny_elements_dual(sorted(addresses))
-        with contextlib.suppress(ExecError, OSError):
-            self._runner.nft_via_nsenter(container, stdin=stdin)
+        self._runner.nft_via_nsenter(container, stdin=stdin)
 
     def _reseed_denies(self, container: str, bundle: StateBundle) -> None:
         """Seed the running deny set with the bundle's.

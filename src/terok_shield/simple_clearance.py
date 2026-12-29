@@ -28,7 +28,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._hub_events import HubPlace, hub_listens, listen_as_hub
+from ._hub_events import HubPlace, listen_as_hub
 from ._wire_sanitize import sanitize
 from .config import ANNOTATION_STATE_DIR_KEY
 from .hooks.install import HooksInstaller
@@ -54,10 +54,10 @@ def run_simple_clearance(state_dir: Path, container: str) -> None:
     container_id = StateBundle(state_dir).read_container_id()
     if container_id is None:
         raise RuntimeError(f"{container} has not started under the shield yet")
-    if hub_listens(container_id):
-        raise RuntimeError(_answered_elsewhere(container))
     session = ClearanceSession(state_dir=state_dir, container=container, container_id=container_id)
     with listen_as_hub(container_id) as place:
+        if not place.is_held:
+            raise RuntimeError(_answered_elsewhere(container))
         if not _reader_runs(state_dir, container_id):
             _start_reader(state_dir, container_id)
         session.run(place)
@@ -148,8 +148,7 @@ class ClearanceSession:
         with contextlib.ExitStack() as connections:
             while not self._stop_requested:
                 readable, _, _ = select.select([sys.stdin, place.listener, *partial], [], [], 0.5)
-                if not readable:
-                    self._check_events_can_come(place)
+                self._check_events_can_come(place, idle=not readable)
                 # What is typed already cannot answer an event that is not on the screen yet.
                 if sys.stdin in readable:
                     typed = self._drain_stdin(sys.stdin.fileno(), typed)
@@ -157,11 +156,15 @@ class ClearanceSession:
                     partial[connections.enter_context(place.listener.accept()[0])] = ""
                 self._drain_events(partial, readable)
 
-    def _check_events_can_come(self, place: HubPlace) -> None:
-        """Raise when another listener has *place*, or when there is no reader to connect to it."""
+    def _check_events_can_come(self, place: HubPlace, *, idle: bool) -> None:
+        """Raise when another listener has *place*, or when there is no reader to connect to it.
+
+        A reader that has ended counts only once the session is *idle*: what
+        it sent before is still to be read.
+        """
         if not place.is_held:
             reason = _answered_elsewhere(self._container)
-        elif not _reader_runs(self._state_dir, self._container_id):
+        elif idle and not _reader_runs(self._state_dir, self._container_id):
             reason = (
                 f"nothing reports the blocked connections of {self._container}: it has stopped, "
                 f"or its reader has ended (see {StateBundle(self._state_dir).reader_log})"

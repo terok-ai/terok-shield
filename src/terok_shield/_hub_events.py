@@ -29,6 +29,7 @@ the place of a hub.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -112,12 +113,24 @@ class HubPlace:
 
 
 @contextlib.contextmanager
+def _one_at_a_time(directory: Path) -> Iterator[None]:
+    """Keep the other terminals out while one looks for a listener in *directory* and moves in."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
 def listen_as_hub(container_id: str) -> Iterator[HubPlace]:
     """Listen on the event socket of *container_id* for the block, in the place of a hub.
 
     The container's reader connects as soon as it has an event to report.  A
-    socket file that nobody serves any more gives way.  This one gives way in
-    the same manner to a hub that starts in the meantime, whose file then stays.
+    socket file that nobody serves any more gives way.  Whoever listens
+    already keeps the place, and so does a hub that starts at the same time:
+    [`is_held`][terok_shield._hub_events.HubPlace.is_held] is false then.
 
     Raises:
         ValueError: If *container_id* is not a 12-to-64-char hex string.
@@ -125,11 +138,17 @@ def listen_as_hub(container_id: str) -> Iterator[HubPlace]:
     """
     path = _per_container_hub_socket(container_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.unlink(missing_ok=True)
+    unnamed = path.with_name(f"{os.getpid()}.sock")
+    unnamed.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(str(path))
-        place = HubPlace(listener, path, path.stat().st_ino)
+        listener.bind(str(unnamed))
         listener.listen()
+        place = HubPlace(listener, path, unnamed.stat().st_ino)
+        with _one_at_a_time(path.parent), contextlib.suppress(FileExistsError):
+            if not hub_listens(container_id):
+                path.unlink(missing_ok=True)
+            path.hardlink_to(unnamed)  # unlike a bind or a rename, never over a hub's file
+        unnamed.unlink()
         try:
             yield place
         finally:

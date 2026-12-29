@@ -14,12 +14,14 @@ Stdlib-only by design, except for a sibling-module import of
 """
 
 import contextlib
+import fcntl
 import json
 import os
 import signal
 import subprocess  # nosec B404
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 # Sibling-module import — see the header in ``nft_hook.py`` for why
@@ -91,7 +93,24 @@ def _bridge_main(oci: dict, sd: Path, stage: str, log_path: Path) -> None:
     # they need to resolve dossiers for their hub events.  Spawn is the
     # costly step; the file write is one syscall and soft-fails on its own.
     _oci_state.persist_meta_path(sd, dossier.get("meta_path", ""))
-    _spawn_reader(sd, container_id, dossier, full_container_id)
+    with _starting_alone(sd):
+        _spawn_reader(sd, container_id, dossier, full_container_id)
+
+
+@contextlib.contextmanager
+def _starting_alone(sd: Path) -> Iterator[None]:
+    """Let one hook at a time look for the reader of *sd*, start it, and record it.
+
+    A ``simple-clearance`` terminal runs this hook too.  Of two readers that
+    start at once, only one gets the NFLOG group, and ``reader.pid`` could
+    name the other.
+    """
+    directory = os.open(sd, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
 
 
 def _extract_dossier(annotations: dict) -> dict[str, str]:

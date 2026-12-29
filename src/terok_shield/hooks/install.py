@@ -212,9 +212,9 @@ class HooksInstaller:
         require_setup(self._check_tools())
         receipt = self._receipt()
         receipt.clear()
-        install_reader_resource()
         self.target_dir.mkdir(parents=True, exist_ok=True)
         _write_role_files(self.target_dir)
+        install_reader_resource()  # last: a new hook can start an old reader, not the reverse
         ensure_user_hooks_dir_configured(self.target_dir)
         require_setup(self._check_artifacts())
         receipt.write()

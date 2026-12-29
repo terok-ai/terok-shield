@@ -28,7 +28,7 @@ from terok_shield.paths import reader_script_path
 from terok_shield.resources import nflog_reader
 from terok_shield.state import StateBundle
 
-from ..testfs import FAKE_STATE_DIR
+from ..testfs import FAKE_STATE_DIR, PROC_DIR
 from ..testnet import TEST_DOMAIN, TEST_DOMAIN_ATTACK, TEST_IP1, TEST_IP2
 from .helpers import ends_within
 
@@ -165,7 +165,7 @@ class TestRunSimpleClearance:
         assert verdicts == [("allow", TEST_IP1)]
         assert simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
         assert StateBundle(tmp_path).reader_log.exists()
-        reader = Path(f"/proc/{int(StateBundle(tmp_path).reader_pid.read_text())}/cmdline")
+        reader = PROC_DIR / StateBundle(tmp_path).reader_pid.read_text().strip() / "cmdline"
         assert task.encode() in reader.read_bytes()
         _run_hook(tmp_path, "poststop")
         assert not simple_clearance._reader_runs(tmp_path, _CONTAINER_ID)
@@ -324,10 +324,52 @@ class TestSession:
 
         assert [pending.dest for pending in session._queue] == [TEST_IP1]
 
+    def test_what_a_reader_sent_before_its_end_is_still_asked(
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        verdicts: list[tuple[str, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The session ends for want of a reader only when nothing is left to read."""
+        monkeypatch.setattr(simple_clearance, "_reader_runs", lambda *_container: False)
+        reader.sendall(_event().encode())
+        reader.close()
+
+        _session(tmp_path).run(place)
+
+        assert verdicts == [("allow", TEST_IP1)]
+
+    def test_a_connection_that_has_ended_is_closed(self, tmp_path: Path) -> None:
+        """A session can outlast many of them."""
+        ours, readers = socket.socketpair()
+        readers.close()
+        partial = {ours: "unfinished"}
+
+        _session(tmp_path)._drain_events(partial, [ours])
+
+        assert partial == {}
+        assert ours.fileno() == -1
+
+    @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
     def test_gives_way_to_a_hub_that_comes_later(
-        self, tmp_path: Path, place: HubPlace, keyboard: FileIO
+        self,
+        tmp_path: Path,
+        place: HubPlace,
+        reader: socket.socket,
+        keyboard: FileIO,
+        monkeypatch: pytest.MonkeyPatch,
+        busy: bool,
     ) -> None:
         """New connections go there, so that the terminal would show no block any more."""
+        if busy:  # each block brings the next one
+            reader.sendall(_event().encode())
+            monkeypatch.setattr(
+                simple_clearance.ClearanceSession,
+                "_prompt_head",
+                lambda _session: reader.sendall(_event().encode()),
+            )
         place.path.unlink()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
             hub.bind(str(place.path))
