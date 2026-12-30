@@ -30,6 +30,7 @@ import pytest
 from terok_util import find_host_tool
 from terok_util.matrix import check_capability_contract, tcp_reachable
 
+from terok_shield import Shield, ShieldConfig
 from terok_shield.podman_info import has_global_hooks
 from terok_shield.run import find_nft
 from tests.testnet import ALLOWED_TARGET_DNS_PORT, ALLOWED_TARGET_HTTPS_PORT, ALLOWED_TARGET_IPS
@@ -42,7 +43,7 @@ _PODMAN_RM_TIMEOUT = 60
 
 
 class ShieldedContainer(str):
-    """A container name (``str``) that also carries its real podman id.
+    """A container name (``str``) that also carries its real podman id and its shield.
 
     Behaves as the operator-facing container name everywhere a plain name
     string is expected (``.name`` mirrors the ``str`` value), while also
@@ -53,11 +54,13 @@ class ShieldedContainer(str):
     """
 
     _cid: str
+    _state_dir: Path
 
-    def __new__(cls, name: str, cid: str) -> "ShieldedContainer":
-        """Create the name-string carrying container id ``cid``."""
+    def __new__(cls, name: str, cid: str, state_dir: Path) -> "ShieldedContainer":
+        """Create the name-string carrying container id ``cid`` and its shield's ``state_dir``."""
         obj = super().__new__(cls, name)
         obj._cid = cid
+        obj._state_dir = state_dir
         return obj
 
     @property
@@ -69,6 +72,11 @@ class ShieldedContainer(str):
     def id(self) -> str:
         """The full 64-hex podman container id."""
         return self._cid
+
+    @property
+    def shield(self) -> Shield:
+        """A new ``Shield`` on the state the container was launched from."""
+        return Shield(ShieldConfig(state_dir=self._state_dir))
 
 
 def _podman_rm(name: str) -> None:
@@ -421,7 +429,8 @@ def shielded_container(
     2. ``podman run`` starts the container (OCI hooks apply the ruleset).
     3. Yields a `ShieldedContainer` — the container name, with the real
        podman id available via ``.id`` for the ``--container-id`` /
-       ``container_id`` argument that ``Shield.down`` / ``Shield.up`` require.
+       ``container_id`` argument that ``Shield.down`` / ``Shield.up`` require,
+       and a ``Shield`` on the container's own state via ``.shield``.
     4. Cleanup: ``podman rm -f``.
 
     Yields:
@@ -434,8 +443,6 @@ def shielded_container(
             "or use 'make test-matrix' for full coverage."
         )
 
-    from terok_shield import Shield, ShieldConfig
-
     name = f"{CTR_PREFIX}-api-{os.getpid()}"
     state_dir = shield_env / "containers" / name
     cfg = ShieldConfig(state_dir=state_dir)
@@ -446,6 +453,6 @@ def shielded_container(
     try:
         extra_args = shield.pre_start(name)
         cid = start_shielded_container(name, extra_args, IMAGE)
-        yield ShieldedContainer(name, cid)
+        yield ShieldedContainer(name, cid, state_dir)
     finally:
         _podman_rm(name)

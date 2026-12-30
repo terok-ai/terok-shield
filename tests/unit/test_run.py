@@ -159,6 +159,33 @@ def test_run_handles_timeout(
         assert runner.run(["slow-cmd"], check=check, timeout=5) == expected_result
 
 
+def test_run_reads_a_refused_kill_as_the_timeout_it_follows(
+    runner: SubprocessRunner, subprocess_run: mock.Mock
+) -> None:
+    """A tool that may not be killed still only timed out, as the lookups expect."""
+
+    def refuse_the_kill(*_args: object, **_kwargs: object) -> None:
+        try:
+            raise subprocess.TimeoutExpired(["dig"], 2)
+        except subprocess.TimeoutExpired:
+            raise PermissionError(13, "Permission denied")
+
+    subprocess_run.side_effect = refuse_the_kill
+
+    assert runner.run(["dig"], check=False, timeout=2) == ""
+    with pytest.raises(ExecError, match="timed out"):
+        runner.run(["dig"], timeout=2)
+
+
+def test_run_keeps_a_refused_start_apart_from_a_timeout(
+    runner: SubprocessRunner, subprocess_run: mock.Mock
+) -> None:
+    """A tool that may not be run at all is no slow tool."""
+    subprocess_run.side_effect = PermissionError(13, "Permission denied")
+    with pytest.raises(PermissionError):
+        runner.run(["dig"], check=False, timeout=2)
+
+
 @pytest.mark.parametrize(
     ("which_result", "expected"),
     [

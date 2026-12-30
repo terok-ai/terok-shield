@@ -29,23 +29,23 @@ class TestShieldState:
 
     def test_state_up_after_setup(self, shielded_container: str) -> None:
         """A freshly shielded container reports state UP."""
-        assert _shield().state(shielded_container) == ShieldState.UP
+        assert shielded_container.shield.state(shielded_container) == ShieldState.UP
 
     def test_state_down_after_shield_down(self, shielded_container: str) -> None:
         """State is DOWN after shield.down() (RFC1918 protection kept)."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.DOWN
 
     def test_state_disengaged_after_shield_disengaged(self, shielded_container: str) -> None:
         """State is DISENGAGED after shield.down(disengaged=True)."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id, disengaged=True)
         assert shield.state(shielded_container) == ShieldState.DISENGAGED
 
     def test_state_up_after_shield_up(self, shielded_container: str) -> None:
         """State returns to UP after shield.down() then shield.up()."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.DOWN
 

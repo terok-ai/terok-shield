@@ -120,7 +120,11 @@ class SubprocessRunner:
             if check:
                 raise ExecError(cmd, 127, str(e)) from e
             return ""
-        except subprocess.TimeoutExpired as e:
+        except (subprocess.TimeoutExpired, PermissionError) as e:
+            # An AppArmor-confined tool can refuse the kill that ends its
+            # timeout, and that refusal then arrives in place of the timeout.
+            if subprocess.TimeoutExpired not in (type(e), type(e.__context__)):
+                raise
             if check:
                 raise ExecError(cmd, -1, f"timed out after {timeout}s") from e
             return ""
