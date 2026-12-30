@@ -22,7 +22,6 @@ slots:
   fedora43:
   fedora44:
   podman:
-    extra-packages: [slirp4netns]
   alpine:
   void:
   mageia:
