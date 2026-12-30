@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.11.0 — Babel
+
+- **Breaking:** `host:port` in a project allow opens that port only. Before, it opened the whole host. A port on any other authored entry (a deny, an override, a provider allow) stops the launch and names the entry ([#510](https://github.com/terok-ai/terok-shield/pull/510)).
+- **Breaking:** a profile is a list of allows. A line that starts with `-` stops the launch; before, the shield dropped it without a message ([#510](https://github.com/terok-ai/terok-shield/pull/510)).
+- **Breaking:** `100.64.0.0/10` (carrier NAT, and overlay networks such as Tailscale) is a private range. Name a host of this range in the project allow list ([#521](https://github.com/terok-ai/terok-shield/pull/521)).
+- **Breaking:** with the shield down, ports 53 and 853 of any DNS server other than the resolver of the container are refused, unless the project allows that server. `down --disengage` still opens everything ([#521](https://github.com/terok-ai/terok-shield/pull/521)).
+- **Breaking:** `allow` of a private address fails. Before, it reported a grant and opened nothing. `allow` and `deny` exit with status 3 when the shield refuses the verdict and nothing changed; `Shield.allow` then raises `ShieldRefusal` ([#510](https://github.com/terok-ai/terok-shield/pull/510), [#523](https://github.com/terok-ai/terok-shield/pull/523)).
+- A project allow reaches a host on your own network. The shield resolves the name when the container starts, restarts or reloads, and pins the addresses that it finds ([#510](https://github.com/terok-ai/terok-shield/pull/510)).
+- `reload` applies the current policy to a running container and keeps its posture ([#510](https://github.com/terok-ai/terok-shield/pull/510), [#513](https://github.com/terok-ai/terok-shield/pull/513)).
+- A verdict is one nftables transaction, and the shield reports it only when the running ruleset has it ([#523](https://github.com/terok-ai/terok-shield/pull/523)).
+- An explicit grant no longer expires with the DNS answers on the `dnsmasq-live` tier. Only learned addresses expire ([#515](https://github.com/terok-ai/terok-shield/pull/515)).
+- A deny of a name holds on the DNS tiers without dnsmasq too: it removes the pins of the name, also after a restart ([#514](https://github.com/terok-ai/terok-shield/pull/514)).
+- The checks of the running ruleset compare the rules of each chain in order ([#521](https://github.com/terok-ai/terok-shield/pull/521)).
+- The reader of blocked connections starts without a session bus, and a hub that hangs no longer stops the audit log. `simple-clearance` refuses to run beside a hub and restarts a missing reader ([#523](https://github.com/terok-ai/terok-shield/pull/523)).
+- Fix: a DNS lookup that times out no longer stops the lookup of the other names, on a host that does not let the shield end `dig` ([#524](https://github.com/terok-ai/terok-shield/pull/524)).
+
+A running container keeps its ruleset. Restart it or run `reload` to apply the new rules.
+
+**Full Changelog**: https://github.com/terok-ai/terok-shield/compare/v0.10.0...v0.11.0
+
 ## v0.10.0 — A Man Alone
 
 - **Breaking:** no profile applies by default. `default_profiles` is empty until

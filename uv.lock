@@ -1704,7 +1704,7 @@ test = [
 requires-dist = [
     { name = "pydantic", specifier = "~=2.13" },
     { name = "pyyaml", specifier = "~=6.0" },
-    { name = "terok-util", url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a2/terok_util-0.5.1a2-py3-none-any.whl" },
+    { name = "terok-util", specifier = ">=0.5.1,<0.6.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -1735,24 +1735,17 @@ test = [
 
 [[package]]
 name = "terok-util"
-version = "0.5.1a2"
-source = { url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a2/terok_util-0.5.1a2-py3-none-any.whl" }
+version = "0.5.1"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
     { name = "packaging" },
     { name = "platformdirs" },
     { name = "ruamel-yaml" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/21/58/4a639bb14354286241a1ff8bd52a0c7ec361f542bc4c03b2ea260f0e3702/terok_util-0.5.1.tar.gz", hash = "sha256:ad8a66a55d47885bb3be6b5faa3df960e25868475ff764db77d2136f04c95e07", size = 306940, upload-time = "2026-12-30T19:06:14.574Z" }
 wheels = [
-    { url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a2/terok_util-0.5.1a2-py3-none-any.whl", hash = "sha256:f5fa3a4ece8fb708943c42b541b4158afb8b8764fd4020b2151427d1347895f4" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "jinja2", specifier = "~=3.1" },
-    { name = "packaging", specifier = "~=26.3" },
-    { name = "platformdirs", specifier = "~=4.12" },
-    { name = "ruamel-yaml", specifier = "==0.19.1" },
+    { url = "https://files.pythonhosted.org/packages/87/e8/0cb1a61738557c1a1f4f8bba679bdc3ff37fd3b8e17dbce18a9b326c81db/terok_util-0.5.1-py3-none-any.whl", hash = "sha256:81cf17f45fa64b3b0bb77c41bff9171afd57caf2e5c66259ec376615122bc264", size = 135217, upload-time = "2026-12-30T19:06:13.267Z" },
 ]
 
 [[package]]
