@@ -3,12 +3,8 @@
 
 """Integration tests: CLI allow/deny subcommands."""
 
-import tempfile
-from pathlib import Path
-
 import pytest
 
-from terok_shield import Shield, ShieldConfig
 from terok_shield.cli.main import main
 from tests.testnet import ALLOWED_TARGET_HTTPS_PORT, ALLOWED_TARGET_IPS
 
@@ -36,16 +32,14 @@ class TestAllowDenyCLI:
     def test_cli_deny(self, shielded_container: str) -> None:
         """``main(["deny", container, ip])`` blocks the IP."""
         # First allow, then deny
-        with tempfile.TemporaryDirectory() as tmp:
-            shield = Shield(ShieldConfig(state_dir=Path(tmp)))
-            for ip in ALLOWED_TARGET_IPS:
-                shield.allow(shielded_container, ip)
-            assert_connectable(
-                shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
-            )
+        for ip in ALLOWED_TARGET_IPS:
+            shielded_container.shield.allow(shielded_container, ip)
+        assert_connectable(
+            shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
+        )
 
-            for ip in ALLOWED_TARGET_IPS:
-                main(["deny", shielded_container, ip])
-            assert_not_connectable(
-                shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
-            )
+        for ip in ALLOWED_TARGET_IPS:
+            main(["deny", shielded_container, ip])
+        assert_not_connectable(
+            shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
+        )

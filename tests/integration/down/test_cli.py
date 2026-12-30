@@ -11,7 +11,7 @@ from terok_shield.nft.constants import DOWN_LOG_PREFIX
 from tests.testnet import BLOCKED_TARGET_HTTP, BLOCKED_TARGET_HTTPS_PORT, BLOCKED_TARGET_IP
 
 from ..conftest import nft_missing, podman_missing
-from ..helpers import assert_blocked, assert_connectable, disposable_shield as _shield
+from ..helpers import assert_blocked, assert_connectable
 
 
 @pytest.mark.needs_podman
@@ -28,24 +28,24 @@ class TestDownCLI:
         main(["down", shielded_container, "--container-id", shielded_container.id])
         captured = capsys.readouterr()
         assert "Shield down" in captured.out
-        assert _shield().state(shielded_container) == ShieldState.DOWN
+        assert shielded_container.shield.state(shielded_container) == ShieldState.DOWN
 
     def test_cli_disengaged(self, shielded_container: str, capsys: pytest.CaptureFixture) -> None:
         """``main(["down", container, "--disengage"])`` switches to DISENGAGED."""
         main(["down", shielded_container, "--disengage", "--container-id", shielded_container.id])
         captured = capsys.readouterr()
         assert "disengaged" in captured.out
-        assert _shield().state(shielded_container) == ShieldState.DISENGAGED
+        assert shielded_container.shield.state(shielded_container) == ShieldState.DISENGAGED
 
     def test_cli_up(self, shielded_container: str, capsys: pytest.CaptureFixture) -> None:
         """``main(["up", container])`` restores deny-all mode."""
         main(["down", shielded_container, "--container-id", shielded_container.id])
-        assert _shield().state(shielded_container) == ShieldState.DOWN
+        assert shielded_container.shield.state(shielded_container) == ShieldState.DOWN
 
         main(["up", shielded_container, "--container-id", shielded_container.id])
         captured = capsys.readouterr()
         assert "Shield up" in captured.out
-        assert _shield().state(shielded_container) == ShieldState.UP
+        assert shielded_container.shield.state(shielded_container) == ShieldState.UP
 
     def test_cli_down_then_traffic(self, shielded_container: str) -> None:
         """CLI down enables traffic; CLI up blocks it again."""

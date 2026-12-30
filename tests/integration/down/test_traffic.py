@@ -38,7 +38,6 @@ from ..helpers import (
     assert_connectable,
     assert_not_connectable,
     assert_reachable,
-    disposable_shield as _shield,
     exec_in_container,
 )
 
@@ -54,7 +53,7 @@ class TestDownTrafficDNS:
 
     def test_only_the_configured_resolver_answers_when_down(self, shielded_container: str) -> None:
         """Another server is refused on its DNS port, not on others; a lookup still works."""
-        _shield().down(shielded_container, shielded_container.id)
+        shielded_container.shield.down(shielded_container, shielded_container.id)
         assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_HTTPS_PORT)
         assert_not_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
         # Over UDP a refusal is silent to a port probe, so only an answer counts.
@@ -67,7 +66,7 @@ class TestDownTrafficDNS:
 
     def test_an_allowed_server_answers_when_down(self, shielded_container: str) -> None:
         """An allow opens every port of its address, DNS included, as it does in UP."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         shield.allow(shielded_container, BLOCKED_TARGET_IP)
         assert_connectable(shielded_container, BLOCKED_TARGET_IP, BLOCKED_TARGET_DNS_PORT)
@@ -84,12 +83,12 @@ class TestDownTrafficHTTP:
 
     def test_http_reachable_when_down(self, shielded_container: str) -> None:
         """HTTP (port 80) to a non-allowed target is reachable while down."""
-        _shield().down(shielded_container, shielded_container.id)
+        shielded_container.shield.down(shielded_container, shielded_container.id)
         assert_reachable(shielded_container, CONNCHECK_HTTP)
 
     def test_http_blocked_again_after_up(self, shielded_container: str) -> None:
         """HTTP traffic to non-allowed target is blocked after restoring shield."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert_reachable(shielded_container, CONNCHECK_HTTP)
 
@@ -108,12 +107,12 @@ class TestDownTrafficHTTPS:
 
     def test_https_reachable_when_down(self, shielded_container: str) -> None:
         """HTTPS (port 443) to a non-allowed target is reachable while down."""
-        _shield().down(shielded_container, shielded_container.id)
+        shielded_container.shield.down(shielded_container, shielded_container.id)
         assert_reachable(shielded_container, CONNCHECK_HTTPS)
 
     def test_https_blocked_again_after_up(self, shielded_container: str) -> None:
         """HTTPS traffic to non-allowed target is blocked after restoring shield."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert_reachable(shielded_container, CONNCHECK_HTTPS)
 
@@ -132,7 +131,7 @@ class TestDownTrafficAllowed:
 
     def test_allowed_target_reachable_when_down(self, shielded_container: str) -> None:
         """Already-allowed TCP target stays reachable while down."""
-        _shield().down(shielded_container, shielded_container.id)
+        shielded_container.shield.down(shielded_container, shielded_container.id)
         assert_connectable(
             shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
         )
@@ -149,21 +148,21 @@ class TestDownRuleset:
 
     def test_down_ruleset_has_log_prefix(self, shielded_container: str) -> None:
         """The down ruleset contains the TEROK_SHIELD_DOWN log prefix."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         rules = shield.rules(shielded_container)
         assert DOWN_LOG_PREFIX in rules
 
     def test_down_ruleset_has_accept_policy(self, shielded_container: str) -> None:
         """The down ruleset output chain has policy accept."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         rules = shield.rules(shielded_container)
         assert "policy accept" in rules
 
     def test_disengaged_ruleset_drops_the_deny_set_reject(self, shielded_container: str) -> None:
         """DISENGAGED enforces nothing — the deny-set reject is gone, not just the range floors."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id, disengaged=True)
         rules = shield.rules(shielded_container)
         assert DENIED_LOG_PREFIX not in rules
@@ -181,7 +180,7 @@ class TestDownRFC1918:
 
     def test_rfc1918_rules_present_in_default_down(self, shielded_container: str) -> None:
         """Default down (no --disengage) keeps RFC1918 reject rules."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         rules = shield.rules(shielded_container)
         for net in (n for n in HARD_DENY_RANGES + PRIVATE_RANGES if "." in n):
@@ -189,7 +188,7 @@ class TestDownRFC1918:
 
     def test_rfc1918_rules_absent_when_disengaged(self, shielded_container: str) -> None:
         """Down with disengaged=True removes RFC1918 reject rules."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id, disengaged=True)
         rules = shield.rules(shielded_container)
         for net in (n for n in HARD_DENY_RANGES + PRIVATE_RANGES if "." in n):
@@ -204,7 +203,7 @@ class TestDownRFC1918:
         container, we verify structurally that reject rules are present
         (which guarantees ICMP admin-prohibited responses).
         """
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         rules = shield.rules(shielded_container)
         assert "admin-prohibited" in rules
@@ -221,7 +220,7 @@ class TestDownIPv6Private:
 
     def test_ipv6_private_rules_present_in_default_down(self, shielded_container: str) -> None:
         """Default down keeps IPv6 private reject rules."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         rules = shield.rules(shielded_container)
         for net in (n for n in HARD_DENY_RANGES + PRIVATE_RANGES if ":" in n):
@@ -229,7 +228,7 @@ class TestDownIPv6Private:
 
     def test_ipv6_private_rules_absent_when_disengaged(self, shielded_container: str) -> None:
         """Down with disengaged=True removes IPv6 private reject rules."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id, disengaged=True)
         rules = shield.rules(shielded_container)
         for net in (n for n in HARD_DENY_RANGES + PRIVATE_RANGES if ":" in n):

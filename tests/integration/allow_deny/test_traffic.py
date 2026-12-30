@@ -4,7 +4,6 @@
 """Integration tests: allow/deny traffic behavior."""
 
 import subprocess
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -215,31 +214,28 @@ class TestAllowDenyAPI:
 
     def test_shield_allow_ip(self, shielded_container: str) -> None:
         """``Shield.allow()`` with an IP makes it reachable."""
-        with tempfile.TemporaryDirectory() as tmp:
-            shield = Shield(ShieldConfig(state_dir=Path(tmp)))
-            allowed = shield.allow(shielded_container, ALLOWED_TARGET_IPS[0])
-            assert allowed.live
-            assert ALLOWED_TARGET_IPS[0] in allowed.ips
+        allowed = shielded_container.shield.allow(shielded_container, ALLOWED_TARGET_IPS[0])
+        assert allowed.live
+        assert ALLOWED_TARGET_IPS[0] in allowed.ips
 
-            assert_connectable(
-                shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
-            )
+        assert_connectable(
+            shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
+        )
 
     def test_shield_allow_deny_cycle(self, shielded_container: str) -> None:
         """``Shield.allow()`` then ``Shield.deny()`` blocks IP again."""
-        with tempfile.TemporaryDirectory() as tmp:
-            shield = Shield(ShieldConfig(state_dir=Path(tmp)))
-            for ip in ALLOWED_TARGET_IPS:
-                shield.allow(shielded_container, ip)
-            assert_connectable(
-                shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
-            )
+        shield = shielded_container.shield
+        for ip in ALLOWED_TARGET_IPS:
+            shield.allow(shielded_container, ip)
+        assert_connectable(
+            shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
+        )
 
-            for ip in ALLOWED_TARGET_IPS:
-                shield.deny(shielded_container, ip)
-            assert_not_connectable(
-                shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
-            )
+        for ip in ALLOWED_TARGET_IPS:
+            shield.deny(shielded_container, ip)
+        assert_not_connectable(
+            shielded_container, ALLOWED_TARGET_IPS[0], port=ALLOWED_TARGET_HTTPS_PORT
+        )
 
     def test_shield_allow_lifts_the_operators_deny_of_a_private_host(
         self, shielded_container: str, shield_env: Path

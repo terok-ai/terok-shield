@@ -9,7 +9,6 @@ from terok_shield.cli.main import main
 from terok_shield.nft.constants import DOWN_LOG_PREFIX
 
 from ..conftest import nft_missing, podman_missing
-from ..helpers import disposable_shield as _shield
 
 # -- Public API rules -----------------------------------------
 
@@ -25,7 +24,7 @@ class TestRulesAPI:
 
     def test_shield_rules_returns_ruleset(self, shielded_container: str) -> None:
         """``Shield.rules()`` returns text containing ``terok_shield``."""
-        rules = _shield().rules(shielded_container)
+        rules = shielded_container.shield.rules(shielded_container)
         assert "terok_shield" in rules
         assert "t40_project_allow_v4" in rules
 
@@ -60,7 +59,7 @@ class TestRulesCLI:
         self, shielded_container: str, capsys: pytest.CaptureFixture
     ) -> None:
         """``main(["rules", container])`` shows State: down after shield down."""
-        _shield().down(shielded_container, shielded_container.id)
+        shielded_container.shield.down(shielded_container, shielded_container.id)
         main(["rules", shielded_container])
         captured = capsys.readouterr()
         assert "State: down" in captured.out
@@ -80,7 +79,7 @@ class TestRulesDownAPI:
 
     def test_rules_contain_down_prefix(self, shielded_container: str) -> None:
         """Down ruleset contains the TEROK_SHIELD_DOWN log prefix."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         rules = shield.rules(shielded_container)
         assert DOWN_LOG_PREFIX in rules
@@ -94,7 +93,7 @@ class TestRulesDownAPI:
         NOT one: it labels the ``@bypass_window`` tier, which is a
         permanent part of the deny-all ruleset (an empty timed allow-all set).
         """
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert "policy accept" in shield.rules(shielded_container)
 

@@ -35,7 +35,6 @@ from ..helpers import (
     assert_blocked,
     assert_connectable,
     assert_not_connectable,
-    disposable_shield as _shield,
     start_shielded_container,
 )
 
@@ -51,7 +50,7 @@ class TestDownBasicLifecycle:
 
     def test_up_down_up_cycle(self, shielded_container: str) -> None:
         """Full cycle: UP -> DOWN -> UP with traffic checks at each step."""
-        shield = _shield()
+        shield = shielded_container.shield
         # Initial state: UP, traffic blocked
         assert shield.state(shielded_container) == ShieldState.UP
         assert_blocked(shielded_container, BLOCKED_TARGET_HTTP)
@@ -68,7 +67,7 @@ class TestDownBasicLifecycle:
 
     def test_up_disengaged_up_cycle(self, shielded_container: str) -> None:
         """Full cycle with disengaged: UP -> DISENGAGED -> UP."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id, disengaged=True)
         assert shield.state(shielded_container) == ShieldState.DISENGAGED
 
@@ -92,7 +91,7 @@ class TestDownIdempotency:
 
     def test_down_twice_stays_down(self, shielded_container: str) -> None:
         """Calling shield.down() twice does not break anything."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.DOWN
 
@@ -102,7 +101,7 @@ class TestDownIdempotency:
 
     def test_up_twice_stays_up(self, shielded_container: str) -> None:
         """Calling shield.up() on an already-UP container is safe."""
-        shield = _shield()
+        shield = shielded_container.shield
         assert shield.state(shielded_container) == ShieldState.UP
 
         shield.up(shielded_container, shielded_container.id)
@@ -111,7 +110,7 @@ class TestDownIdempotency:
 
     def test_up_without_prior_down(self, shielded_container: str) -> None:
         """shield.up() on a freshly shielded container is a no-op."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.up(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.UP
         assert_blocked(shielded_container, BLOCKED_TARGET_HTTP)
@@ -128,7 +127,7 @@ class TestDownPostureSwitch:
 
     def test_down_to_disengaged(self, shielded_container: str) -> None:
         """Switch from DOWN to DISENGAGED."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
         assert shield.state(shielded_container) == ShieldState.DOWN
 
@@ -141,7 +140,7 @@ class TestDownPostureSwitch:
 
     def test_disengaged_to_down(self, shielded_container: str) -> None:
         """Switch from DISENGAGED back to DOWN."""
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id, disengaged=True)
         assert shield.state(shielded_container) == ShieldState.DISENGAGED
 
@@ -169,7 +168,7 @@ class TestDownWithAllowDeny:
         it back via state.read_effective_ips(). The IP survives the
         transition even though the nft ruleset is atomically replaced.
         """
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
 
         # Add IP to allow set while down — persists to live.allowed
@@ -187,7 +186,7 @@ class TestDownWithAllowDeny:
         The down ruleset retains the ``t20_security_deny_v4``/``t20_security_deny_v6`` sets so an
         operator-driven deny still drops matching traffic.  See PR #230.
         """
-        shield = _shield()
+        shield = shielded_container.shield
         shield.down(shielded_container, shielded_container.id)
 
         shield.deny(shielded_container, BLOCKED_TARGET_IP)
@@ -375,7 +374,7 @@ class TestDownFullE2E:
         Users might accidentally run down twice, or script rapid toggles.
         The shield must remain consistent throughout.
         """
-        shield = _shield()
+        shield = shielded_container.shield
         # Rapid toggles
         shield.down(shielded_container, shielded_container.id)
         shield.up(shielded_container, shielded_container.id)
@@ -400,7 +399,7 @@ class TestDownFullE2E:
         it back via state.read_effective_ips(), so they survive the
         down/up cycle without needing to re-allow.
         """
-        shield = _shield()
+        shield = shielded_container.shield
         # Allow before going down — persists to live.allowed
         for ip in ALLOWED_TARGET_IPS:
             shield.allow(shielded_container, ip)
